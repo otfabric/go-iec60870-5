@@ -75,8 +75,7 @@ func audit() server.Observer {
 // readOnly is a decision point: it allows reads and interrogations and
 // refuses everything else before the handler sees it.
 func readOnly(_ context.Context, req server.Request) error {
-	switch req.ASDU.Type {
-	case asdu.C_RD_NA_1, asdu.C_IC_NA_1:
+	if t := req.ASDU.Type; t == asdu.C_RD_NA_1 || t == asdu.C_IC_NA_1 {
 		return nil
 	}
 	return &server.Refusal{Cause: asdu.CauseUnknownType}

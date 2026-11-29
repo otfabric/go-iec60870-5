@@ -119,9 +119,9 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 	go func() {
 		select {
 		case <-s.link.Done():
-			cancel()
 		case <-ctx.Done():
 		}
+		cancel()
 	}()
 	return s
 }

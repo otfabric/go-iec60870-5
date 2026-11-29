@@ -397,12 +397,14 @@ func (s *Session) refuse(a *asdu.ASDU, err error) {
 			return
 		}
 	}
-	cause := a.Cause
+	var cause asdu.Cause
 	switch a.Cause {
 	case asdu.CauseActivation:
 		cause = asdu.CauseActivationCon
 	case asdu.CauseDeactivation:
 		cause = asdu.CauseDeactivationCon
+	default:
+		cause = a.Cause
 	}
 	_ = s.Reply(a, cause, true)
 }

@@ -1,5 +1,156 @@
 # Release notes
 
+## v0.11.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.10.0
+
+Decision points and security-relevant facts for the controlled stations of
+IEC 104 and IEC 101 (otfabric/engineering policy 1.7, review rules SEC-R02
+and OBS-R02): one place where an application refuses any ASDU before its
+handler sees it, typed facts about connections and requests, and a client
+that can be restricted to the types it may send. A callback that ends its
+goroutine with `runtime.Goexit` no longer leaves a connection open, an
+observation that panics no longer ends a session, and `server.WithTLS` is in
+force on `Serve` as well. The API changes are additions only (gorelease
+against v0.10.0); three behaviours change, below.
+
+### Breaking
+
+Behaviour only; no exported identifier changes.
+
+- **IEC 104 `server.WithTLS` is in force on `Serve`.** Before, it applied to
+  `ListenAndServe` only, and a plain listener given to `Serve` served
+  plaintext while the option was set. Now `Serve` runs the handshake with the
+  configured `tls.Config` on every accepted connection that is not already a
+  `*tls.Conn`. A TLS listener given to `Serve` keeps its own configuration.
+  Consumers: iec60870ctl and the iec60870-5-interop adapter wrap their
+  listener in `tls.NewListener` themselves and are not affected.
+- **A `Metrics`, `HandlerMetrics` or `RequestMetrics` hook that panics
+  changes nothing.** Before, it closed the server's session or the client.
+  Now it is logged with its stack (`callback did not return normally`) and
+  the session or client goes on, as an observation must (OBS-R02). An
+  application that relied on a panicking hook to end a connection calls
+  `Session.Close` or `Client.Close` instead. Consumers: none relies on it.
+- **The context of an IEC 104 server session (`Session.Context`) ends when
+  the connection ends**, not only once the session's goroutine has
+  reported the end. A Handler or authorizer that blocks is told at once.
+
+### Added
+
+- `server.WithAuthorizer(func(ctx, server.Request) error)` (IEC 104): a
+  decision point for every ASDU a controlling station sends, asked before the
+  `Handler`, and so before `Mux` and `FileServer`, after the IEC 62351-5
+  roles and `WithCommonAddrs`. It covers commands, set points, select and
+  execute, interrogation, counter interrogation, read, clock
+  synchronisation, reset process, test command, parameters and every ASDU of
+  a file transfer. nil allows. An error refuses with a negative confirmation
+  (IEC 60870-5-101 7.2.3), or as `*server.Refusal{Cause, Silent}` selects;
+  the error text is not sent. A panic refuses that ASDU and the session
+  goes on. A nil returned after the session ended refuses, with
+  `iec104.ErrDecisionEnded`. A decision that closes its session has
+  refused. `server.Request` carries the `Session`, the ASDU's number `Seq`
+  and a copy of the ASDU.
+- `server.WithObserver(server.Observer{Connection, Request})` (IEC 104):
+  typed facts. `ConnectionEvent` reports a connection rejected (with a
+  `RejectReason`: not accepted, no redundancy group, session limit, TLS
+  handshake, callback, server closed), opened or closed, keyed by
+  `SessionID`. `RequestEvent` reports the `Outcome` of every ASDU
+  (undecodable, not permitted, unknown common address, passed, allowed,
+  refused, failed, ended), keyed by `SessionID` and `Seq`. Each names the
+  stage "decided, before the Handler" and no later one. A panicking observer
+  changes nothing.
+- `iec101/server.Config.Authorizer` and `Config.OnRequest`: the same
+  decision point and request facts for the IEC 101 controlled station, with
+  `server.Request`, `server.Refusal`, `server.RequestEvent`,
+  `server.Outcome` and `iec101.ErrDecisionEnded`.
+- `client.WithAllowedTypes(...asdu.TypeID)` (IEC 104): a table of the types
+  the client may send. Any other type fails with `iec104.ErrTypeNotAllowed`
+  before anything is sent. An empty table allows nothing.
+- `iec104.ErrCallbackExited`, `iec101.ErrCallbackExited` and
+  `link.ErrCallbackExited` name the end of a connection or station whose
+  callback ended its goroutine.
+- `asdu.(*ASDU).Clone`: a copy that shares no memory with the original.
+- The client and the server log once at construction which optional
+  metrics interface they found (`metrics configured`).
+
+### Fixed
+
+- A callback that ends its goroutine with `runtime.Goexit`, which no
+  `recover` sees, left an IEC 104 connection open, its place in
+  `WithMaxSessions` taken and its end unreported. This held for the
+  `Handler`, the state handler, a `Metrics` hook on the protocol goroutine
+  and `HandlerMetrics`. An accept filter or a `tls.Config` callback left the
+  accepted socket open. Now the connection is closed, the place is free,
+  and the end is reported with `iec104.ErrCallbackExited` to the state
+  handler, `Metrics.OnDisconnect` and `Observer.Connection`. The same
+  holds in `iec104/client`, through the shared link.
+- The same in the IEC 101 server (its handler and balanced supervisor
+  goroutines) and in the `link` stations (reader and writer). The station
+  now stops with `ErrCallbackExited` instead of running on without the
+  goroutine.
+
+### Tests
+
+- `TestAuthorizerRefuseAllSweep` (IEC 104 and IEC 101): a refusing
+  authorizer is asked for every type identification the codec decodes,
+  and every cause of transmission 0 to 63. Nothing reaches the `Handler`,
+  and every refusal is observed.
+- `TestAuthorizerRefusalAnswers`, `TestAuthorizerPanicRefusesOnlyThatRequest`,
+  `TestAuthorizerDecisions` (IEC 101): the default negative confirmation,
+  `Refusal.Cause`, `Refusal.Silent`, a panicking decision.
+- `TestAuthorizerLateAllowRefuses` (IEC 104: after `Session.Close`,
+  `Server.Close` and the peer leaving; IEC 101: after `Close`),
+  `TestAuthorizerClosingItsSessionRefuses`,
+  `TestAuthorizerBlockingHoldsSession` (the place in `WithMaxSessions` is
+  held, nothing is handled, the context is not done) and
+  `TestAuthorizerRequestIsACopy`.
+- `TestCallbackGoexitReleasesSession`: `runtime.Goexit` in the Handler, the
+  authorizer, the state handler, `Metrics.OnFrameReceived`,
+  `HandlerMetrics.OnHandled` and `Observer.Request`, with
+  `WithMaxSessions(1)`. The place is freed, the close is reported with
+  `ErrCallbackExited`, and the next connection is served.
+  `TestAcceptFilterGoexitClosesConnection` and
+  `TestTLSCallbackGoexitRejectsConnection` cover admission.
+  `TestCallbackGoexitStopsStation` covers IEC 101.
+  `TestDispatcherCallbackGoexit`, `TestOnCloseGoexit` and
+  `TestProtocolGoroutineGoexit` cover the IEC 104 link.
+  `TestReaderCallbackGoexit` and `TestWriterCallbackGoexit` cover `link`.
+- `TestObserverFacts`, `TestObserverPanicChangesNothing`,
+  `TestObserverNames` and `TestOnRequestFacts` (IEC 101) check each fact from
+  a real exchange, with its key and its outcome.
+- `TestMetricsPanicChangesNothing` (server), and
+  `TestMetricsHookPanicChangesNothing` and `TestMetricsThatDoNotReturnNormally`
+  (client), now test the new behaviour.
+- `TestObserverNotPermittedByRoles`: a request the IEC 62351-5 roles refuse
+  is observed as not permitted and is never asked of the authorizer.
+- `TestAcceptAfterCloseRejects` (a plain connection and a TLS connection
+  accepted while the server closes), `TestEndingAfterPeerLeaves`,
+  `TestAuthorizerRefusesRead` and `TestOnStateGoexitStopsBalancedStation`
+  (IEC 101).
+- `TestWithTLSInForceOnServe`, `TestWithAllowedTypes`, `TestASDUClone`.
+- `TestRequestPathAllocationsUnset`: with nothing configured, the request
+  path allocates no more than decoding the ASDU. That is 3 allocations for a
+  single command on go1.27.4, the same as v0.10.0.
+
+### Documentation
+
+- SECURITY.md has a section on decision points. For each one it says the
+  class of operation, the kind, the goroutine, what it holds and grants,
+  its context, the events that end it, the identities and their kinds, the
+  refusals, and the exemptions. LIMITATIONS.md lists the classes of
+  operation without a decision point and the exemptions.
+- OBSERVABILITY.md has a section on security-relevant facts (key, stage,
+  goroutine, delivery, cost when unset). It says that a wrapper around
+  `Metrics` must forward `RequestMetrics` and `HandlerMetrics`; the
+  observability example asserts them at compile time and shows an
+  observer and an authorizer.
+- ERRORS.md documents the new sentinels and `server.Refusal`. API.md,
+  docs/iec104/API.md and docs/api cover the new API.
+- The repository follows otfabric/engineering policy 1.7.
+
+---
+
 ## v0.10.0
 
 **Date:** 2026-11-19

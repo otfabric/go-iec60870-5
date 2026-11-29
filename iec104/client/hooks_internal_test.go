@@ -52,10 +52,9 @@ func (m stoppingMetrics) OnRetry(net.Addr, asdu.TypeID, asdu.CommonAddr, int, er
 }
 
 // Every metrics callback, of RequestMetrics included, that does not return
-// normally is logged with its stack and closes the client without waiting
-// for anything: the call returns, the close completes, and the failure
-// wraps ErrClosed and names the callback. A request whose metrics stop the
-// client fails or keeps its result; the retry pause ends at once.
+// normally is logged with its stack and changes nothing (OBS-R02): the call
+// returns what it would have returned, the client is not closed, and a
+// request with retries goes on to its last attempt.
 func TestMetricsThatDoNotReturnNormally(t *testing.T) {
 	ctx := context.Background()
 	req := asdu.New(asdu.CauseActivation, 1, asdu.Interrogation{Qualifier: asdu.QOIStation})
@@ -85,7 +84,7 @@ func TestMetricsThatDoNotReturnNormally(t *testing.T) {
 			}), "", 0))
 			_, method, _ := strings.Cut(tc.method, ".")
 			c, err := New("127.0.0.1:1", WithLogger(logger), WithMetrics(stoppingMetrics{stop: method}),
-				WithRetry(Retry{Attempts: 3, Backoff: time.Hour}))
+				WithRetry(Retry{Attempts: 3, Backoff: time.Millisecond}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,21 +100,19 @@ func TestMetricsThatDoNotReturnNormally(t *testing.T) {
 			}
 			select {
 			case <-c.closeDone:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the client did not close")
+				t.Fatal("the client was closed")
+			default:
 			}
-			if err := c.failure(); !errors.Is(err, iec104.ErrClosed) || !strings.Contains(err.Error(), tc.method) {
-				t.Errorf("failure %v, want ErrClosed naming %s", err, tc.method)
-			}
-			if err := c.Connect(ctx); !errors.Is(err, iec104.ErrClosed) {
-				t.Errorf("Connect after: %v, want ErrClosed", err)
+			if err := c.failure(); err != nil {
+				t.Errorf("failure %v, want none", err)
 			}
 			mu.Lock()
 			text := logs.String()
 			mu.Unlock()
-			if !strings.Contains(text, "did not return normally") || !strings.Contains(text, "goroutine ") {
+			if !strings.Contains(text, "did not return normally") || !strings.Contains(text, tc.method) || !strings.Contains(text, "goroutine ") {
 				t.Errorf("no log entry with the stack:\n%s", text)
 			}
+			_ = c.Close()
 		})
 	}
 }

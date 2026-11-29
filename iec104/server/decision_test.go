@@ -455,7 +455,7 @@ func socketClosed(t *testing.T, addr string) bool {
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, err = conn.Read(make([]byte, 1))
 	var ne net.Error
-	return err != nil && !(errors.As(err, &ne) && ne.Timeout())
+	return err != nil && (!errors.As(err, &ne) || !ne.Timeout())
 }
 
 // An accept filter that ends its goroutine rejects the connection: it is
@@ -547,7 +547,7 @@ func TestObserverNames(t *testing.T) {
 	for _, s := range []interface{ String() string }{
 		server.ConnectionRejected, server.ConnectionOpened, server.ConnectionClosed, server.ConnectionKind(0),
 		server.RejectNotAccepted, server.RejectNoGroup, server.RejectSessionLimit, server.RejectTLSHandshake,
-		server.RejectCallback, server.RejectServerClosed, server.RejectReason(0),
+		server.RejectCallback, server.RejectServerClosed, server.RejectReason(0), server.RejectReason(99),
 		server.OutcomeUndecodable, server.OutcomeNotPermitted, server.OutcomeUnknownCommonAddr, server.OutcomePassed,
 		server.OutcomeAllowed, server.OutcomeRefused, server.OutcomeFailed, server.OutcomeEnded, server.Outcome(0),
 	} {

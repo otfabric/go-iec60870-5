@@ -881,15 +881,15 @@ func (c *Client) TestLink(ctx context.Context) error {
 // methods for the standard application functions; Send is for everything
 // else, such as deactivations, parameters, file transfer and private types.
 func (c *Client) Send(ctx context.Context, a *asdu.ASDU) error {
-	if err := c.allows(a.Type); err != nil {
-		return err
-	}
 	l, err := c.current()
 	if err != nil {
 		return err
 	}
 	raw, err := a.Encode(c.opts.asduParams)
 	if err != nil {
+		return err
+	}
+	if err := c.allows(a.Type); err != nil {
 		return err
 	}
 	return l.Send(ctx, raw)

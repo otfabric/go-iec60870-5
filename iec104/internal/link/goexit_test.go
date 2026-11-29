@@ -95,3 +95,13 @@ func TestProtocolGoroutineGoexit(t *testing.T) {
 	waitClosed(t, l, rec, iec104.ErrCallbackExited)
 	peerClosed(t, p)
 }
+
+// A link the peer ended is Ending without its owner closing it.
+func TestEndingAfterPeerLeaves(t *testing.T) {
+	l, p, rec := setup(t, Controlled, fastParams())
+	_ = p.conn.Close()
+	waitClosed(t, l, rec, iec104.ErrConnectionLost)
+	if !l.Ending() {
+		t.Fatal("not Ending after the peer left")
+	}
+}

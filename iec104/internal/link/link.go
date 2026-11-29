@@ -338,12 +338,11 @@ func (l *Link) Shutdown() {
 func (l *Link) Ending() bool {
 	select {
 	case <-l.closeCh:
-		return true
 	case <-l.done:
-		return true
 	default:
 		return false
 	}
+	return true
 }
 
 // shutdownWith begins closing the link, which then ends with err instead

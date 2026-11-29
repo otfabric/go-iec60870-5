@@ -153,11 +153,11 @@ func TestAuthorizerDecisions(t *testing.T) {
 		Authorizer: func(_ context.Context, req server.Request) error {
 			req.ASDU.CommonAddr = 99 // a copy: changes nothing
 			switch n.Add(1) {
-			case 1:
+			case 1, 2:
 				return errors.New("no")
-			case 2:
-				return &server.Refusal{Cause: asdu.CauseUnknownIOA}
 			case 3:
+				return &server.Refusal{Cause: asdu.CauseUnknownIOA}
+			case 4:
 				panic("boom")
 			}
 			return nil
@@ -169,6 +169,9 @@ func TestAuthorizerDecisions(t *testing.T) {
 	cmd := asdu.SingleCommand{IOA: 1}
 	if got := negativeCause(t, c.Command(ctx, stationCA, cmd)); got != asdu.CauseActivationCon {
 		t.Errorf("default refusal: %s", got)
+	}
+	if got := negativeCause(t, c.Deactivate(ctx, stationCA, cmd)); got != asdu.CauseDeactivationCon {
+		t.Errorf("default refusal of a deactivation: %s", got)
 	}
 	if got := negativeCause(t, c.Command(ctx, stationCA, cmd)); got != asdu.CauseUnknownIOA {
 		t.Errorf("Refusal.Cause: %s", got)
@@ -185,10 +188,10 @@ func TestAuthorizerDecisions(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("allowed request not handled")
 	}
-	if got := o.of(server.OutcomeFailed); len(got) != 1 || got[0].Seq != 3 {
+	if got := o.of(server.OutcomeFailed); len(got) != 1 || got[0].Seq != 4 {
 		t.Fatalf("failed %+v", got)
 	}
-	if got := o.of(server.OutcomeAllowed); len(got) != 1 || got[0].Seq != 4 || got[0].CommonAddr != stationCA || got[0].IOA != 1 {
+	if got := o.of(server.OutcomeAllowed); len(got) != 1 || got[0].Seq != 5 || got[0].CommonAddr != stationCA || got[0].IOA != 1 {
 		t.Fatalf("allowed %+v", got)
 	}
 	for _, r := range []*server.Refusal{{}, {Silent: true}, {Cause: asdu.CauseUnknownIOA}} {
@@ -218,7 +221,9 @@ func TestAuthorizerLateAllowRefuses(t *testing.T) {
 		},
 		OnRequest: o.add,
 	})
-	go func() { _ = c.Send(context.Background(), asdu.New(asdu.CauseActivation, stationCA, asdu.SingleCommand{IOA: 1})) }()
+	go func() {
+		_ = c.Send(context.Background(), asdu.New(asdu.CauseActivation, stationCA, asdu.SingleCommand{IOA: 1}))
+	}()
 	<-entered
 	if err := s.Close(); err != nil {
 		t.Logf("Close: %v", err)
@@ -293,5 +298,56 @@ func TestOnRequestFacts(t *testing.T) {
 	eventually(t, "undecodable", func() bool { return len(o.of(server.OutcomeUndecodable)) == 1 })
 	if ev := o.of(server.OutcomeUndecodable)[0]; ev.Err == nil || ev.Seq != 0 {
 		t.Fatalf("undecodable %+v", ev)
+	}
+}
+
+// A refused request whose cause is neither activation nor deactivation (a
+// read) is mirrored with the cause received.
+func TestAuthorizerRefusesRead(t *testing.T) {
+	var o outcomes
+	_, c := rig(t, server.Config{
+		Handler:    server.HandlerFunc(confirm),
+		Authorizer: func(context.Context, server.Request) error { return errors.New("no") },
+		OnRequest:  o.add,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := c.Read(ctx, stationCA, 1); err == nil {
+		t.Fatal("refused read answered")
+	}
+	if got := o.of(server.OutcomeRefused); len(got) != 1 || got[0].Type != asdu.C_RD_NA_1 {
+		t.Fatalf("refused %+v", got)
+	}
+}
+
+// OnState that ends the balanced supervisor's goroutine stops the station.
+func TestOnStateGoexitStopsBalancedStation(t *testing.T) {
+	p := iec101.DefaultParams()
+	p.Mode = iec101.ModeBalanced
+	p.Link.Timeout = 100 * time.Millisecond
+	a, b := net.Pipe()
+	s, err := server.New(b, server.Config{Params: p, LinkAddr: 3, Remote: 1, CommonAddr: stationCA, NoEndOfInit: true,
+		RetryInterval: 10 * time.Millisecond,
+		OnState: func(st iec101.State, _ error) {
+			if st == iec101.StateUp {
+				runtime.Goexit()
+			}
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	c, err := client.New(a, client.Config{Params: p, LinkAddr: 3, OwnAddr: 1, RetryInterval: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	select {
+	case <-s.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("station not stopped")
+	}
+	if err := s.Err(); !errors.Is(err, iec101.ErrCallbackExited) {
+		t.Fatalf("Err = %v", err)
 	}
 }
