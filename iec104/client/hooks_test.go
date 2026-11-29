@@ -57,10 +57,9 @@ func (m stopMetrics) OnRetry(net.Addr, asdu.TypeID, asdu.CommonAddr, int, error)
 	m.check("OnRetry")
 }
 
-// A Dialer or a metrics callback that does not return normally is logged
-// with its stack and closes the client, from whichever goroutine called
-// it: Connect, the reconnect loop, the link's, the dispatcher or the
-// application's own. Connect or the request fails with ErrClosed, the
+// A Dialer that does not return normally is logged with its stack and
+// closes the client, from whichever goroutine called it: Connect or the
+// reconnect loop. Connect or the request fails with ErrClosed, the
 // state handler is told "disconnected" with an error that wraps ErrClosed
 // and names the callback, Close returns, no goroutine is left, and the
 // test process goes on.
@@ -85,25 +84,6 @@ func TestHookThatDoesNotReturnNormally(t *testing.T) {
 		{"Dialer at a reconnect", "Dialer", func() []client.Option {
 			return []client.Option{client.WithDialer(secondStops()), client.WithReconnect(client.Reconnect{MinDelay: time.Millisecond})}
 		}, func(_ *testing.T, _ *client.Client, st *station) { _ = st.Close() }},
-		{"OnConnect", "Metrics.OnConnect", func() []client.Option {
-			return []client.Option{client.WithMetrics(stopMetrics{stop: "OnConnect"})}
-		}, nil},
-		{"OnFrameSent", "Metrics.OnFrameSent", func() []client.Option {
-			return []client.Option{client.WithMetrics(stopMetrics{stop: "OnFrameSent"})}
-		}, nil},
-		{"OnFrameReceived", "Metrics.OnFrameReceived", func() []client.Option {
-			return []client.Option{client.WithMetrics(stopMetrics{stop: "OnFrameReceived"})}
-		}, nil},
-		{"OnDisconnect", "Metrics.OnDisconnect", func() []client.Option {
-			return []client.Option{client.WithMetrics(stopMetrics{stop: "OnDisconnect"})}
-		}, func(_ *testing.T, _ *client.Client, st *station) { _ = st.Close() }},
-		{"OnRequest", "RequestMetrics.OnRequest", func() []client.Option {
-			return []client.Option{client.WithMetrics(stopMetrics{stop: "OnRequest"})}
-		}, func(t *testing.T, c *client.Client, _ *station) {
-			if _, err := c.Interrogate(context.Background(), stationCA, asdu.QOIStation); !errors.Is(err, iec104.ErrClosed) {
-				t.Errorf("Interrogate: %v, want ErrClosed", err)
-			}
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(leakcheck.Check(t))
@@ -164,6 +144,47 @@ func TestHookThatDoesNotReturnNormally(t *testing.T) {
 			mu.Unlock()
 			if !strings.Contains(text, "did not return normally") || !strings.Contains(text, "goroutine ") {
 				t.Errorf("no log entry with the stack:\n%s", text)
+			}
+		})
+	}
+}
+
+// A Metrics or RequestMetrics hook that does not return normally is
+// logged with its stack and changes nothing (OBS-R02), from whichever
+// goroutine called it: the link's, the dispatcher or the application's
+// own. The client connects, interrogates and closes as without it.
+func TestMetricsHookPanicChangesNothing(t *testing.T) {
+	for _, hook := range []string{"OnConnect", "OnFrameSent", "OnFrameReceived", "OnRequest", "OnRequestDone", "OnDisconnect"} {
+		t.Run(hook, func(t *testing.T) {
+			t.Cleanup(leakcheck.Check(t))
+			st := newStation(t)
+			var mu sync.Mutex
+			var logs bytes.Buffer
+			c, err := client.New(st.addr, client.WithParams(testutil.Params()), client.WithRequestTimeout(3*time.Second),
+				client.WithMetrics(stopMetrics{stop: hook}),
+				client.WithLogger(iec60870.NewStdLogger(log.New(writerFunc(func(p []byte) (int, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					return logs.Write(p)
+				}), "", 0))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Connect(context.Background()); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			if _, err := c.Interrogate(context.Background(), stationCA, asdu.QOIStation); err != nil {
+				t.Fatalf("Interrogate: %v", err)
+			}
+			if s := c.State(); s != iec104.StateStarted {
+				t.Errorf("state %s, want started", s)
+			}
+			within(t, "Close", func() { _ = c.Close() })
+			mu.Lock()
+			text := logs.String()
+			mu.Unlock()
+			if hook != "OnDisconnect" && (!strings.Contains(text, "did not return normally") || !strings.Contains(text, "Metrics."+hook)) {
+				t.Errorf("no log entry naming %s:\n%s", hook, text)
 			}
 		})
 	}

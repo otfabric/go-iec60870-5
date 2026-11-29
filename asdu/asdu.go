@@ -3,6 +3,7 @@
 package asdu
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 )
@@ -67,6 +68,24 @@ func (a *ASDU) Reply(cause Cause, negative bool) *ASDU {
 	r.Cause = cause
 	r.Negative = negative
 	return &r
+}
+
+// Clone returns a copy of a that shares no memory with it: its own
+// information objects, Raw octets and file segment data.
+func (a *ASDU) Clone() *ASDU {
+	c := *a
+	c.Raw = bytes.Clone(a.Raw)
+	if a.Objects != nil {
+		c.Objects = make([]InformationObject, len(a.Objects))
+		for i, obj := range a.Objects {
+			if seg, ok := obj.(FileSegment); ok {
+				seg.Data = bytes.Clone(seg.Data)
+				obj = seg
+			}
+			c.Objects[i] = obj
+		}
+	}
+	return &c
 }
 
 // Len returns the number of information objects, or RawCount for an ASDU

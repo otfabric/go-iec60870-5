@@ -41,9 +41,11 @@ type Session struct {
 	// metrics are the metrics of the server as the session calls them,
 	// nil without metrics.
 	metrics iec104.Metrics
-	ready   chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
+	// seq counts the ASDUs received, on the dispatcher only.
+	seq    uint64
+	ready  chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // newSession starts the protocol machine on conn. The callbacks wait for
@@ -87,6 +89,9 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 				m.OnConnect(s.conn.RemoteAddr())
 			}
 			s.log.Info("session connected")
+			if srv.opts.observer.Connection != nil {
+				srv.observeConn(ConnectionEvent{Kind: ConnectionOpened, SessionID: s.id, Remote: s.conn.RemoteAddr(), Group: s.group.name})
+			}
 			s.notify(iec104.StateStopped, nil)
 		},
 		OnASDU: func(raw []byte) {
@@ -109,7 +114,23 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 	}
 	s.link = link.New(conn, cfg)
 	s.lk.CompareAndSwap(nil, s.link)
+	// The context ends with the link, not only when the dispatcher reports
+	// the end: a callback that blocks on the dispatcher is told at once.
+	go func() {
+		select {
+		case <-s.link.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	return s
+}
+
+// ended reports whether the session has ended or is ending: its link
+// terminated or closing, taken over in its redundancy group, or the server
+// closed.
+func (s *Session) ended() bool {
+	return s.ctx.Err() != nil || s.link.Ending() || s.takenOver.Load() || s.srv.isClosed()
 }
 
 // call runs the application callback name. One that does not return
@@ -121,6 +142,12 @@ func (s *Session) call(name string, f func()) bool {
 		return false
 	}
 	return true
+}
+
+// observeMetrics runs the Metrics hook name. One that panics is logged
+// with its stack and changes nothing else: the session goes on.
+func (s *Session) observeMetrics(name string, f func()) {
+	_ = callback.Call(s.log, name, f)
 }
 
 // abort ends the session from any of its goroutines without waiting:
@@ -143,23 +170,23 @@ type sessionMetrics struct {
 }
 
 func (sm sessionMetrics) OnConnect(remote net.Addr) {
-	sm.s.call("Metrics.OnConnect", func() { sm.m.OnConnect(remote) })
+	sm.s.observeMetrics("Metrics.OnConnect", func() { sm.m.OnConnect(remote) })
 }
 
 func (sm sessionMetrics) OnDisconnect(remote net.Addr, err error) {
-	sm.s.call("Metrics.OnDisconnect", func() { sm.m.OnDisconnect(remote, err) })
+	sm.s.observeMetrics("Metrics.OnDisconnect", func() { sm.m.OnDisconnect(remote, err) })
 }
 
 func (sm sessionMetrics) OnFrameSent(remote net.Addr, f apci.Frame, size int) {
-	sm.s.call("Metrics.OnFrameSent", func() { sm.m.OnFrameSent(remote, f, size) })
+	sm.s.observeMetrics("Metrics.OnFrameSent", func() { sm.m.OnFrameSent(remote, f, size) })
 }
 
 func (sm sessionMetrics) OnFrameReceived(remote net.Addr, f apci.Frame, size int) {
-	sm.s.call("Metrics.OnFrameReceived", func() { sm.m.OnFrameReceived(remote, f, size) })
+	sm.s.observeMetrics("Metrics.OnFrameReceived", func() { sm.m.OnFrameReceived(remote, f, size) })
 }
 
 func (sm sessionMetrics) OnDecodeError(remote net.Addr, err error) {
-	sm.s.call("Metrics.OnDecodeError", func() { sm.m.OnDecodeError(remote, err) })
+	sm.s.observeMetrics("Metrics.OnDecodeError", func() { sm.m.OnDecodeError(remote, err) })
 }
 
 // start releases the callbacks of the session, the first of which
@@ -196,17 +223,23 @@ func (s *Session) onClose(err error) {
 	} else {
 		s.log.Info("session closed")
 	}
+	if s.srv.opts.observer.Connection != nil {
+		s.srv.observeConn(ConnectionEvent{Kind: ConnectionClosed, SessionID: s.id, Remote: s.conn.RemoteAddr(), Group: s.group.name, Err: err})
+	}
 	s.notify(iec104.StateDisconnected, err)
 }
 
 func (s *Session) onASDU(raw []byte) {
 	o := &s.srv.opts
+	s.seq++
+	seq := s.seq
 	a, err := asdu.Decode(raw, o.asduParams)
 	if err != nil {
 		if m := s.metrics; m != nil {
 			m.OnDecodeError(s.conn.RemoteAddr(), err)
 		}
 		s.log.Warn("dropping undecodable ASDU", "error", err)
+		s.observe(seq, nil, OutcomeUndecodable, err)
 		return
 	}
 	if ep := s.Security(); ep != nil && !ep.PermitsASDU(a) {
@@ -214,19 +247,28 @@ func (s *Session) onASDU(raw []byte) {
 			return // the security event handler ended the session
 		}
 		s.log.Warn("request not permitted by the roles of the controlling station", "asdu", a.String())
+		s.observe(seq, a, OutcomeNotPermitted, sec.ErrNotPermitted)
 		_ = s.Reply(a, asdu.CauseNotAuthorized, true)
 		return
 	}
 	if o.commonAddrs != nil && !o.asduParams.IsBroadcast(a.CommonAddr) {
 		if _, ok := o.commonAddrs[a.CommonAddr]; !ok {
+			s.observe(seq, a, OutcomeUnknownCommonAddr, nil)
 			_ = s.Reject(a, asdu.CauseUnknownCommonAddr)
 			return
 		}
 	}
+	if f := o.authorize; f != nil {
+		if !s.authorize(f, seq, a) {
+			return
+		}
+	} else if o.observer.Request != nil {
+		s.observe(seq, a, OutcomePassed, nil)
+	}
 	if hm, ok := o.metrics.(iec104.HandlerMetrics); ok {
 		begin := time.Now()
 		defer func() {
-			s.call("HandlerMetrics.OnHandled", func() { hm.OnHandled(s.conn.RemoteAddr(), a.Type, a.Cause, time.Since(begin)) })
+			s.observeMetrics("HandlerMetrics.OnHandled", func() { hm.OnHandled(s.conn.RemoteAddr(), a.Type, a.Cause, time.Since(begin)) })
 		}()
 	}
 	defer func() {

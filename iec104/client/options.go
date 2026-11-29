@@ -95,6 +95,9 @@ type options struct {
 	// collecting request returns; zero is no bound.
 	maxResult int
 	security  *sec.Endpoint
+	// allowed, when not nil, is the set of type identifications the client
+	// may send (WithAllowedTypes).
+	allowed map[asdu.TypeID]struct{}
 	// randN, when not nil, replaces rand.Int64N as the source of the
 	// jitter of the backoff delays. Tests only.
 	randN func(n int64) int64
@@ -359,4 +362,21 @@ func WithSwitchHandler(f func(active *Client)) Option {
 // bounds every attempt, whatever the context.
 func WithRequestTimeout(d time.Duration) Option {
 	return func(o *options) { o.requestTimeout = d }
+}
+
+// WithAllowedTypes restricts what the client may send to the given type
+// identifications: a request or [Client.Send] of any other type fails with
+// [iec104.ErrTypeNotAllowed] before anything is sent, and each refusal is
+// logged. It is a decision point for the operations the application
+// sends, set in one place for every component that uses the client, and a
+// table: called with no types it allows nothing. Without it every type is
+// allowed. The list is copied; the APCI (STARTDT, STOPDT, TESTFR) and the
+// key management of [WithSecurity] are not restricted.
+func WithAllowedTypes(types ...asdu.TypeID) Option {
+	return func(o *options) {
+		o.allowed = make(map[asdu.TypeID]struct{}, len(types))
+		for _, t := range types {
+			o.allowed[t] = struct{}{}
+		}
+	}
 }

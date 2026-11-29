@@ -131,6 +131,16 @@ Server methods: `Send` (class 1), `SendClass`, `Pending`, `Reply`,
 `Confirm`, `Negative`, `Terminate`, `Reject`, `State`, `Params`, `Close`,
 `Done`, `Err`.
 
+`server.Config.Authorizer` (`func(ctx, server.Request) error`) decides every
+control-direction ASDU before the Handler: nil allows, an error refuses with
+a negative confirmation or as `*server.Refusal{Cause, Silent}` selects, a
+panic refuses that ASDU, and a nil returned after Close refuses
+(`iec101.ErrDecisionEnded`). `server.Config.OnRequest` receives a
+`server.RequestEvent` with the `Outcome` of every ASDU, keyed by `Seq`. A
+Handler or Authorizer that ends its goroutine (`runtime.Goexit`) stops the
+server with `iec101.ErrCallbackExited`. See
+[SECURITY.md](SECURITY.md#decision-points-sec-r02).
+
 ## Packages `iec102` and `iec103`
 
 IEC 60870-5-102 (`iec102`, `iec102/client`, `iec102/server`,

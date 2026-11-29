@@ -50,6 +50,38 @@ func (c *counters) OnRequestDone(_ net.Addr, _ asdu.TypeID, _ asdu.CommonAddr, d
 }
 func (c *counters) OnRetry(net.Addr, asdu.TypeID, asdu.CommonAddr, int, error) { c.retries.Add(1) }
 
+// The optional interfaces are found by a type assertion on the value given
+// to WithMetrics: a wrapper that does not implement them loses them
+// without a word. Asserting them at compile time keeps them.
+var (
+	_ iec104.Metrics        = (*counters)(nil)
+	_ iec104.RequestMetrics = (*counters)(nil)
+)
+
+// audit receives the station's security-relevant facts as typed values.
+// It must return at once: an application that writes them elsewhere owns
+// its own bounded queue.
+func audit() server.Observer {
+	return server.Observer{
+		Connection: func(ev server.ConnectionEvent) {
+			fmt.Printf("station: connection %d %s from %s (reason %s, %v)\n", ev.SessionID, ev.Kind, ev.Remote, ev.Reason, ev.Err)
+		},
+		Request: func(ev server.RequestEvent) {
+			fmt.Printf("station: session %d request %d %s ioa %d: %s\n", ev.SessionID, ev.Seq, ev.Type, ev.IOA, ev.Outcome)
+		},
+	}
+}
+
+// readOnly is a decision point: it allows reads and interrogations and
+// refuses everything else before the handler sees it.
+func readOnly(_ context.Context, req server.Request) error {
+	switch req.ASDU.Type {
+	case asdu.C_RD_NA_1, asdu.C_IC_NA_1:
+		return nil
+	}
+	return &server.Refusal{Cause: asdu.CauseUnknownType}
+}
+
 func main() {
 	// One slog handler for both sides; Debug would log every APDU.
 	logger := iec60870.NewSlogLogger(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -63,6 +95,7 @@ func main() {
 		_ = s.Send(s.Context(), asdu.New(asdu.CauseRequest, req.CommonAddr, asdu.MeasuredFloat{IOA: req.First().Address(), Value: 21.5}))
 	})
 	srv, err := server.New(mux, server.WithCommonAddrs(1), server.WithLogger(logger),
+		server.WithObserver(audit()), server.WithAuthorizer(readOnly),
 		server.WithStateHandler(func(s *server.Session, state iec104.State, err error) {
 			fmt.Printf("station: session %d is %s (%v)\n", s.ID(), state, err)
 		}))

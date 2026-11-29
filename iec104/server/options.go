@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 
@@ -30,6 +31,8 @@ type options struct {
 	accept      func(remote net.Addr) bool
 	onState     func(s *Session, state iec104.State, err error)
 	security    func(group string, aim uint16) (*sec.Endpoint, error)
+	authorize   func(ctx context.Context, req Request) error
+	observer    Observer
 	// failpoint, when not nil, is called at named points inside the
 	// server where a test wants to hold it. Tests only.
 	failpoint func(name string)
@@ -54,10 +57,21 @@ func WithASDUParams(p asdu.Params) Option {
 	return func(o *options) { o.asduParams = p }
 }
 
-// WithTLS makes [Server.ListenAndServe] accept TLS connections, as profiled
-// by IEC 62351-3. Set cfg.ClientAuth to tls.RequireAndVerifyClientCert to
-// authenticate controlling stations. It has no effect on [Server.Serve],
-// which uses the listener it is given.
+// WithTLS makes the server accept TLS connections only, as profiled by
+// IEC 62351-3: [Server.ListenAndServe] listens with cfg, and
+// [Server.Serve] runs the handshake with cfg on every accepted connection
+// that is not already a *tls.Conn (from a TLS listener given to Serve,
+// whose own configuration then applies). Set cfg.ClientAuth to
+// tls.RequireAndVerifyClientCert to authenticate controlling stations;
+// the server adds no check of its own to the configuration.
+//
+// The tls.Config is how an application admits controlling stations by
+// their certificate: VerifyConnection (or VerifyPeerCertificate) sees the
+// verified chains and refuses with an error, which closes the connection
+// before a session exists, reported as [RejectTLSHandshake]. It is a
+// decision point of the transport, asked once per connection; the
+// session it admits lasts until it ends or [Session.Close] ends it, and
+// a certificate that expires meanwhile is not asked about again.
 //
 // The server completes the handshake of each connection, within t0, on the
 // goroutine that accepted it, and the callbacks of the tls.Config
@@ -80,6 +94,12 @@ func WithLogger(l iec60870.Logger) Option {
 }
 
 // WithMetrics sets the metrics callbacks. Nil, the default, disables them.
+// The server also uses [iec104.HandlerMetrics] when m implements it,
+// found by a type assertion on m: a wrapper around another Metrics value
+// must implement and forward it, or it is not called. A hook that does not
+// return normally is logged with its stack and changes nothing: the
+// session goes on. One that ends its goroutine (runtime.Goexit) ends the
+// session with [iec104.ErrCallbackExited].
 func WithMetrics(m iec104.Metrics) Option {
 	return func(o *options) { o.metrics = m }
 }
@@ -108,6 +128,15 @@ func WithCommonAddrs(addrs ...asdu.CommonAddr) Option {
 // WithAccept installs a filter for incoming connections, for example an
 // allow-list of controlling station addresses. A connection for which f
 // returns false is closed before any protocol exchange.
+//
+// f is a decision point on the network address, the only identity known
+// at that moment, and is asked once per connection before the TLS
+// handshake, on the goroutine that serves that one connection; it delays
+// no other. A filter that does not return normally, or ends its
+// goroutine, rejects the connection. One that returns true after
+// [Server.Close] does not open a session. What it admits lasts as long
+// as the connection: STARTDT, STOPDT and, in a redundancy group, taking
+// over from another connection; [Session.Close] ends it.
 func WithAccept(f func(remote net.Addr) bool) Option {
 	return func(o *options) { o.accept = f }
 }

@@ -35,6 +35,9 @@ var (
 	ErrBusy           // identical request or conflicting procedure pending
 	ErrInHandler      // client request method called from inside a handler
 	ErrInvalidOption  // option value a client or server cannot be built with
+	ErrCallbackExited // a callback ended its goroutine (runtime.Goexit); connection closed
+	ErrTypeNotAllowed // client.WithAllowedTypes refused the type; nothing sent
+	ErrDecisionEnded  // a server authorizer allowed after the session ended; refused
 )
 
 type NegativeError struct{ ASDU *asdu.ASDU }
@@ -130,12 +133,13 @@ func (c *Client) Addr() string
 | `WithStartHandler(func(context.Context, *Client))` | none | Runs on its own goroutine after every connect and reconnect that started data transfer |
 | `WithSwitchHandler(func(*Client))` | none | `Group` only: the active connection changed |
 | `WithRequestTimeout(time.Duration)` | 10s | Bound for request methods when the context has no deadline, and for every attempt with `WithRetry`; ≤ 0 disables |
+| `WithAllowedTypes(...asdu.TypeID)` | all | Decision point for what the client sends: any other type fails with `iec104.ErrTypeNotAllowed` before anything is sent; no types allows nothing |
 | `WithMaxResult(int)` | `DefaultMaxResult` (65536) | Bound of what one collecting request returns: the ASDUs of `Interrogate` and `CounterInterrogate`, the entries of `ListFiles`. The answer beyond it ends the request with the results so far and an error wrapping `telecontrol.ErrResultLimit`, not retried; 0 is the default, negative is no bound |
 | `WithTLS(*tls.Config)` | none | TLS on top of the dialled connection |
 | `WithSecurity(*sec.Endpoint)` | none | IEC 62351-5 application-layer security; the endpoint must have role `sec.Controlling`. `Connect` returns once the secure session is established; share one endpoint among the clients of a `Group`, which serve one controlled station |
 | `WithDialer(Dialer)` | `net.Dialer` | Custom transport |
 | `WithLogger(iec60870.Logger)` | silent | Logging |
-| `WithMetrics(iec104.Metrics)` | none | Metrics callbacks |
+| `WithMetrics(iec104.Metrics)` | none | Metrics callbacks; `HandlerMetrics` found by type assertion (a wrapper must forward it); a panic changes nothing |
 
 ```go
 type Handler interface{ HandleASDU(a *asdu.ASDU) }
@@ -342,9 +346,11 @@ var ErrServerClosed error
 | `WithRedundancyGroups(...RedundancyGroup)` | one group `default` for every client | Which clients form a redundancy group, of which one is started at a time; a client no group allows is turned away |
 | `WithEventQueue(int)` | 1024 | Events buffered per redundancy group; the oldest is dropped when full |
 | `WithMaxSessions(int)` | unlimited | Close connections beyond the limit on accept; TLS handshakes in progress count |
-| `WithAccept(func(net.Addr) bool)` | all | Filter connections before any exchange |
+| `WithAccept(func(net.Addr) bool)` | all | Filter connections by address before any exchange; asked once per connection; panic or `runtime.Goexit` rejects |
+| `WithAuthorizer(func(ctx, server.Request) error)` | none | Decision point for every ASDU before the `Handler` (after the IEC 62351-5 roles and `WithCommonAddrs`). nil allows; an error refuses with a negative confirmation, or as `*server.Refusal{Cause, Silent}` selects; a panic refuses that ASDU; a nil returned after the session ended refuses (`iec104.ErrDecisionEnded`). `Request{Session, Seq, ASDU}`, `ASDU` a copy. See [SECURITY.md](../../SECURITY.md#decision-points-sec-r02) |
+| `WithObserver(server.Observer{Connection, Request})` | none | Typed facts: `ConnectionEvent` (rejected with a `RejectReason`, opened, closed; keyed by `SessionID`) and `RequestEvent` (the `Outcome` of every ASDU, keyed by `SessionID` and `Seq`), on the goroutine named in [OBSERVABILITY.md](../../OBSERVABILITY.md#security-relevant-facts); a panic changes nothing |
 | `WithStateHandler(func(*Session, iec104.State, error))` | none | Session accepted / started / stopped / ended |
-| `WithTLS(*tls.Config)` | none | TLS in `ListenAndServe` |
+| `WithTLS(*tls.Config)` | none | TLS only: `ListenAndServe` listens with it and `Serve` runs the handshake with it on every connection that is not already a `*tls.Conn`; `VerifyConnection` admits by certificate |
 | `WithSecurity(func(group string, aim uint16) (*sec.Endpoint, error))` | none | IEC 62351-5 application-layer security: one endpoint, role `sec.Controlled`, per controlling station (AIM) and redundancy group, made when that station is first heard; an error refuses the AIM. A connection is bound to the association its first security message names once a message on it is authenticated (a Station Association or Session Key Change that completes, or Secure Data under the current keys); until then its key management runs apart and changes nothing of the association, and an association no message authenticated is not kept. Unprotected ASDUs are discarded; requests the endpoint's `Roles` do not permit are refused with `asdu.CauseNotAuthorized` before the handler; without MONITOR DATA no monitor-direction data goes to the association (`Session.Send` fails with `sec.ErrNotPermitted`, `Broadcast` skips it, `Enqueue` drops the event); statistic reports of `sec.Config.Reports` go out with the endpoint's output |
 | `WithLogger(iec60870.Logger)` | silent | Logging |
 | `WithMetrics(iec104.Metrics)` | none | Metrics callbacks |
@@ -975,7 +981,7 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
   any method. A switch handler (`WithSwitchHandler`) is called one call at a
   time, in order, and may call the group, `Switchover` and `Close` included.
 - A client `Handler`, state handler, start handler, switch handler,
-  `Dialer`, `Metrics` hook (`RequestMetrics` included), callback of the
+  `Dialer`, callback of the
   `tls.Config` of `WithTLS` (`GetClientCertificate`,
   `VerifyPeerCertificate`, `VerifyConnection`) or `sec.Config.OnEvent` of
   the `WithSecurity` endpoint that does not return normally is logged
@@ -987,7 +993,11 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
 - A logger call that does not return normally, of a client or a server,
   loses its entry and is written once more through `Errorf` as `logger
   did not return normally`; the client, the server and the session go on.
-- A server `Handler`, state handler, `Metrics` hook, `WithAccept` filter,
+- A `Metrics`, `RequestMetrics` or `HandlerMetrics` hook or an `Observer`
+  function that panics is logged with its stack and changes nothing. A
+  callback that ends its goroutine (`runtime.Goexit`) closes its
+  connection with `iec104.ErrCallbackExited`, or rejects it.
+- A server `Handler`, state handler, `WithAccept` filter,
   `WithSecurity` endpoint factory, `sec.Config.OnEvent` of a session's
   endpoint, or callback of the `tls.Config` of `WithTLS` or of a TLS
   listener given to `Serve` (`GetCertificate`, `GetConfigForClient`,

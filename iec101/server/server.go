@@ -97,6 +97,14 @@ type Config struct {
 	OnState func(s iec101.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
+
+	// Authorizer, when set, decides every control-direction ASDU before the
+	// Handler sees it; see [Request] for what it is asked and how a refusal
+	// is answered.
+	Authorizer func(ctx context.Context, req Request) error
+	// OnRequest, when set, is told the outcome of every ASDU the
+	// controlling station sent; see [RequestEvent].
+	OnRequest func(RequestEvent)
 }
 
 // ErrQueueFull reports that an ASDU could not be queued for transmission.
@@ -383,6 +391,7 @@ func (s *Server) receive(data []byte) bool {
 	a, err := asdu.Decode(data, s.cfg.ASDU)
 	if err != nil {
 		s.log.Warn("undecodable ASDU dropped", "error", err)
+		s.observe(0, nil, OutcomeUndecodable, err)
 		return true // the link layer accepted the frame
 	}
 	select {
@@ -395,15 +404,40 @@ func (s *Server) receive(data []byte) bool {
 
 func (s *Server) handle() {
 	defer s.wg.Done()
+	// A Handler or Authorizer that ends this goroutine (runtime.Goexit)
+	// would leave the station without anyone to take its requests: it is
+	// stopped instead.
+	normal := false
+	defer func() {
+		if !normal {
+			s.log.Error("callback ended its goroutine", "goroutine", "handler")
+			s.stop(iec101.ErrCallbackExited)
+		}
+	}()
+	s.handleLoop()
+	normal = true
+}
+
+func (s *Server) handleLoop() {
 	s.handlerID.Store(callback.Goroutine())
+	var seq uint64
 	for {
 		select {
 		case a := <-s.in:
 			if s.ctx.Err() != nil {
 				return // closed from a callback
 			}
+			seq++
 			if s.cfg.Strict && !s.admit(a) {
+				s.observe(seq, a, OutcomeProfileRefused, iec101.ErrProfile)
 				continue
+			}
+			if f := s.cfg.Authorizer; f != nil {
+				if !s.authorize(f, seq, a) {
+					continue
+				}
+			} else if s.cfg.OnRequest != nil {
+				s.observe(seq, a, OutcomePassed, nil)
 			}
 			h := s.cfg.Handler
 			if h == nil {
@@ -541,6 +575,18 @@ func (u balancedUser) Reset(user bool) {
 
 func (s *Server) runBalanced() {
 	defer s.wg.Done()
+	normal := false
+	defer func() {
+		if !normal {
+			s.log.Error("callback ended its goroutine", "goroutine", "supervisor")
+			s.stop(iec101.ErrCallbackExited)
+		}
+	}()
+	s.superviseBalanced()
+	normal = true
+}
+
+func (s *Server) superviseBalanced() {
 	s.superID.Store(callback.Goroutine())
 	for s.ctx.Err() == nil {
 		if err := s.bal.Init(s.ctx); err != nil {

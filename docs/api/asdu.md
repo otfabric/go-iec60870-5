@@ -293,6 +293,14 @@ func (a *ASDU) AppendEncode(b []byte, p Params) ([]byte, error)
 
 AppendEncode appends the wire encoding of a under the layout p to b.
 
+#### func (ASDU) Clone
+
+```go
+func (a *ASDU) Clone() *ASDU
+```
+
+Clone returns a copy of a that shares no memory with it: its own information objects, Raw octets and file segment data.
+
 #### func (ASDU) Encode
 
 ```go

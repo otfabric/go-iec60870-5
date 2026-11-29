@@ -70,6 +70,10 @@ Defaults of [Config](#type-config).
 var (
 	// ErrClosed reports an operation on a closed station.
 	ErrClosed = errors.New("link: closed")
+	// ErrCallbackExited reports a station stopped because a callback
+	// ended the goroutine it ran on (runtime.Goexit) instead of returning;
+	// Err reports it wrapped in ErrClosed.
+	ErrCallbackExited = errors.New("link: callback ended its goroutine")
 	// ErrTimeout reports that the secondary did not answer within
 	// Config.Timeout after Config.Retries repetitions.
 	ErrTimeout = errors.New("link: no response")

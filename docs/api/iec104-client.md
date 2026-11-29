@@ -534,6 +534,14 @@ func WithASDUParams(p asdu.Params) Option
 
 WithASDUParams overrides the ASDU layout. IEC 60870-5-104 fixes it to [asdu.IEC104](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#IEC104), so this is only needed for non-conformant devices or to set the time zone of time tags with [asdu.Params.In](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#Params.In).
 
+#### func WithAllowedTypes
+
+```go
+func WithAllowedTypes(types ...asdu.TypeID) Option
+```
+
+WithAllowedTypes restricts what the client may send to the given type identifications: a request or [Client.Send](#func-client-send) of any other type fails with [iec104.ErrTypeNotAllowed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrTypeNotAllowed) before anything is sent, and each refusal is logged. It is a decision point for the operations the application sends, set in one place for every component that uses the client, and a table: called with no types it allows nothing. Without it every type is allowed. The list is copied; the APCI (STARTDT, STOPDT, TESTFR) and the key management of [WithSecurity](#func-withsecurity) are not restricted.
+
 #### func WithAutoStart
 
 ```go

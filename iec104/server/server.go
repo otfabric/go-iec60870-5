@@ -118,6 +118,11 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		}
 	}
 	srv.groups = groups
+	if o.metrics != nil {
+		// The optional interfaces are found by type assertion: say which.
+		_, hm := o.metrics.(iec104.HandlerMetrics)
+		srv.log.Info("metrics configured", "handler_metrics", hm)
+	}
 	return srv, nil
 }
 
@@ -197,20 +202,32 @@ func (s *Server) Serve(ln net.Listener) error {
 
 func (s *Server) accept(conn net.Conn) {
 	remote := conn.RemoteAddr()
+	// A callback that ends this goroutine (runtime.Goexit) instead of
+	// returning, the accept filter or one of the tls.Config, must not
+	// leave the connection open: it is closed here, and reported.
+	handed := false
+	var grp *group
+	defer func() {
+		if !handed {
+			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "callback ended its goroutine")
+			s.reject(conn, grp, RejectCallback, iec104.ErrCallbackExited)
+		}
+	}()
 	if f := s.opts.accept; f != nil {
 		ok := false
-		if callback.Call(s.log, "accept filter", func() { ok = f(remote) }) != nil {
+		if err := callback.Call(s.log, "accept filter", func() { ok = f(remote) }); err != nil {
+			handed = true
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "accept filter did not return normally")
-			_ = conn.Close()
+			s.reject(conn, nil, RejectCallback, err)
 			return
 		}
 		if !ok {
+			handed = true
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "not accepted")
-			_ = conn.Close()
+			s.reject(conn, nil, RejectNotAccepted, nil)
 			return
 		}
 	}
-	var grp *group
 	for _, g := range s.groups {
 		if g.allows(remote) {
 			grp = g
@@ -218,36 +235,56 @@ func (s *Server) accept(conn net.Conn) {
 		}
 	}
 	if grp == nil {
+		handed = true
 		s.log.Warn("connection rejected", "remote", remote.String(), "reason", "no redundancy group allows the client")
-		_ = conn.Close()
+		s.reject(conn, nil, RejectNoGroup, nil)
 		return
 	}
-	if err := s.handshake(conn); err != nil {
-		if errors.Is(err, errTLSCallback) {
-			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "tls.Config callback did not return normally")
-		} else {
-			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+	if s.opts.tls != nil {
+		if _, ok := conn.(*tls.Conn); !ok {
+			// WithTLS is in force on every listener: a plain one given to
+			// Serve gets the handshake too.
+			conn = tls.Server(conn, s.opts.tls)
 		}
-		_ = conn.Close()
+	}
+	if err := s.handshake(conn); err != nil {
+		handed = true
+		switch {
+		case errors.Is(err, errTLSCallback):
+			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "tls.Config callback did not return normally")
+			s.reject(conn, grp, RejectCallback, err)
+		case errors.Is(err, errSessionLimit):
+			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.reject(conn, grp, RejectSessionLimit, err)
+		case errors.Is(err, ErrServerClosed):
+			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.reject(conn, grp, RejectServerClosed, err)
+		default:
+			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.reject(conn, grp, RejectTLSHandshake, err)
+		}
 		return
 	}
 	s.mu.Lock()
 	switch {
 	case s.closed:
 		s.mu.Unlock()
-		_ = conn.Close()
+		handed = true
+		s.reject(conn, grp, RejectServerClosed, ErrServerClosed)
 		return
 	case s.opts.maxSessions > 0 && len(s.sessions) >= s.opts.maxSessions:
 		s.mu.Unlock()
+		handed = true
 		s.log.Warn("connection rejected", "remote", remote.String(), "reason", "session limit reached",
 			"limit", s.opts.maxSessions)
-		_ = conn.Close()
+		s.reject(conn, grp, RejectSessionLimit, errSessionLimit)
 		return
 	}
 	sess := newSession(s, conn, grp)
 	s.sessions[sess] = struct{}{}
 	s.live[sess] = struct{}{}
 	s.mu.Unlock()
+	handed = true
 	sess.start()
 	go func() {
 		<-sess.link.Dispatched()

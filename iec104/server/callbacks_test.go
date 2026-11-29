@@ -96,19 +96,21 @@ func (panickingMetrics) OnHandled(_ net.Addr, typ asdu.TypeID, _ asdu.Cause, _ t
 	}
 }
 
-// Metrics hooks that do not return normally end the session they were
-// called for, on the protocol goroutine as on the dispatcher.
-func TestMetricsPanicClosesOnlyItsSession(t *testing.T) {
+// Metrics hooks that do not return normally change nothing (OBS-R02): the
+// command is handled and answered, on the protocol goroutine as on the
+// dispatcher, and the session goes on.
+func TestMetricsPanicChangesNothing(t *testing.T) {
 	srv, addr := serve(t, server.HandlerFunc(confirmAll), server.WithLogger(iec60870.NopLogger()),
 		server.WithMetrics(panickingMetrics{}))
 	c1 := connect(t, addr)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	c := connect(t, addr)
 	for _, obj := range []asdu.InformationObject{asdu.SingleCommand{IOA: 1}, asdu.DoubleCommand{IOA: 1}} {
-		c := connect(t, addr)
+		if err := c.Command(ctx, 1, obj); err != nil {
+			t.Fatalf("%T: %v", obj, err)
+		}
 		stillServes(t, srv, c1, 2)
-		_ = c.Command(ctx, 1, obj)
-		stillServes(t, srv, c1, 1)
 	}
 }
 

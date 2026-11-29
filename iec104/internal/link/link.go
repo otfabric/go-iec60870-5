@@ -234,6 +234,9 @@ type Link struct {
 	wake    chan struct{}
 
 	closeOnce sync.Once
+	// exited is set when a callback ended the dispatcher's goroutine: the
+	// link then terminates with ErrCallbackExited instead of ErrClosed.
+	exited    atomic.Bool
 	isStarted atomic.Bool
 
 	errMu sync.Mutex
@@ -328,6 +331,28 @@ func (l *Link) Shutdown() {
 		// Unblocks a write the loop may be stuck in.
 		_ = l.conn.Close()
 	})
+}
+
+// Ending reports whether the link has terminated or its owner has begun
+// closing it.
+func (l *Link) Ending() bool {
+	select {
+	case <-l.closeCh:
+		return true
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// shutdownWith begins closing the link, which then ends with err instead
+// of ErrClosed, unless it has already terminated.
+func (l *Link) shutdownWith(err error) {
+	if errors.Is(err, iec104.ErrCallbackExited) {
+		l.exited.Store(true)
+	}
+	l.Shutdown()
 }
 
 // Drop ends the link as a lost connection: unlike Close it is reported to
@@ -494,6 +519,15 @@ func readError(err error) error {
 func (l *Link) run() {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
+	// A callback on this goroutine (Metrics, the logger) that ends it with
+	// runtime.Goexit would leave the connection open and the link without
+	// an end: it is terminated here instead.
+	normal := false
+	defer func() {
+		if !normal {
+			l.shutdown(iec104.ErrCallbackExited)
+		}
+	}()
 
 	var err error
 	for err == nil {
@@ -559,8 +593,12 @@ func (l *Link) run() {
 		// Close also closes the connection, which may surface first as a
 		// read or write error.
 		err = iec104.ErrClosed
+		if l.exited.Load() {
+			err = iec104.ErrCallbackExited
+		}
 	default:
 	}
+	normal = true
 	l.shutdown(err)
 }
 
@@ -1149,6 +1187,21 @@ func (l *Link) pop() event {
 
 func (l *Link) dispatch() {
 	defer close(l.dispatched)
+	// A callback that ends this goroutine with runtime.Goexit, which no
+	// recover sees, would leave the connection open and its owner without
+	// the end of the link: the link is terminated and, unless OnClose was
+	// the callback that ended it, its end reported with ErrCallbackExited.
+	normal, closeReported := false, false
+	defer func() {
+		if normal {
+			return
+		}
+		l.shutdownWith(iec104.ErrCallbackExited)
+		<-l.done
+		if !closeReported && l.cfg.OnClose != nil {
+			l.cfg.OnClose(iec104.ErrCallbackExited)
+		}
+	}()
 	l.dispatcher.Store(goid())
 	if l.cfg.OnOpen != nil {
 		l.cfg.OnOpen()
@@ -1182,9 +1235,11 @@ func (l *Link) dispatch() {
 				l.cfg.OnStopped(ev.epoch)
 			}
 		case evClose:
+			closeReported = true
 			if l.cfg.OnClose != nil {
 				l.cfg.OnClose(ev.err)
 			}
+			normal = true
 			return
 		}
 	}

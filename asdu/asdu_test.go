@@ -765,3 +765,19 @@ func BenchmarkDecode(b *testing.B) {
 		}
 	}
 }
+
+// Clone shares nothing with the original.
+func TestASDUClone(t *testing.T) {
+	a := &ASDU{Type: F_SG_NA_1, Cause: CauseFileTransfer, CommonAddr: 1, Raw: []byte{1, 2},
+		Objects: []InformationObject{FileSegment{IOA: 1, Data: []byte{3, 4}}}}
+	c := a.Clone()
+	c.Raw[0] = 9
+	c.Objects[0].(FileSegment).Data[0] = 9
+	c.Objects[0] = SingleCommand{IOA: 2}
+	if a.Raw[0] != 1 || a.Objects[0].(FileSegment).Data[0] != 3 {
+		t.Fatalf("original changed: %+v", a)
+	}
+	if n := (&ASDU{}).Clone(); n.Objects != nil || n.Raw != nil {
+		t.Fatalf("clone of an empty ASDU: %+v", n)
+	}
+}

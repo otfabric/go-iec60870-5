@@ -88,7 +88,8 @@ Plain IEC 60870-5-104 carries no authentication and no encryption: anyone who ca
 
 - `server.WithTLS` and `client.WithTLS` take a standard `*tls.Config`; the library does not weaken or override it. Set `MinVersion` to TLS 1.2 or later
 - For mutual authentication set `ClientAuth: tls.RequireAndVerifyClientCert` and `ClientCAs` on the server and `Certificates` on the client. Without it a TLS server still accepts commands from any client
-- Authorization is the handler's job: `Session.Conn()` returns the `*tls.Conn`, whose `ConnectionState().PeerCertificates` identifies the controlling station
+- Admission by certificate is the `tls.Config`'s: `VerifyConnection` (or `VerifyPeerCertificate`) sees the verified chains and refuses the connection with an error before a session exists. Authorization per request is `server.WithAuthorizer`'s (below): `Request.Session.Conn()` returns the `*tls.Conn`, whose `ConnectionState().PeerCertificates` identifies the controlling station
+- `server.WithTLS` is in force on every listener: `ListenAndServe` listens with it, and `Serve` runs the handshake with it on every accepted connection that is not already a `*tls.Conn`
 - Keep private keys out of source control and give key files restrictive permissions (`chmod 600`)
 - TLS protects the connection; the application-layer security of IEC 62351-5, below, protects the ASDUs end to end and authorizes per request. The two combine
 
@@ -164,6 +165,33 @@ Gaps against the TS, open:
 - `server.WithCommonAddrs` rejects ASDUs for stations the server does not represent
 - Validate every command in the handler (address, value range, select-before-operate state, interlocks) before acting on the process. The library checks the encoding, not the meaning
 
+### Decision points (SEC-R02)
+
+The library gives the application one place to refuse each class of operation a controlling station can ask for, so that its own admission and access rules hold at the library's boundary instead of in every handler.
+
+| Decision point | Class of operation | Kind | Goroutine | Grants |
+|---|---|---|---|---|
+| `server.WithAccept` | admission by network address, before the TLS handshake | supplemental | the one that serves that connection; it delays no other | the connection |
+| `server.WithRedundancyGroups` (address lists) | admission into a group, a table | supplemental | as above | the connection in that group |
+| `tls.Config` of `server.WithTLS` (`VerifyConnection`, `VerifyPeerCertificate`) | admission by verified certificate | the transport's own, offered whole | as above | the connection |
+| `server.WithSecurity` (`newEndpoint`, `sec.Config.Roles`) | the IEC 62351-5 association of an AIM, and the roles it may exercise | delegated: the factory must return the endpoint whose trust accepts only that station's certificate, and the roles that station holds | the session's | the association, until it is replaced or the session ends |
+| `server.WithAuthorizer` | every ASDU before the `Handler`: commands, set points, select and execute, interrogation, counter interrogation, read, clock synchronisation, reset process, test command, parameters, every ASDU of a file transfer | supplemental: after the roles and `WithCommonAddrs`, can only refuse | the session's, which calls the `Handler`; later ASDUs of that session wait, others do not | one ASDU |
+| `iec101/server.Config.Authorizer` | every control-direction ASDU before the `Handler` | supplemental: after `Params.Strict` | the handler goroutine; the link layer goes on answering polls | one ASDU |
+| `client.WithAllowedTypes` | what the application's own client may send | supplemental, a table: empty allows nothing, unset allows all | the caller's | each request, refused before anything is sent with `iec104.ErrTypeNotAllowed` |
+
+What each holds and when it ends:
+
+- **While a decision runs** the connection keeps its place in `WithMaxSessions` and its redundancy group; nothing of that ASDU is handled, and nothing is taken back before the decision returns or the session ends. A blocking decision grants nothing.
+- **Its context** (`WithAuthorizer`) is the session's: no deadline, cancelled when the session ends for any reason (the peer leaves, `Session.Close`, `Server.Close`, t1, a takeover in the redundancy group). A decision that returns nil after that has refused, with `iec104.ErrDecisionEnded`, and the `Handler` does not run. For `iec101/server` the context ends with `Close` or a stop, and a late allow refuses with `iec101.ErrDecisionEnded`. `WithAccept` has no context; one that returns true after `Server.Close` opens no session.
+- **A failure never grants.** An error refuses; a panic refuses that ASDU with the default answer and the session goes on; `runtime.Goexit` ends the session (IEC 104) or stops the station (IEC 101) with `ErrCallbackExited`. A decision that calls `Session.Close` or `Server.Close` has refused.
+- **Its input is a description**: `Request.ASDU` is a copy, with the values to be written; changing it changes nothing.
+- **Refused as the standard says**: by default the ASDU is mirrored with the P/N bit and, for an activation or deactivation, its confirmation cause (a negative confirmation, IEC 60870-5-101 7.2.3); `server.Refusal` selects another cause (for example `CauseUnknownIOA`, or `CauseNotAuthorized` of IEC TS 60870-5-7) or no answer. The error text is never sent. A refusal of an ASDU whose cause is neither activation nor deactivation (a read, a file transfer) mirrors the cause received, which the standard does not define for a refusal: an interpretation.
+- **What a grant lasts**: an ASDU decision grants that ASDU; select and execute are asked separately, and a time-tagged command is asked when it arrives, not when it takes effect. The admission of a connection grants the connection with STARTDT, STOPDT and, in a declared redundancy group, the takeover from another connection; the server does not ask again, also not when a client certificate expires. `Session.Close` ends what was granted.
+- **Identity**: `Session.RemoteAddr` is a network address and the redundancy group is chosen by it; the certificates of `Session.Conn()` are verified cryptographically when `ClientAuth` verifies them (`RequireAndVerifyClientCert`, or `VerifyClientCertIfGiven` when sent) and claimed by the peer otherwise; `Session.Security()` is verified cryptographically for every ASDU the `Handler` and the authorizer see. The originator address of an ASDU is claimed. On a serial line (IEC 101) the controlling station has no identity beyond the configured link address.
+- **Not asked** (exemptions): the APCI (STARTDT, STOPDT, TESTFR, S frames) that IEC 60870-5-104 5 makes the server answer; the IEC 62351-5 key management; an ASDU that does not decode, that the roles do not permit or whose common address is unknown, each answered by the library as before; for IEC 101 the link procedures of IEC 60870-5-2, among them the reset of user process that discards the queued data. Each is listed in [LIMITATIONS.md](LIMITATIONS.md#security).
+
+An application that must not execute a command without a durable audit record writes the record of intent in its authorizer and refuses when that fails; the outcome comes later from its handler, keyed by `Request.Seq` and `Session.ID`.
+
 ### Input Handling
 
 - Every received APDU and ASDU is length- and structure-checked before use; malformed input closes the connection (APDU) or is dropped (ASDU) and cannot cause a panic. The decoders are fuzzed
@@ -172,5 +200,7 @@ Gaps against the TS, open:
 - A TLS handshake must complete within `t0`; a peer that connects and stays silent does not hold a session
 - A request of `iec104/client` that collects ASDUs collects at most `WithMaxResult` of them (`DefaultMaxResult`, 65536; a negative value is no bound): `Interrogate`, `CounterInterrogate` with `asdu.FreezeRead` and `ListFiles` (its directory entries) then end with the results so far and an error wrapping `telecontrol.ErrResultLimit`. A request that waits for one answer queues at most 16 mirrors ahead of it. `GetFile` ends with `iec104.ErrProtocol` when the station announces more than 255 sections, the most a file can have. `telecontrol.Requester.Collect` queues at most `MaxResult` plus a small margin while its request is still being sent
 - A Handler, state handler, start handler or switch handler of `iec104/client` that does not return normally is logged with its stack and closes that client (or its group) only; the state handler is told "disconnected" with an error that wraps `iec104.ErrClosed`
-- A Handler, state handler, `Metrics` hook, `WithAccept` filter or `WithSecurity` endpoint factory of `iec104/server` that does not return normally is logged with its stack and closes that session (or rejects that connection) only; after a Handler panic no further ASDUs of that session are delivered
+- A Handler, state handler, `WithAccept` filter, `tls.Config` callback or `WithSecurity` endpoint factory of `iec104/server` that does not return normally is logged with its stack and closes that session (or rejects that connection) only; after a Handler panic no further ASDUs of that session are delivered
+- A `Metrics`, `HandlerMetrics` or `RequestMetrics` hook, or an `Observer` function, that panics is logged with its stack and changes nothing: the session or client goes on
+- A callback of `iec104/client`, `iec104/server`, `iec101/server` or the `link` stations that ends its goroutine with `runtime.Goexit`, which no `recover` sees, closes the connection (IEC 104) or stops the station (IEC 101, `link`) with `ErrCallbackExited` instead of leaving it open or without a goroutine: the place in `WithMaxSessions` is free again and the end is reported to the state handler, `Metrics.OnDisconnect` and `Observer.Connection`
 - A `FileServer` upload section holds no more capacity than its announced length

@@ -73,6 +73,61 @@ ProcessCommands lists the type identifications of the process commands, with and
 
 ## Types
 
+### type ConnectionEvent
+
+```go
+type ConnectionEvent struct {
+	Kind ConnectionKind
+	// SessionID is [Session.ID]: unique within the server for its
+	// lifetime, and zero for a rejected connection. It identifies one
+	// connection and is not a metric label.
+	SessionID uint64
+	// Remote is the network address of the controlling station.
+	Remote net.Addr
+	// Group is the redundancy group, empty when none was chosen.
+	Group string
+	// Reason is set for ConnectionRejected.
+	Reason RejectReason
+	// Err is the cause: of a rejection, when there is one, and why a
+	// session ended.
+	Err error
+}
+```
+
+ConnectionEvent is a fact about a connection.
+
+### type ConnectionKind
+
+```go
+type ConnectionKind uint8
+```
+
+ConnectionKind tells what a [ConnectionEvent](#type-connectionevent) reports.
+
+```go
+const (
+	// ConnectionRejected: the connection was closed before a session
+	// existed; Reason says why.
+	ConnectionRejected ConnectionKind = iota + 1
+	// ConnectionOpened: a session serves the connection. It is reported
+	// before the first state notification.
+	ConnectionOpened
+	// ConnectionClosed: the session ended and its connection is closed;
+	// Err says why, nil when the server or the application closed it.
+	ConnectionClosed
+)
+```
+
+The kinds of connection event.
+
+#### func (ConnectionKind) String
+
+```go
+func (k ConnectionKind) String() string
+```
+
+String returns the name of the kind.
+
 ### type File
 
 ```go
@@ -306,6 +361,27 @@ func (m *Mux) HandleFunc(t asdu.TypeID, f func(s *Session, req *asdu.ASDU))
 
 HandleFunc registers f for one type identification.
 
+### type Observer
+
+```go
+type Observer struct {
+	// Connection is told about every connection: rejected before a session
+	// exists, opened, and closed. Rejections are reported from the
+	// goroutine that accepted the connection, which serves no other; opened
+	// and closed from the session's goroutine, before the state handler,
+	// so in order with its ASDUs.
+	Connection func(ConnectionEvent)
+	// Request is told the outcome of every ASDU a controlling station sent:
+	// discarded, refused, or decided by the authorizer, on the session's
+	// goroutine and before the Handler runs.
+	Request func(RequestEvent)
+}
+```
+
+Observer receives the security-relevant facts of a server as typed values. Each field is optional; [WithObserver](#func-withobserver) installs them.
+
+The functions are called synchronously, from the goroutine named for each, and must return at once: forwarding the facts elsewhere is the application's, with its own bounded queue. A function that panics is logged and changes nothing the server does; one that ends its goroutine (runtime.Goexit) ends what that goroutine serves, as any callback does. The values are copies.
+
 ### type Option
 
 ```go
@@ -329,6 +405,24 @@ func WithAccept(f func(remote net.Addr) bool) Option
 ```
 
 WithAccept installs a filter for incoming connections, for example an allow-list of controlling station addresses. A connection for which f returns false is closed before any protocol exchange.
+
+f is a decision point on the network address, the only identity known at that moment, and is asked once per connection before the TLS handshake, on the goroutine that serves that one connection; it delays no other. A filter that does not return normally, or ends its goroutine, rejects the connection. One that returns true after [Server.Close](#func-server-close) does not open a session. What it admits lasts as long as the connection: STARTDT, STOPDT and, in a redundancy group, taking over from another connection; [Session.Close](#func-session-close) ends it.
+
+#### func WithAuthorizer
+
+```go
+func WithAuthorizer(f func(ctx context.Context, req Request) error) Option
+```
+
+WithAuthorizer installs a decision point for every ASDU a controlling station sends: f is asked before the [Handler](#type-handler) (and so before [Mux](#type-mux) and [FileServer](#type-fileserver)) sees the ASDU, and the ASDU reaches it only when f returns nil. It is supplemental: it runs after the checks the server makes itself, the roles of an IEC 62351-5 association ([WithSecurity](#func-withsecurity)) and the common addresses of [WithCommonAddrs](#func-withcommonaddrs), and can only refuse what they let through. Without it every ASDU that passes them is handled.
+
+What is not asked: APCI (STARTDT, STOPDT, TESTFR and the S frames, which the server answers as IEC 60870-5-104 5 requires and which the admission of the connection grants), the key management of IEC 62351-5, an ASDU that does not decode, and those the checks above refuse. Each of them is reported to [Observer.Request](#func-observer-request) with its outcome.
+
+f runs on the session's goroutine, the one that calls the Handler; the other sessions are not delayed, while later ASDUs of this session wait. Meanwhile the connection keeps its place in [WithMaxSessions](#func-withmaxsessions) and its redundancy group, and the session may still be started. ctx is the session's context ([Session.Context](#func-session-context)): it has no deadline and is cancelled when the session ends, for any reason: the controlling station closed the connection, [Session.Close](#func-session-close), [Server.Close](#func-server-close), a t1 timeout, a takeover in the redundancy group. The end of the session ends a pending decision: one that returns nil afterwards has refused, reported with [iec104.ErrDecisionEnded](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrDecisionEnded), and nothing is handled. A decision that blocks grants nothing and holds the session until it returns or the session ends; the server cannot end the call itself.
+
+A decision grants one ASDU: one command, one select or one execute of select and execute (each is asked), one interrogation, one clock synchronisation, one reset process, one ASDU of a file transfer. A time-tagged command is asked when it arrives, not when it takes effect. To end what the admission of the connection granted, call [Session.Close](#func-session-close).
+
+A non-nil error refuses: the ASDU is answered as [Refusal](#type-refusal) says, and the error text is not sent. A decision that panics refuses the ASDU with the default answer, and the session goes on. One that ends its goroutine (runtime.Goexit) ends the session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited). A decision that calls [Session.Close](#func-session-close) or [Server.Close](#func-server-close) has refused, whatever it returns.
 
 #### func WithCommonAddrs
 
@@ -368,7 +462,15 @@ WithMaxSessions limits the number of simultaneous connections. A connection whos
 func WithMetrics(m iec104.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. Nil, the default, disables them.
+WithMetrics sets the metrics callbacks. Nil, the default, disables them. The server also uses [iec104.HandlerMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#HandlerMetrics) when m implements it, found by a type assertion on m: a wrapper around another Metrics value must implement and forward it, or it is not called. A hook that does not return normally is logged with its stack and changes nothing: the session goes on. One that ends its goroutine (runtime.Goexit) ends the session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited).
+
+#### func WithObserver
+
+```go
+func WithObserver(o Observer) Option
+```
+
+WithObserver installs the observations of o. Without it nothing is observed and nothing is allocated for it.
 
 #### func WithParams
 
@@ -420,9 +522,57 @@ For one session the callback and the [Handler](#type-handler) run on the same go
 func WithTLS(cfg *tls.Config) Option
 ```
 
-WithTLS makes [Server.ListenAndServe](#func-server-listenandserve) accept TLS connections, as profiled by IEC 62351-3. Set cfg.ClientAuth to tls.RequireAndVerifyClientCert to authenticate controlling stations. It has no effect on [Server.Serve](#func-server-serve), which uses the listener it is given.
+WithTLS makes the server accept TLS connections only, as profiled by IEC 62351-3: [Server.ListenAndServe](#func-server-listenandserve) listens with cfg, and [Server.Serve](#func-server-serve) runs the handshake with cfg on every accepted connection that is not already a \*tls.Conn (from a TLS listener given to Serve, whose own configuration then applies). Set cfg.ClientAuth to tls.RequireAndVerifyClientCert to authenticate controlling stations; the server adds no check of its own to the configuration.
+
+The tls.Config is how an application admits controlling stations by their certificate: VerifyConnection (or VerifyPeerCertificate) sees the verified chains and refuses with an error, which closes the connection before a session exists, reported as RejectTLSHandshake. It is a decision point of the transport, asked once per connection; the session it admits lasts until it ends or [Session.Close](#func-session-close) ends it, and a certificate that expires meanwhile is not asked about again.
 
 The server completes the handshake of each connection, within t0, on the goroutine that accepted it, and the callbacks of the tls.Config (GetCertificate, GetConfigForClient, VerifyPeerCertificate, VerifyConnection and the others) run there: of cfg, or of the TLS listener given to Serve. One that does not return normally is logged with its stack and rejects only that connection, logged as "connection rejected" with the reason "tls.Config callback did not return normally", as for [WithAccept](#func-withaccept); the server goes on serving the others.
+
+### type Outcome
+
+```go
+type Outcome uint8
+```
+
+Outcome is what became of an ASDU a controlling station sent.
+
+```go
+const (
+	// OutcomeUndecodable: the ASDU did not decode and was dropped; Err
+	// says why. Type and the other fields are zero.
+	OutcomeUndecodable Outcome = iota + 1
+	// OutcomeNotPermitted: the roles of the IEC 62351-5 association do not
+	// permit it; it was answered with cause "not authorized".
+	OutcomeNotPermitted
+	// OutcomeUnknownCommonAddr: its common address is not one of
+	// [WithCommonAddrs]; it was rejected with that cause.
+	OutcomeUnknownCommonAddr
+	// OutcomePassed: no authorizer is set; it is handed to the Handler.
+	OutcomePassed
+	// OutcomeAllowed: the authorizer returned nil; it is handed to the
+	// Handler.
+	OutcomeAllowed
+	// OutcomeRefused: the authorizer returned Err; it was answered as
+	// [Refusal] says, or discarded.
+	OutcomeRefused
+	// OutcomeFailed: the authorizer panicked (refused with the default
+	// answer) or ended its goroutine (the session ends); Err says which.
+	OutcomeFailed
+	// OutcomeEnded: the authorizer returned nil after the session ended;
+	// Err is [iec104.ErrDecisionEnded], and nothing was handled.
+	OutcomeEnded
+)
+```
+
+The outcomes of a received ASDU. Each names the stage it reports and no later one: an ASDU allowed or passed is handed to the Handler, which may still refuse it, and nothing here says that an answer was written or that anything was executed.
+
+#### func (Outcome) String
+
+```go
+func (o Outcome) String() string
+```
+
+String returns the name of the outcome.
 
 ### type RedundancyGroup
 
@@ -444,6 +594,126 @@ RedundancyGroup declares a redundancy group of a controlled station: the connect
 A client that is taken over and reconnects with STARTDT takes over in turn. The standbys of a group reconnect without it, as [github.com/otfabric/go-iec60870-5/iec104/client.Group](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104/client#Group) does, or a client with WithAutoStart(false).
 
 Each group has its own event queue, see [Server.Enqueue](#func-server-enqueue).
+
+### type Refusal
+
+```go
+type Refusal struct {
+	// Cause, when not zero, is the cause of transmission of the mirror,
+	// sent with the P/N bit set, for example [asdu.CauseUnknownIOA] to
+	// hide that the object exists, or [asdu.CauseNotAuthorized] (IEC TS
+	// 60870-5-7).
+	Cause asdu.Cause
+	// Silent sends no answer: the request is discarded.
+	Silent bool
+}
+```
+
+Refusal is an error an authorizer returns to choose how a refused request is answered. Any other non-nil error refuses with the default answer: the request mirrored with the P/N bit set and, for an activation or deactivation, the cause of its confirmation (a negative confirmation, IEC 60870-5-101 7.2.3, as [Session.Negative](#func-session-negative) sends it); for any other cause the cause received, which the standard does not define for a refusal (an interpretation).
+
+#### func (Refusal) Error
+
+```go
+func (r *Refusal) Error() string
+```
+
+Error describes the refusal.
+
+### type RejectReason
+
+```go
+type RejectReason uint8
+```
+
+RejectReason tells why a connection was rejected.
+
+```go
+const (
+	// RejectNotAccepted: the filter of [WithAccept] returned false.
+	RejectNotAccepted RejectReason = iota + 1
+	// RejectNoGroup: no redundancy group allows the address.
+	RejectNoGroup
+	// RejectSessionLimit: [WithMaxSessions] was reached.
+	RejectSessionLimit
+	// RejectTLSHandshake: the TLS handshake failed or timed out (t0),
+	// including a refusal by a callback of the tls.Config such as
+	// VerifyConnection; Err holds the handshake's error.
+	RejectTLSHandshake
+	// RejectCallback: the filter of WithAccept or a callback of the
+	// tls.Config did not return normally.
+	RejectCallback
+	// RejectServerClosed: the server was closed meanwhile.
+	RejectServerClosed
+)
+```
+
+The reasons for rejecting a connection.
+
+#### func (RejectReason) String
+
+```go
+func (r RejectReason) String() string
+```
+
+String returns the name of the reason.
+
+### type Request
+
+```go
+type Request struct {
+	// Session is the connection the ASDU arrived on. Its identities are of
+	// different kinds: RemoteAddr is a network address; the redundancy
+	// group ([Session.Group]) is chosen by that address; the certificates
+	// of a *tls.Conn ([Session.Conn]) are verified cryptographically when
+	// the tls.Config of [WithTLS] verifies client certificates
+	// (tls.RequireAndVerifyClientCert, or tls.VerifyClientCertIfGiven
+	// when one was sent) and are claimed by the peer otherwise; and the
+	// association of [Session.Security] (IEC 62351-5) is verified
+	// cryptographically for every ASDU that reaches the authorizer.
+	// Nothing in an ASDU, such as its originator address, identifies the
+	// controlling station: it is claimed.
+	Session *Session
+	// Seq is the number of the ASDU on its session, from 1, counting every
+	// ASDU received, also those the server discarded or refused before
+	// asking. It keys the [RequestEvent] of the decision.
+	Seq uint64
+	// ASDU is the request, with every information object it carries: the
+	// values to be written or executed are there.
+	ASDU *asdu.ASDU
+}
+```
+
+Request is what an authorizer ([WithAuthorizer](#func-withauthorizer)) decides: one ASDU a controlling station sent, before the [Handler](#type-handler) sees it.
+
+It is a description. Changing it changes nothing the server executes: ASDU is a copy of what the Handler receives, with its own information objects and octets.
+
+### type RequestEvent
+
+```go
+type RequestEvent struct {
+	// SessionID is [Session.ID]; Seq the number of the ASDU on the session
+	// ([Request.Seq]). Together they key one request; neither is a metric
+	// label.
+	SessionID uint64
+	Seq       uint64
+	Remote    net.Addr
+	Group     string
+	// Type, Cause, CommonAddr and IOA (of the first information object)
+	// describe the ASDU; Negative and Test are its flags.
+	Type       asdu.TypeID
+	Cause      asdu.Cause
+	CommonAddr asdu.CommonAddr
+	IOA        asdu.IOA
+	Negative   bool
+	Test       bool
+	Outcome    Outcome
+	// Err is the decoding error, the authorizer's error, or why the
+	// decision failed or ended.
+	Err error
+}
+```
+
+RequestEvent is the outcome of one ASDU a controlling station sent.
 
 ### type Server
 
@@ -583,6 +853,8 @@ type Session struct {
 
 	// metrics are the metrics of the server as the session calls them,
 	// nil without metrics.
+
+	// seq counts the ASDUs received, on the dispatcher only.
 
 }
 ```

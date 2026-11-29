@@ -21,6 +21,10 @@ import (
 var (
 	// ErrClosed reports an operation on a closed station.
 	ErrClosed = errors.New("link: closed")
+	// ErrCallbackExited reports a station stopped because a callback
+	// ended the goroutine it ran on (runtime.Goexit) instead of returning;
+	// Err reports it wrapped in ErrClosed.
+	ErrCallbackExited = errors.New("link: callback ended its goroutine")
 	// ErrTimeout reports that the secondary did not answer within
 	// Config.Timeout after Config.Retries repetitions.
 	ErrTimeout = errors.New("link: no response")
@@ -202,6 +206,18 @@ func newPort(rw io.ReadWriter, cfg Config, component string) *port {
 // stations answer from the reader while their peer does the same).
 func (p *port) writer() {
 	defer close(p.writeDone)
+	normal := false
+	defer func() {
+		if !normal {
+			p.log.Error("callback ended its goroutine", "goroutine", "writer")
+			p.fail(ErrCallbackExited)
+		}
+	}()
+	p.writeLoop()
+	normal = true
+}
+
+func (p *port) writeLoop() {
 	p.writerID.Store(callback.Goroutine())
 	var buf []byte
 	for {
@@ -252,6 +268,20 @@ func (p *port) writer() {
 // station stopped is not delivered.
 func (p *port) run(handler string, deliver func(ft12.Frame)) {
 	defer close(p.readDone)
+	// A callback that ends the reader (runtime.Goexit) would leave the
+	// station without one: it is stopped instead.
+	normal := false
+	defer func() {
+		if !normal {
+			p.log.Error("callback ended its goroutine", "goroutine", "reader")
+			p.fail(ErrCallbackExited)
+		}
+	}()
+	p.readLoop(handler, deliver)
+	normal = true
+}
+
+func (p *port) readLoop(handler string, deliver func(ft12.Frame)) {
 	p.readerID.Store(callback.Goroutine())
 	d := ft12.NewDecoder(p.rw, p.cfg.FT12)
 	if f := p.cfg.OnDiscard; f != nil {

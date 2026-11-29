@@ -13,6 +13,7 @@ companion standards add their own layers, described in
 
 - [Quick reference](#quick-reference)
 - [Sentinels](#sentinels)
+- [Refusals of an authorizer (`server.Refusal`)](#refusals-of-an-authorizer-serverrefusal)
 - [Negative answers (`NegativeError`)](#negative-answers-negativeerror)
 - [Connection-fatal errors](#connection-fatal-errors)
 - [Codec errors](#codec-errors)
@@ -41,7 +42,7 @@ companion standards add their own layers, described in
 | Client has no connection | `iec104.ErrNotConnected` | - |
 | Data transfer stopped (before STARTDT, after STOPDT) | `iec104.ErrNotStarted` | stays up |
 | Operation after `Close`; `Connect` while `Close` runs, also when STARTDT was confirmed by then | `iec104.ErrClosed` | - |
-| `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `Metrics` hook, a `tls.Config` callback, `sec.Config.OnEvent`, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
+| `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `tls.Config` callback, `sec.Config.OnEvent`, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
 | Peer closed, write or read failed | `iec104.ErrConnectionLost` | closed |
 | I frame not acknowledged or U frame not confirmed within `t1` | `iec104.ErrTimeout` | closed |
 | Malformed APDU, sequence error, I frame in STOPDT | `iec104.ErrProtocol` | closed |
@@ -69,9 +70,24 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 | `ErrBusy` | An identical request, or a conflicting STARTDT/STOPDT, is in progress |
 | `ErrInHandler` | A request method was called from inside the client's `Handler` or state handler, where its answer cannot be delivered |
 | `ErrInvalidOption` | An option value a client or server cannot be constructed with |
+| `ErrCallbackExited` | An application callback ended its goroutine (`runtime.Goexit`) instead of returning; the connection was closed. Reported by `Session.Err`, the state handler, `Metrics.OnDisconnect` and `Observer.Connection` |
+| `ErrDecisionEnded` | A `server.WithAuthorizer` decision allowed a request after its session had ended: the request was refused and not handled. Reported in `RequestEvent.Err` |
+| `ErrTypeNotAllowed` | A client request or `Send` of a type that `client.WithAllowedTypes` does not list; nothing was sent |
 
 `server.ErrServerClosed` is what `Serve` and `ListenAndServe` return after
 `Server.Close`. It is the normal way for them to end.
+
+## Refusals of an authorizer (`server.Refusal`)
+
+`iec104/server.Refusal` and `iec101/server.Refusal` are errors an authorizer
+returns, not errors the library returns: they select how a refused request
+is answered. `Refusal{Cause: c}` mirrors the request with the P/N bit and
+cause `c`; `Refusal{Silent: true}` sends nothing; any other error sends the
+negative confirmation (activation or deactivation confirmation with P/N
+set). The error text is never sent; it is logged (`request refused by the
+authorizer`) and reported in `RequestEvent.Err`. A client sees the answer
+as `*iec104.NegativeError` or `*telecontrol.NegativeError`, and a silent
+refusal as its request timeout.
 
 ## Negative answers (`NegativeError`)
 
@@ -294,6 +310,7 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 | `link.ErrUnexpected` | a response that does not answer the request (its function code cannot answer the function sent). When only such responses came until the last time-out the error also wraps `link.ErrTimeout`: the message went unanswered | stays up; with `link.ErrTimeout` the caller re-initializes it |
 | `link.ErrNoData` | `SendConfirm`, `SendNoReply` or a balanced `Send` with empty user data: without an ASDU a frame is fixed-length (IEC 60870-5-101:2003 6.1) | stays up |
 | `link.ErrClosed` | the station was closed, or the transport failed (wrapped with the transport error), or a callback (a handler, `OnFrame`, `OnDiscard`) did not return normally: `Err` then wraps it with the callback's name | gone |
+| `link.ErrCallbackExited` | a callback ended the reader's or the writer's goroutine (`runtime.Goexit`) instead of returning: the station stopped and `Err` wraps it in `link.ErrClosed` | gone |
 | `link.ErrInvalidConfig` | a `Config` a station cannot be built with | - |
 
 ### IEC 60870-5-101 stations (`iec101`, `iec101/client`, `iec101/server`)
@@ -305,6 +322,8 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 | `iec101.ErrInHandler` | a client request that waits for an answer, called from `Config.Handler` or `Config.OnState` on one of the client's goroutines (and `Send` or `SetDelay` from OnState there): it is not sent |
 | `iec101.ErrInvalidConfig` | invalid parameters (wraps the `ft12`, `asdu` or `link` error) |
 | `server.ErrQueueFull` | a class 1 or class 2 queue (or the balanced send queue) is full |
+| `iec101.ErrCallbackExited` | the Handler, `Config.Authorizer` or a callback of the balanced supervisor ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec101.ErrClosed` |
+| `iec101.ErrDecisionEnded` | `Config.Authorizer` allowed a request after the server was closed or stopped: it was refused and not handled (`RequestEvent.Err`) |
 | `iec101.ErrProfile` | with `Params.Strict`: an ASDU the IEC 60870-5-101 profile does not allow (`*iec101.ProfileError` says why); it was not sent |
 
 Requests of `iec101/client` return `*telecontrol.NegativeError` for a

@@ -122,6 +122,10 @@ func New(addr string, opts ...Option) (*Client, error) {
 	c.idle = sync.NewCond(&c.notifyMu)
 	c.startIdle = sync.NewCond(&c.startMu)
 	c.starters = map[uint64]bool{}
+	if o.metrics != nil {
+		_, rm := o.metrics.(iec104.RequestMetrics)
+		c.log.Info("metrics configured", "request_metrics", rm)
+	}
 	return c, nil
 }
 
@@ -643,6 +647,13 @@ func (c *Client) call(name string, f func()) bool {
 	return true
 }
 
+// observeMetrics runs the Metrics or RequestMetrics hook name. One that
+// panics is logged with its stack and changes nothing else: the client
+// goes on.
+func (c *Client) observeMetrics(name string, f func()) {
+	_ = callback.Call(c.log, name, f)
+}
+
 // abort closes the client after one of its callbacks did not return
 // normally, from any goroutine and without waiting: it may run on one that
 // Close waits for (Connect, the reconnect loop, the link's). Nothing more
@@ -679,23 +690,23 @@ type clientMetrics struct {
 }
 
 func (cm clientMetrics) OnConnect(remote net.Addr) {
-	cm.c.call("Metrics.OnConnect", func() { cm.m.OnConnect(remote) })
+	cm.c.observeMetrics("Metrics.OnConnect", func() { cm.m.OnConnect(remote) })
 }
 
 func (cm clientMetrics) OnDisconnect(remote net.Addr, err error) {
-	cm.c.call("Metrics.OnDisconnect", func() { cm.m.OnDisconnect(remote, err) })
+	cm.c.observeMetrics("Metrics.OnDisconnect", func() { cm.m.OnDisconnect(remote, err) })
 }
 
 func (cm clientMetrics) OnFrameSent(remote net.Addr, f apci.Frame, size int) {
-	cm.c.call("Metrics.OnFrameSent", func() { cm.m.OnFrameSent(remote, f, size) })
+	cm.c.observeMetrics("Metrics.OnFrameSent", func() { cm.m.OnFrameSent(remote, f, size) })
 }
 
 func (cm clientMetrics) OnFrameReceived(remote net.Addr, f apci.Frame, size int) {
-	cm.c.call("Metrics.OnFrameReceived", func() { cm.m.OnFrameReceived(remote, f, size) })
+	cm.c.observeMetrics("Metrics.OnFrameReceived", func() { cm.m.OnFrameReceived(remote, f, size) })
 }
 
 func (cm clientMetrics) OnDecodeError(remote net.Addr, err error) {
-	cm.c.call("Metrics.OnDecodeError", func() { cm.m.OnDecodeError(remote, err) })
+	cm.c.observeMetrics("Metrics.OnDecodeError", func() { cm.m.OnDecodeError(remote, err) })
 }
 
 // onEvent names the application's sec.Config.OnEvent in the log entry and
@@ -870,6 +881,9 @@ func (c *Client) TestLink(ctx context.Context) error {
 // methods for the standard application functions; Send is for everything
 // else, such as deactivations, parameters, file transfer and private types.
 func (c *Client) Send(ctx context.Context, a *asdu.ASDU) error {
+	if err := c.allows(a.Type); err != nil {
+		return err
+	}
 	l, err := c.current()
 	if err != nil {
 		return err
@@ -879,6 +893,18 @@ func (c *Client) Send(ctx context.Context, a *asdu.ASDU) error {
 		return err
 	}
 	return l.Send(ctx, raw)
+}
+
+// allows applies WithAllowedTypes to a type the application sends.
+func (c *Client) allows(t asdu.TypeID) error {
+	if c.opts.allowed == nil {
+		return nil
+	}
+	if _, ok := c.opts.allowed[t]; ok {
+		return nil
+	}
+	c.log.Warn("request refused: type not allowed", "type", t.String())
+	return fmt.Errorf("%w: %s", iec104.ErrTypeNotAllowed, t)
 }
 
 func (c *Client) current() (*link.Link, error) {

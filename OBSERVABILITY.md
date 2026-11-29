@@ -114,7 +114,12 @@ identifiers. `NewSlogLogger` implements it through
 | Debug | `ignoring unsolicited confirmation`, `ignoring U frame from controlled station` | `function` |
 | Error | `handler panic` (server; the session is closed) | `asdu`, `panic`, `stack` |
 | Error | `logger did not return normally` (written through `Errorf`; the entry is lost) | `method`, `value`, `stack` |
-| Error | `callback did not return normally` (client: `Handler`, `state handler`, `start handler`, `switch handler`, `Dialer`, the `Metrics` hooks (`Metrics.OnConnect` and the other methods) and `RequestMetrics.OnRequest`, `OnRequestDone`, `OnRetry`, `tls.Config callback`, `sec.Config.OnEvent`; the client is closed. Server: `state handler`, the `Metrics` hooks (`Metrics.OnConnect` and the other methods), `HandlerMetrics.OnHandled`, `security endpoint factory`, `sec.Config.OnEvent`, which close the session, and `accept filter` and `tls.Config callback`, which reject the connection) | `callback`, `value`, `stack` |
+| Error | `callback did not return normally` (client: `Handler`, `state handler`, `start handler`, `switch handler`, `Dialer`, `tls.Config callback`, `sec.Config.OnEvent`; the client is closed. Server: `state handler`, `security endpoint factory`, `sec.Config.OnEvent`, which close the session, and `accept filter` and `tls.Config callback`, which reject the connection. Observations that change nothing: the `Metrics` hooks (`Metrics.OnConnect` and the other methods), `RequestMetrics.OnRequest`, `OnRequestDone`, `OnRetry`, `HandlerMetrics.OnHandled`, `Observer.Connection`, `Observer.Request`. `authorizer`: the request is refused) | `callback`, `value`, `stack` |
+| Info | `metrics configured` (client and server, once at construction) | `request_metrics` (client) or `handler_metrics` (server): whether the optional interface was found |
+| Info | `request refused by the authorizer` (server) | `asdu`, `error` |
+| Warn | `request refused: the authorizer did not return normally` (server) | `asdu` |
+| Warn | `request refused: type not allowed` (client, `WithAllowedTypes`) | `type` |
+| Warn | `connection rejected` with `reason` `callback ended its goroutine` (server: the accept filter or a `tls.Config` callback called `runtime.Goexit`) | `remote`, `reason` |
 
 Every entry carries `component` (`iec104.client` or `iec104.server`). Client
 entries carry `remote`; entries of a server session carry `session`,
@@ -209,12 +214,62 @@ func (m *metrics) OnRequestDone(_ net.Addr, t asdu.TypeID, _ asdu.CommonAddr, d 
 
 The callbacks run synchronously on the protocol path, from several goroutines
 on a server. They must be safe for concurrent use and must not block. One
-that does not return normally is logged as `callback did not return
-normally` with its stack, and closes the client, or the server's session it
-was called for.
+that panics is logged as `callback did not return normally` with its stack
+and changes nothing else: the client or the session goes on. One that ends
+its goroutine (`runtime.Goexit`) ends that connection with
+`iec104.ErrCallbackExited`.
+
+`RequestMetrics` and `HandlerMetrics` are found by a type assertion on the
+value given to `WithMetrics`. A wrapper around another `Metrics` value
+(a struct that embeds `iec104.Metrics`, for example) does not implement
+them, and they are then not called, without an error. A wrapper must
+implement and forward them; assert them at compile time, as
+`iec104/examples/observability` does:
+
+```go
+var (
+	_ iec104.Metrics        = (*counters)(nil)
+	_ iec104.RequestMetrics = (*counters)(nil)
+)
+```
+
+The server logs which it found at construction (`metrics configured`,
+field `handler_metrics`).
 
 `f.ASDU` in the frame callbacks is memory the library still uses: do not
 modify it.
+
+## Security-relevant facts
+
+`server.WithObserver` reports what the IEC 104 server decides about
+connections and requests as typed values, keyed so that a decision, the
+exchange it concerns and the close of its connection can be joined:
+
+| Fact | Key | Stage it names | Goroutine |
+|---|---|---|---|
+| `ConnectionEvent{Kind: ConnectionRejected}` with a `RejectReason` (`RejectNotAccepted`, `RejectNoGroup`, `RejectSessionLimit`, `RejectTLSHandshake`, `RejectCallback`, `RejectServerClosed`) and `Err` | `Remote`, `Group` when chosen; `SessionID` 0 | the connection is closed, no session existed | the one that accepted that connection |
+| `ConnectionEvent{Kind: ConnectionOpened}` | `SessionID` | a session serves the connection, before its first state notification | the session's |
+| `ConnectionEvent{Kind: ConnectionClosed}` with `Err` | `SessionID` | the session ended and its connection is closed; `Err` nil when the server or the application closed it | the session's |
+| `RequestEvent` with an `Outcome`: `OutcomeUndecodable`, `OutcomeNotPermitted` (IEC 62351-5 roles), `OutcomeUnknownCommonAddr`, `OutcomePassed` (no authorizer), `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | `SessionID`, `Seq` (the ASDU's number on the session, from 1) | decided, before the `Handler` runs. Not that the `Handler` executed anything, nor that an answer was written | the session's, before the `Handler` |
+
+`SessionID` is `Session.ID()`, unique within the server for its lifetime;
+`Seq` counts every ASDU received on a session. Neither is a metric label.
+The library adds no severity or schema. Security events of IEC 62351-5
+(`sec.Config.OnEvent`) are reported by the association, on the session's
+goroutine.
+
+`iec101/server.Config.OnRequest` reports a `RequestEvent` with the same
+outcomes for a serial station (`OutcomeProfileRefused` for `Params.Strict`),
+keyed by `Seq` since the server started; an undecodable ASDU is reported
+from the link's reader with `Seq` 0.
+
+Delivery is synchronous, on the goroutine named: the function must return
+at once, and an application that forwards the facts elsewhere owns the
+queue, its bound and what it drops. One that panics is logged and changes
+nothing; the values are copies. Without an observer, the request path
+allocates nothing more than decoding the ASDU does (3 allocations for a
+single command on go1.27.4, pinned by `TestRequestPathAllocationsUnset`),
+as before the observer and the authorizer existed.
 
 ## Connection state
 

@@ -163,6 +163,9 @@ func (c *Client) processData(req, a *asdu.ASDU) bool {
 // also, when not nil, selects further ASDUs to collect besides the mirrors
 // of req; bound limits how many are queued. The caller must call end.
 func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also func(a *asdu.ASDU) bool, bound queueBound) (*exchange, error) {
+	if err := c.allows(req.Type); err != nil {
+		return nil, err
+	}
 	req.Originator = c.opts.originator
 	raw, err := req.Encode(c.opts.asduParams)
 	if err != nil {
@@ -254,7 +257,7 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 	remote := c.remoteAddr()
 	begin := time.Now()
 	if rm != nil {
-		c.call("RequestMetrics.OnRequest", func() { rm.OnRequest(remote, req.Type, req.CommonAddr) })
+		c.observeMetrics("RequestMetrics.OnRequest", func() { rm.OnRequest(remote, req.Type, req.CommonAddr) })
 	}
 
 	attempts := 1
@@ -274,7 +277,7 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 		c.log.WarnContext(ctx, "request failed, retrying", "type", req.Type.String(),
 			"ca", req.CommonAddr, "attempt", i, "retry_in", pause.String(), "error", err)
 		if rm != nil {
-			c.call("RequestMetrics.OnRetry", func() { rm.OnRetry(remote, req.Type, req.CommonAddr, i, err) })
+			c.observeMetrics("RequestMetrics.OnRetry", func() { rm.OnRetry(remote, req.Type, req.CommonAddr, i, err) })
 		}
 		timer := time.NewTimer(pause)
 		select {
@@ -291,7 +294,7 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 
 	elapsed := time.Since(begin)
 	if rm != nil {
-		c.call("RequestMetrics.OnRequestDone", func() { rm.OnRequestDone(remote, req.Type, req.CommonAddr, elapsed, err) })
+		c.observeMetrics("RequestMetrics.OnRequestDone", func() { rm.OnRequestDone(remote, req.Type, req.CommonAddr, elapsed, err) })
 	}
 	if c.log.DebugEnabled() {
 		kv := []any{"type", req.Type.String(), "ca", req.CommonAddr, "duration", elapsed.String()}
