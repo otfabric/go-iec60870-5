@@ -22,20 +22,24 @@ permissions:
   contents: read
 
 jobs:
-  fuzz:
-    name: Fuzz
+  # Targets are discovered, never listed: one job per target, so the run
+  # takes FUZZTIME however many targets there are (20 at 5 minutes each no
+  # longer fit one job's timeout).
+  discover:
+    name: List fuzz targets
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
-      # Go 1.26 has a fuzz coordinator race at the end of -fuzztime
-      # (go.dev/issue/75804): fuzz on the current stable Go, as go-ci does.
+      # The same Go as the fuzz jobs, which compile the same test binaries.
       - uses: actions/setup-go@v5
         with:
           go-version: stable
       # The dispatch input reaches the shell through the environment and
       # must be a Go -fuzztime value: a duration (5m, 1h30m) or a count (100x).
-      - name: Fuzz
+      - name: Check fuzztime
         env:
           FUZZTIME: ${{ inputs.fuzztime || '5m' }}
         run: |
@@ -43,12 +47,54 @@ jobs:
             echo "::error::fuzztime must be a duration such as 5m or a count such as 100x"
             exit 1
           fi
-          make fuzz FUZZTIME="$FUZZTIME"
+      # Target names repeat across packages (FuzzDecode, FuzzParse, ...), so
+      # each entry also carries a name unique to its package.
+      - id: list
+        run: |
+          set -euo pipefail
+          module=$(go list -m)
+          targets=$(for pkg in $(go list ./... | grep -v '/examples' | grep -v '/internal/testutil' | grep -v '/internal/station'); do # TEST_PKGS of the Makefile
+            for name in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+              rel=${pkg#"$module"}
+              rel=${rel#/}
+              jq -cn --arg pkg "$pkg" --arg target "$name" --arg id "${rel//\//-}-$name" \
+                '{pkg: $pkg, target: $target, id: $id}'
+            done
+          done | jq -cs .)
+          if [ "$targets" = "[]" ]; then
+            echo "::error::no fuzz targets found"
+            exit 1
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz (${{ matrix.id }})
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v4
+      # Go 1.26 has a fuzz coordinator race at the end of -fuzztime
+      # (go.dev/issue/75804): fuzz on the current stable Go, as go-ci does.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      # FUZZTIME was checked by the discover job.
+      - name: Fuzz ${{ matrix.pkg }} ${{ matrix.target }}
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '5m' }}
+          PKG: ${{ matrix.pkg }}
+          TARGET: ${{ matrix.target }}
+        run: go test -run='^$' -fuzz="^${TARGET}\$" -fuzztime="$FUZZTIME" "$PKG"
       - name: Upload the failing inputs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-failures
+          name: fuzz-failures-${{ matrix.id }}
           path: "**/testdata/fuzz/"
           if-no-files-found: ignore
 
