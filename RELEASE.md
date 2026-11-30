@@ -56,9 +56,9 @@ additions only.
   application-layer security, which is not implemented: IEC 62351-5:2023
   with IEC TS 60870-5-7:2025 (A-Profile). SECURITY.md describes the
   certificate lifecycle and its decision point.
-- The interop suite shows the policy against independent TLS peers:
-  lib60870, j60870 (OpenMUC), wendy512 and cB-Sigma, as client and as
-  station.
+- The interop suite shows the policy against independent TLS peers: the
+  client against the lib60870, OpenMUC and cB-Sigma stations, the station
+  against the lib60870, OpenMUC, wendy512 and cB-Sigma clients.
 
 ---
 
