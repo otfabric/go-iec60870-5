@@ -424,10 +424,18 @@ func TestCallbackGoexitReleasesSession(t *testing.T) {
 				opts = append(opts, server.WithObserver(f.observer()))
 			}
 			srv, addr := serve(t, h, opts...)
-			c := connect(t, addr)
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer cancel()
-			_ = c.Command(ctx, 1, asdu.SingleCommand{IOA: 1})
+			// The state handler ends its goroutine when STARTDT arrives,
+			// which may be before the confirmation is written: then the
+			// first connection fails, as it should.
+			c, err := client.Dial(context.Background(), addr, client.WithParams(testutil.Params()), client.WithRequestTimeout(3*time.Second))
+			if err == nil {
+				t.Cleanup(func() { _ = c.Close() })
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				_ = c.Command(ctx, 1, asdu.SingleCommand{IOA: 1})
+			} else if tc.name != "state handler" {
+				t.Fatalf("Dial: %v", err)
+			}
 			testutil.Eventually(t, "session released", func() bool { return len(srv.Sessions()) == 0 })
 			if tc.name != "Observer.Request" {
 				testutil.Eventually(t, "close reported", func() bool { return len(f.connections(server.ConnectionClosed)) == 1 })
