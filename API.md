@@ -149,6 +149,22 @@ IEC 60870-5-102 (`iec102`, `iec102/client`, `iec102/server`,
 [docs/iec102/README.md](docs/iec102/README.md) and
 [docs/iec103/README.md](docs/iec103/README.md).
 
+Both servers have the decision point and the facts of the IEC 101 server:
+`server.Config.Authorizer` decides every ASDU to the station before it is
+served (`iec102`: the reads it answers itself and the Handler's ASDUs;
+`iec103`: time synchronization, general interrogation, general commands,
+generic services, disturbance orders and private ASDUs), and
+`server.Config.OnRequest` receives a `server.RequestEvent` with the
+`Outcome` of every ASDU, keyed by `Seq`. An error refuses: `iec102` mirrors
+the request with the P/N bit or as `*server.Refusal{Cause, Silent}`
+selects; `iec103` acknowledges a general command negatively and answers a
+generic write or read with cause 41 or 43, and answers nothing else
+(`*server.Refusal{Silent}` answers nothing at all). A panic refuses that
+ASDU, a nil returned after Close refuses (`iec102.ErrDecisionEnded`,
+`iec103.ErrDecisionEnded`), and a callback that ends its goroutine stops
+the server with `ErrCallbackExited`. See
+[SECURITY.md](SECURITY.md#decision-points-sec-r02).
+
 ## IEC 104 interop suite
 
 `iec104/interop` (build tag `interop`) runs the IEC 104 packages against the

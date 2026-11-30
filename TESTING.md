@@ -131,18 +131,19 @@ loses its entry and nothing else: `internal/logx.TestLoggerThatDoesNotReturnNorm
 station) and `iec101/e2e.TestLoggerThatDoesNotReturnNormally` (both
 modes, link layers included).
 
-The callbacks of a `tls.Config` and `sec.Config.OnEvent` end only what
-they belong to: `iec104/client.TestTLSCallbackThatDoesNotReturnNormally`
+The callbacks of a `tls.Config` end only what they belong to, and
+`sec.Config.OnEvent`, an observation, changes nothing: `iec104/client.TestTLSCallbackThatDoesNotReturnNormally`
 (GetClientCertificate, VerifyPeerCertificate, VerifyConnection, at
 Connect and at a reconnect: the client is closed),
 `iec104/server.TestTLSCallbackRejectsOnlyThatConnection`
 (GetCertificate, GetConfigForClient, VerifyPeerCertificate,
 VerifyConnection, with `WithTLS` and with a TLS listener given to
 `Serve`: that connection is rejected and the next is served),
-`iec104/e2e.TestSecurityEventHandlerOfTheClient` (the client is closed)
-and `TestSecurityEventHandlerOfTheStation` (at the association and for a
-request the roles refuse: the session ends, the station serves the
-next).
+`iec104/e2e.TestSecurityEventHandlerOfTheClient` (the client stays
+connected and is served), `TestSecurityEventHandlerOfTheStation` (at the
+association and for a request the roles refuse: the session goes on, the
+refusal is answered) and `sec.TestOnEventPanicChangesNothing` (the
+association and the session key change complete, the panic is logged).
 
 OnState of the serial stations is called one change at a time and in the
 order of the changes, StateClosed last, also when Close runs while a call

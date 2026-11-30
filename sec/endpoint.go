@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
+	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/logx"
 )
 
 // sequenceLimit is where a controlling station changes the session keys so
@@ -91,6 +93,7 @@ type Status struct {
 type Endpoint struct {
 	mu     sync.Mutex
 	cfg    Config
+	log    *logx.Logger // for an OnEvent that panics
 	priv   *ecdh.PrivateKey
 	curve  Curve
 	reasm  reassembler
@@ -182,7 +185,7 @@ func New(cfg Config) (*Endpoint, error) {
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
-	e := &Endpoint{cfg: cfg, changed: make(chan struct{})}
+	e := &Endpoint{cfg: cfg, changed: make(chan struct{}), log: logx.New(cfg.Logger, "sec", "association", cfg.AssociationID)}
 	if cfg.Rand == nil {
 		e.cfg.Rand = rand.Reader
 	}
@@ -247,9 +250,10 @@ func (e *Endpoint) unlock() {
 	ev := e.events
 	e.events = nil
 	e.mu.Unlock()
-	if e.cfg.OnEvent != nil {
+	if f := e.cfg.OnEvent; f != nil {
 		for _, x := range ev {
-			e.cfg.OnEvent(x)
+			// An observation: a panic changes nothing (OBS-R02).
+			_ = callback.Call(e.log, "sec.Config.OnEvent", func() { f(x) })
 		}
 	}
 }

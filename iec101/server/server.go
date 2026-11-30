@@ -432,12 +432,8 @@ func (s *Server) handleLoop() {
 				s.observe(seq, a, OutcomeProfileRefused, iec101.ErrProfile)
 				continue
 			}
-			if f := s.cfg.Authorizer; f != nil {
-				if !s.authorize(f, seq, a) {
-					continue
-				}
-			} else if s.cfg.OnRequest != nil {
-				s.observe(seq, a, OutcomePassed, nil)
+			if !s.decide(seq, a) {
+				continue
 			}
 			h := s.cfg.Handler
 			if h == nil {

@@ -55,8 +55,15 @@ func eventually(t *testing.T, what string, cond func() bool) {
 // rig starts a balanced server with cfg and a client connected to it.
 func rig(t *testing.T, cfg server.Config) (*server.Server, *client.Client) {
 	t.Helper()
+	return rigMode(t, iec101.ModeBalanced, cfg)
+}
+
+// rigMode starts a server with cfg in transmission mode m and a client
+// connected to it.
+func rigMode(t *testing.T, m iec101.Mode, cfg server.Config) (*server.Server, *client.Client) {
+	t.Helper()
 	p := iec101.DefaultParams()
-	p.Mode = iec101.ModeBalanced
+	p.Mode = m
 	p.Link.Timeout = 100 * time.Millisecond
 	a, b := net.Pipe()
 	cfg.Params, cfg.LinkAddr, cfg.Remote, cfg.CommonAddr, cfg.NoEndOfInit = p, 3, 1, stationCA, true
@@ -66,7 +73,7 @@ func rig(t *testing.T, cfg server.Config) (*server.Server, *client.Client) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	c, err := client.New(a, client.Config{Params: p, LinkAddr: 3, OwnAddr: 1, RetryInterval: 10 * time.Millisecond})
+	c, err := client.New(a, client.Config{Params: p, LinkAddr: 3, OwnAddr: 1, RetryInterval: 10 * time.Millisecond, PollInterval: 5 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,24 +98,36 @@ func negativeCause(t *testing.T, err error) asdu.Cause {
 }
 
 // A refusing Authorizer is asked for every type identification the codec
-// decodes in control direction and every cause of transmission, and
-// nothing reaches the Handler (SEC-R02).
+// decodes and every cause of transmission, in unbalanced and in balanced
+// transmission, the file transfer included, and nothing reaches the
+// Handler (SEC-R02).
 func TestAuthorizerRefuseAllSweep(t *testing.T) {
+	for _, m := range []iec101.Mode{iec101.ModeUnbalanced, iec101.ModeBalanced} {
+		t.Run(m.String(), func(t *testing.T) { sweep(t, m) })
+	}
+}
+
+func sweep(t *testing.T, m iec101.Mode) {
 	var calls, asked atomic.Int32
 	var o outcomes
-	_, c := rig(t, server.Config{
+	var mu sync.Mutex
+	types := map[asdu.TypeID]bool{}
+	_, c := rigMode(t, m, server.Config{
 		Handler:    server.HandlerFunc(func(*server.Server, *asdu.ASDU) { calls.Add(1) }),
-		Authorizer: func(context.Context, server.Request) error { asked.Add(1); return &server.Refusal{Silent: true} },
-		OnRequest:  o.add,
+		Authorizer: func(_ context.Context, r server.Request) error {
+			asked.Add(1)
+			mu.Lock()
+			types[r.ASDU.Type] = true
+			mu.Unlock()
+			return &server.Refusal{Silent: true}
+		},
+		OnRequest: o.add,
 	})
 	params := iec101.DefaultParams().ASDU
 	ctx := context.Background()
 	sent := 0
 	for t8 := range 256 {
-		typ := asdu.TypeID(t8)
-		if !typ.InControlDirection() {
-			continue
-		}
+		typ := asdu.TypeID(t8) // every type: the station hands on whatever decodes
 		var req *asdu.ASDU
 		for n := 1; n <= 64 && req == nil; n++ {
 			a := &asdu.ASDU{Type: typ, Cause: asdu.CauseActivation, CommonAddr: stationCA, Raw: make([]byte, n), RawCount: 1}
@@ -139,6 +158,13 @@ func TestAuthorizerRefuseAllSweep(t *testing.T) {
 	}
 	if got := len(o.of(server.OutcomeRefused)); got != sent {
 		t.Fatalf("%d refusals observed, want %d", got, sent)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, typ := range []asdu.TypeID{asdu.C_SC_NA_1, asdu.C_IC_NA_1, asdu.C_CS_NA_1, asdu.C_RP_NA_1, asdu.F_SC_NA_1, asdu.F_AF_NA_1, asdu.F_SG_NA_1} {
+		if !types[typ] {
+			t.Errorf("%s not asked", typ)
+		}
 	}
 }
 

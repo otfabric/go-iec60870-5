@@ -6,14 +6,15 @@
 **Previous release:** v0.10.0
 
 Decision points and security-relevant facts for the controlled stations of
-IEC 104 and IEC 101 (otfabric/engineering policy 1.7, review rules SEC-R02
-and OBS-R02): one place where an application refuses any ASDU before its
-handler sees it, typed facts about connections and requests, and a client
-that can be restricted to the types it may send. A callback that ends its
-goroutine with `runtime.Goexit` no longer leaves a connection open, an
-observation that panics no longer ends a session, and `server.WithTLS` is in
-force on `Serve` as well. The API changes are additions only (gorelease
-against v0.10.0); three behaviours change, below.
+IEC 104, IEC 101, IEC 102 and IEC 103 (otfabric/engineering policy 1.7,
+review rules SEC-R02 and OBS-R02): one place where an application refuses
+any ASDU before the station acts on it, typed facts about connections and
+requests, and a client that can be restricted to the types it may send. A
+callback that ends its goroutine with `runtime.Goexit` no longer leaves a
+connection open or a station without its goroutine, an observation that
+panics (a metrics hook, `sec.Config.OnEvent`) no longer ends a session, and
+`server.WithTLS` is in force on `Serve` as well. The API changes are
+additions only (gorelease against v0.10.0); four behaviours change, below.
 
 ### Breaking
 
@@ -35,6 +36,13 @@ Behaviour only; no exported identifier changes.
 - **The context of an IEC 104 server session (`Session.Context`) ends when
   the connection ends**, not only once the session's goroutine has
   reported the end. A Handler or authorizer that blocks is told at once.
+- **A `sec.Config.OnEvent` that panics changes nothing.** Before, on the
+  goroutines of an IEC 104 client or server, it closed that client or ended
+  that session, and the output of the endpoint call that raised the event
+  was lost. Now the endpoint recovers it, logs it to the new
+  `sec.Config.Logger` and delivers the other events; the call's result
+  stands. Consumers: iec60870ctl's `OnEvent` functions log and do not
+  panic, and are not affected.
 
 ### Added
 
@@ -64,6 +72,25 @@ Behaviour only; no exported identifier changes.
   decision point and request facts for the IEC 101 controlled station, with
   `server.Request`, `server.Refusal`, `server.RequestEvent`,
   `server.Outcome` and `iec101.ErrDecisionEnded`.
+- `iec102/server.Config.Authorizer` and `Config.OnRequest` (IEC 102): a
+  decision point for every ASDU to the station's common address, before it
+  is served: the product specification and time reads, the reads of
+  integrated totals and single points, and the Handler's ASDUs (the REE
+  profile's session, clock setting and tariff requests). An error mirrors
+  the request with the P/N bit, or as `*server.Refusal{Cause, Silent}`
+  selects. With `server.Request`, `server.RequestEvent`, `server.Outcome`,
+  `iec102.ErrCallbackExited` and `iec102.ErrDecisionEnded`.
+- `iec103/server.Config.Authorizer` and `Config.OnRequest` (IEC 103): a
+  decision point for every ASDU to the station: time synchronization (a
+  refused one is not applied), general interrogation, general commands,
+  generic services, the disturbance orders and private ASDUs. A refused
+  general command is acknowledged negatively (cause 21), a refused generic
+  write or read command answered with cause 41 or 43; the standard has no
+  negative answer for the others, which are not answered, and
+  `*server.Refusal{Silent}` answers nothing at all. With `server.Request`
+  (with `Broadcast`), `server.RequestEvent`, `server.Outcome`,
+  `iec103.ErrCallbackExited` and `iec103.ErrDecisionEnded`.
+- `sec.Config.Logger`: where an `OnEvent` that panicked is logged.
 - `client.WithAllowedTypes(...asdu.TypeID)` (IEC 104): a table of the types
   the client may send. Any other type fails with `iec104.ErrTypeNotAllowed`
   before anything is sent. An empty table allows nothing.
@@ -86,16 +113,33 @@ Behaviour only; no exported identifier changes.
   handler, `Metrics.OnDisconnect` and `Observer.Connection`. The same
   holds in `iec104/client`, through the shared link.
 - The same in the IEC 101 server (its handler and balanced supervisor
-  goroutines) and in the `link` stations (reader and writer). The station
-  now stops with `ErrCallbackExited` instead of running on without the
-  goroutine.
+  goroutines), the IEC 102 server (the goroutine that serves the requests:
+  the Handler and the Clock), the IEC 103 server (the handler goroutine: the
+  Handler, `OnTimeSync`, the `DisturbanceSource`) and in the `link`
+  stations (reader and writer, where `OnState` of the serial servers
+  runs). The station now stops with `ErrCallbackExited` instead of running
+  on without the goroutine, acknowledging frames it no longer serves.
 
 ### Tests
 
-- `TestAuthorizerRefuseAllSweep` (IEC 104 and IEC 101): a refusing
-  authorizer is asked for every type identification the codec decodes,
-  and every cause of transmission 0 to 63. Nothing reaches the `Handler`,
-  and every refusal is observed.
+- `TestAuthorizerRefuseAllSweep` (IEC 104, IEC 101 in unbalanced and
+  balanced transmission, IEC 102, IEC 103): a refusing authorizer is asked
+  for every type identification the codec decodes, the file transfer of
+  IEC 101 and the reads of IEC 102 included, and every cause of
+  transmission 0 to 63. Nothing reaches the `Handler`, nothing is answered
+  or applied (IEC 103: the clock is not set), and every refusal is
+  observed.
+- `TestAuthorizerDecisions`, `TestAuthorizerLateAllowRefuses`,
+  `TestCallbackGoexitStopsServer` (the Authorizer, the Handler, the Clock
+  or `OnTimeSync` and the `DisturbanceSource`, and `OnState` on the link's
+  reader), `TestOnRequestFacts`, `TestRequestIsACopy` and
+  `TestDecisionAllocationsUnset` (IEC 102 and IEC 103; the allocation test
+  also for IEC 101), `TestAuthorizerClosedWhileDeciding` and
+  `TestAuthorizerWithoutOctets` (IEC 103).
+- `sec.TestOnEventPanicChangesNothing` and `TestOnEventPanicWithoutLogger`;
+  `iec104/e2e.TestSecurityEventHandlerOfTheClient` and
+  `TestSecurityEventHandlerOfTheStation` now test that a panicking
+  `OnEvent` changes nothing.
 - `TestAuthorizerRefusalAnswers`, `TestAuthorizerPanicRefusesOnlyThatRequest`,
   `TestAuthorizerDecisions` (IEC 101): the default negative confirmation,
   `Refusal.Cause`, `Refusal.Silent`, a panicking decision.
@@ -145,6 +189,8 @@ Behaviour only; no exported identifier changes.
   `Metrics` must forward `RequestMetrics` and `HandlerMetrics`; the
   observability example asserts them at compile time and shows an
   observer and an authorizer.
+- SECURITY.md says why `sec` has no decision point for a critical-function
+  challenge: the A-Profile authenticates every ASDU.
 - ERRORS.md documents the new sentinels and `server.Refusal`. API.md,
   docs/iec104/API.md and docs/api cover the new API.
 - The repository follows otfabric/engineering policy 1.7.

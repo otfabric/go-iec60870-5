@@ -54,7 +54,9 @@ import (
 // methods it may call. Close from the handler does not wait for the
 // handler's goroutine: it returns at once, and the close completes when
 // the handler has returned. A handler that does not return normally is
-// logged with its stack and closes the server; [Server.Err] reports it.
+// logged with its stack and closes the server; [Server.Err] reports it,
+// wrapping [iec103.ErrCallbackExited] for one that ended its goroutine
+// (runtime.Goexit).
 //
 // The ASDU is the handler's own: a new one is decoded for each call and the
 // server keeps no reference to it, so the handler may keep or modify it.
@@ -171,6 +173,14 @@ type Config struct {
 	OnState func(s iec103.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
+
+	// Authorizer, when set, decides every control-direction ASDU before
+	// the server acts on it; see [Request] for what it is asked and how a
+	// refusal is answered.
+	Authorizer func(ctx context.Context, req Request) error
+	// OnRequest, when set, is told the outcome of every ASDU the
+	// controlling system sent; see [RequestEvent].
+	OnRequest func(RequestEvent)
 }
 
 // ErrQueueFull reports that an ASDU could not be queued for transmission.
@@ -242,6 +252,7 @@ const (
 
 type inbound struct {
 	a         *iec103.ASDU
+	raw       []byte // what a was decoded from
 	broadcast bool
 	at        time.Time
 }
@@ -640,10 +651,11 @@ func (s *Server) receive(data []byte, broadcast bool) bool {
 	a, err := iec103.DecodeIn(data, s.cfg.Location)
 	if err != nil {
 		s.log.Warn("undecodable ASDU dropped", "error", err)
+		s.observe(0, nil, OutcomeUndecodable, err)
 		return true // the link layer accepted the frame
 	}
 	select {
-	case s.in <- inbound{a: a, broadcast: broadcast, at: time.Now()}:
+	case s.in <- inbound{a: a, raw: data, broadcast: broadcast, at: time.Now()}:
 		return true
 	default:
 		return false // busy: NACK with DFC (clause 6.3)
@@ -652,12 +664,32 @@ func (s *Server) receive(data []byte, broadcast bool) bool {
 
 func (s *Server) handle() {
 	defer s.wg.Done()
+	// A Handler, OnTimeSync, DisturbanceSource or Authorizer that ends this
+	// goroutine (runtime.Goexit) would leave the station without anyone to
+	// take its requests: it is stopped instead.
+	normal := false
+	defer func() {
+		if !normal {
+			s.log.Error("callback ended its goroutine", "goroutine", "handler")
+			s.stop(iec103.ErrCallbackExited)
+		}
+	}()
+	s.handleLoop()
+	normal = true
+}
+
+func (s *Server) handleLoop() {
 	s.handleID.Store(callback.Goroutine())
+	var seq uint64
 	for {
 		select {
 		case m := <-s.in:
 			if s.ctx.Err() != nil {
 				return // Close from a callback came first
+			}
+			seq++
+			if !s.decide(seq, &m) {
+				continue
 			}
 			if err := callback.Call(s.log, s.callee(m.a), func() { s.dispatch(m) }); err != nil {
 				s.stop(err)

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/asdu"
 )
 
@@ -88,12 +89,22 @@ type Config struct {
 
 	// OnEvent is called for every security event (a statistic with an
 	// event mnemonic was incremented). It is called without locks held,
-	// on the goroutine that drove the Endpoint, and must not block. On the
-	// goroutines of an iec104 client or server, one that does not return
-	// normally is logged and closes that client or ends that session (see
-	// their WithSecurity); called from the application's own call of an
-	// Endpoint method, it is the application's.
+	// on the goroutine that drove the Endpoint, after the call's work is
+	// done, and must not block. It is an observation: one that panics is
+	// logged to Logger with its stack and changes nothing, the call's
+	// result and the other events included. One that ends its goroutine
+	// (runtime.Goexit) ends that goroutine: on an iec104 client or server
+	// it closes that client or ends that session with
+	// iec104.ErrCallbackExited (see their WithSecurity). The event says
+	// nothing of which association it is about: the Endpoint is one
+	// association, so an OnEvent made for each Endpoint (for an iec104
+	// server, in the factory of server.WithSecurity, which is given the
+	// group and the AIM) keys it.
 	OnEvent func(Event)
+
+	// Logger receives the log entry of an OnEvent that panicked; nil is
+	// silent.
+	Logger iec60870.Logger
 
 	// Rand is the source of random data and keys; nil uses crypto/rand.
 	Rand io.Reader

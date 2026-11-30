@@ -648,7 +648,7 @@ WithSecurity applies the application-layer security of IEC 62351-5 (IEC TS 60870
 
 The clients of a [Group](#type-group) serve one controlled station and share one Endpoint: the station keeps one association per controlling station, and the connection with data transfer started carries it. Security can be combined with [WithTLS](#func-withtls).
 
-The endpoint tells its sec.Config.OnEvent of security events on the goroutine that drives it, the connection's. An OnEvent that does not return normally there is logged with its stack and closes the client, as for the [Handler](#type-handler): Connect, or the request in progress, fails with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed), and the state handler is told "disconnected" with an error that names it.
+The endpoint tells its sec.Config.OnEvent of security events on the goroutine that drives it, the connection's. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing.
 
 #### func WithStartHandler
 

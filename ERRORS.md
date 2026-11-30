@@ -42,7 +42,7 @@ companion standards add their own layers, described in
 | Client has no connection | `iec104.ErrNotConnected` | - |
 | Data transfer stopped (before STARTDT, after STOPDT) | `iec104.ErrNotStarted` | stays up |
 | Operation after `Close`; `Connect` while `Close` runs, also when STARTDT was confirmed by then | `iec104.ErrClosed` | - |
-| `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `tls.Config` callback, `sec.Config.OnEvent`, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
+| `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `tls.Config` callback, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
 | Peer closed, write or read failed | `iec104.ErrConnectionLost` | closed |
 | I frame not acknowledged or U frame not confirmed within `t1` | `iec104.ErrTimeout` | closed |
 | Malformed APDU, sequence error, I frame in STOPDT | `iec104.ErrProtocol` | closed |
@@ -79,7 +79,8 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 
 ## Refusals of an authorizer (`server.Refusal`)
 
-`iec104/server.Refusal` and `iec101/server.Refusal` are errors an authorizer
+`iec104/server.Refusal`, `iec101/server.Refusal`, `iec102/server.Refusal`
+and `iec103/server.Refusal` are errors an authorizer
 returns, not errors the library returns: they select how a refused request
 is answered. `Refusal{Cause: c}` mirrors the request with the P/N bit and
 cause `c`; `Refusal{Silent: true}` sends nothing; any other error sends the
@@ -88,6 +89,15 @@ set). The error text is never sent; it is logged (`request refused by the
 authorizer`) and reported in `RequestEvent.Err`. A client sees the answer
 as `*iec104.NegativeError` or `*telecontrol.NegativeError`, and a silent
 refusal as its request timeout.
+
+`iec102/server.Refusal{Cause: c}` mirrors the request with cause `c` as
+given (one of the causes of refusal 13..18, or a cause with the P/N bit);
+any other error mirrors it with the P/N bit set and the confirmation cause.
+An `iec102/client` sees either as `*iec102.RefusedError` (`ErrNegative`).
+`iec103/server.Refusal{Silent: true}` sends nothing; any other error
+answers a general command negatively (cause 21) and a generic write or
+read command with cause 41 or 43, which an `iec103/client` reports as
+`ErrNegative` or in `GenericResult.Cause`; other ASDUs are not answered.
 
 ## Negative answers (`NegativeError`)
 
@@ -367,6 +377,8 @@ transmission, is not an error: it decodes as `iec103.Raw`.
 | `iec103.ErrNegative` | negative acknowledgement of a command (cause 21), of a generic write (cause 41; the result is returned too), or a disturbance transfer the client acknowledged negatively: tags or a channel aborted by the equipment (TOO 40, 37), incomplete, initial tag states not at position 0, fewer channels than NOC (the record is returned too) |
 | `iec103.ErrAborted` | the protection equipment ended a disturbance transfer with TOO 34 (acknowledged with TOO 65 first) |
 | `server.ErrQueueFull` (`iec103/server`) | a class 1 or class 2 queue is full |
+| `iec103.ErrCallbackExited` | the Handler, `OnTimeSync`, the `DisturbanceSource` or `Config.Authorizer` ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec103.ErrClosed` |
+| `iec103.ErrDecisionEnded` | `Config.Authorizer` allowed a request after the server was closed or stopped: it was refused and nothing was done (`RequestEvent.Err`) |
 
 Requests wrap `context.DeadlineExceeded` when no answer arrives within the
 context's deadline or `Config.RequestTimeout`, also while the link layer is
@@ -402,6 +414,8 @@ type.
 | `iec102.ErrInvalidConfig` | invalid configuration: a link address size other than 1, 2 or `iec102.NoLinkAddr`, a link address that does not fit it, invalid codec parameters or `link.Config` |
 | `iec102.ErrNegative` | the station refused the request: it mirrored it with the P/N bit or a cause 13..18; the error is an `*iec102.RefusedError` with the refusal ASDU and its cause |
 | `server.ErrQueueFull` (`iec102/server`) | the class 2 queue is full |
+| `iec102.ErrCallbackExited` | the Handler, the Clock or `Config.Authorizer` ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec102.ErrClosed` |
+| `iec102.ErrDecisionEnded` | `Config.Authorizer` allowed a request after the server was closed or stopped: it was refused and not served (`RequestEvent.Err`) |
 
 Requests wrap `context.DeadlineExceeded` when the answer is not complete
 within the context's deadline or `Config.RequestTimeout`. A NACK of the

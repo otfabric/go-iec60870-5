@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509/pkix"
-	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -25,8 +24,8 @@ import (
 	"github.com/otfabric/go-iec60870-5/sec"
 )
 
-// stopEvent is a sec.Config.OnEvent that does not return normally for the
-// event mnemonic, the first n times.
+// stopEvent is a sec.Config.OnEvent that panics for the event mnemonic,
+// the first n times.
 func stopEvent(mnemonic string, n int32) func(sec.Event) {
 	var left atomic.Int32
 	left.Store(n)
@@ -56,7 +55,7 @@ func (r *eventRig) Write(p []byte) (int, error) {
 	return r.logs.Write(p)
 }
 
-// logged checks that the station logged an OnEvent that did not return
+// logged checks that an endpoint logged an OnEvent that did not return
 // normally, with its stack.
 func (r *eventRig) logged(t *testing.T) {
 	t.Helper()
@@ -85,7 +84,8 @@ func newEventRig(t *testing.T, stationEvents func(sec.Event), roles []sec.Access
 	r.st = station.Start(t, fx, server.WithParams(testutil.Params()), server.WithLogger(iec60870.NewStdLogger(log.New(r, "", 0))),
 		server.WithSecurity(func(string, uint16) (*sec.Endpoint, error) {
 			return sec.New(sec.Config{Role: sec.Controlled, AssociationID: 9, Identity: srvID, Trust: cliID.Pin(),
-				CommonAddr: r.ca, Settings: eventSettings, Roles: roles, OnEvent: stationEvents})
+				CommonAddr: r.ca, Settings: eventSettings, Roles: roles, OnEvent: stationEvents,
+				Logger: iec60870.NewStdLogger(log.New(r, "", 0))})
 		}))
 	return r
 }
@@ -96,7 +96,8 @@ var eventSettings = sec.Settings{ReplyTimeout: time.Second, RequestTimeout: 3 * 
 func (r *eventRig) controlling(t *testing.T, onEvent func(sec.Event)) *sec.Endpoint {
 	t.Helper()
 	ep, err := sec.New(sec.Config{Role: sec.Controlling, AssociationID: uint16(r.next.Add(1)), Identity: r.cli,
-		Trust: r.srv.Pin(), CommonAddr: r.ca, DataProtection: sec.HMACSHA256.Code, Settings: eventSettings, OnEvent: onEvent})
+		Trust: r.srv.Pin(), CommonAddr: r.ca, DataProtection: sec.HMACSHA256.Code, Settings: eventSettings, OnEvent: onEvent,
+		Logger: iec60870.NewStdLogger(log.New(r, "", 0))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,10 +128,9 @@ func (r *eventRig) served(t *testing.T) {
 	}
 }
 
-// A sec.Config.OnEvent that does not return normally on the goroutine of
-// the controlling station's connection closes that client: Connect fails
-// with ErrClosed, the state handler is told "disconnected" with an error
-// that names OnEvent, and the station goes on serving.
+// A sec.Config.OnEvent of the controlling station that panics is an
+// observation that failed: it is logged with its stack and changes
+// nothing. Connect succeeds, the client stays connected and is served.
 func TestSecurityEventHandlerOfTheClient(t *testing.T) {
 	t.Cleanup(leakcheck.Check(t))
 	r := newEventRig(t, nil, nil)
@@ -141,43 +141,38 @@ func TestSecurityEventHandlerOfTheClient(t *testing.T) {
 				disconnected <- err
 			}
 		}))
-	if err == nil {
-		_ = c.Close()
-		t.Fatal("Dial succeeded although OnEvent did not return normally")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
-	if !errors.Is(err, iec104.ErrClosed) {
-		t.Errorf("Dial: %v, want ErrClosed", err)
+	if _, err := c.Interrogate(context.Background(), r.ca, asdu.QOIStation); err != nil {
+		t.Fatalf("Interrogate: %v", err)
 	}
 	select {
 	case err := <-disconnected:
-		if !errors.Is(err, iec104.ErrClosed) || !strings.Contains(err.Error(), "sec.Config.OnEvent") {
-			t.Errorf("disconnected with %v, want ErrClosed naming sec.Config.OnEvent", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("no disconnected notice")
+		t.Fatalf("disconnected with %v", err)
+	default:
 	}
+	r.logged(t)
 	r.served(t)
 }
 
-// A sec.Config.OnEvent of the station that does not return normally on the
-// goroutine of a session ends that session only, whether it runs for the
-// key management of the session or for a request the roles refuse: the
-// controlling station is not served on it, and the station goes on serving
-// the others.
+// A sec.Config.OnEvent of the station that panics changes nothing, whether
+// it runs for the key management of the session or for a request the
+// roles refuse: the session goes on, and the refused request is answered.
 func TestSecurityEventHandlerOfTheStation(t *testing.T) {
 	t.Run("association", func(t *testing.T) {
 		r := newEventRig(t, stopEvent("STAS_PROC_SUCC", 1), nil)
-		if c, err := r.dial(t, r.controlling(t, nil)); err == nil {
-			// The session may end after the controlling station saw the
-			// association complete: then the connection is lost.
-			testutil.Eventually(t, "the session ended", func() bool {
-				_, err := c.Interrogate(context.Background(), r.ca, asdu.QOIStation)
-				return err != nil
-			})
+		c, err := r.dial(t, r.controlling(t, nil))
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
 		}
-		testutil.Eventually(t, "no session left", func() bool { return len(r.st.Server.Sessions()) == 0 })
+		if _, err := c.Interrogate(context.Background(), r.ca, asdu.QOIStation); err != nil {
+			t.Fatalf("Interrogate: %v", err)
+		}
+		if n := len(r.st.Server.Sessions()); n != 1 {
+			t.Fatalf("%d sessions, want 1", n)
+		}
 		r.logged(t)
-		r.served(t)
 	})
 	t.Run("refused request", func(t *testing.T) {
 		r := newEventRig(t, stopEvent("OPER_NOT_AUTR", 1), []sec.AccessRole{sec.RoleViewer})
@@ -185,19 +180,11 @@ func TestSecurityEventHandlerOfTheStation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = c.Command(context.Background(), r.ca, asdu.SingleCommand{IOA: 500, Value: true})
-		var neg *iec104.NegativeError
-		if err == nil || errors.As(err, &neg) {
-			t.Fatalf("Command: %v, want the session ended without an answer", err)
+		negative(t, c.Command(context.Background(), r.ca, asdu.SingleCommand{IOA: 500, Value: true}), asdu.CauseNotAuthorized)
+		if n := len(r.st.Server.Sessions()); n != 1 {
+			t.Fatalf("%d sessions, want 1", n)
 		}
-		testutil.Eventually(t, "no session left", func() bool { return len(r.st.Server.Sessions()) == 0 })
 		r.logged(t)
-		r.served(t)
-		// The next refusal is answered: the OnEvent returns normally now.
-		c2, err := r.dial(t, r.controlling(t, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		negative(t, c2.Command(context.Background(), r.ca, asdu.SingleCommand{IOA: 500, Value: true}), asdu.CauseNotAuthorized)
+		negative(t, c.Command(context.Background(), r.ca, asdu.SingleCommand{IOA: 500, Value: true}), asdu.CauseNotAuthorized)
 	})
 }

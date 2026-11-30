@@ -186,9 +186,12 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 // reaches the Handler. Security can be combined with [WithTLS].
 //
 // An association tells its sec.Config.OnEvent of security events on the
-// goroutine of the session that drives it. An OnEvent that does not return
-// normally there is logged with its stack and ends that session, as for
-// the state handler; the server goes on serving the others.
+// goroutine of the session that drives it. OnEvent is an observation: one
+// that panics is logged to sec.Config.Logger and changes nothing. One that
+// ends its goroutine (runtime.Goexit) ends that session with
+// [iec104.ErrCallbackExited]; the server goes on serving the others. The
+// factory is given the group and the AIM, so an OnEvent made in it can
+// key the events of its association.
 func WithSecurity(newEndpoint func(group string, aim uint16) (*sec.Endpoint, error)) Option {
 	return func(o *options) { o.security = newEndpoint }
 }

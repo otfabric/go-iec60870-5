@@ -146,6 +146,14 @@ type Config struct {
 	OnState func(s iec103.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
+
+	// Authorizer, when set, decides every control-direction ASDU before
+	// the server acts on it; see [Request] for what it is asked and how a
+	// refusal is answered.
+	Authorizer func(ctx context.Context, req Request) error
+	// OnRequest, when set, is told the outcome of every ASDU the
+	// controlling system sent; see [RequestEvent].
+	OnRequest func(RequestEvent)
 }
 ```
 
@@ -177,7 +185,7 @@ type Handler interface {
 }
 ```
 
-Handler handles the control-direction ASDUs of the controlling system that the server does not handle itself: general interrogation (ASDU 7), general commands (ASDU 20), generic services (ASDUs 10 and 21), the disturbance orders (ASDUs 24 and 25) when no [DisturbanceSource](#type-disturbancesource) is configured, and any private ASDU. Calls are made one at a time from a goroutine of the server; the handler answers through the Server, whose methods it may call. Close from the handler does not wait for the handler's goroutine: it returns at once, and the close completes when the handler has returned. A handler that does not return normally is logged with its stack and closes the server; [Server.Err](#func-server-err) reports it.
+Handler handles the control-direction ASDUs of the controlling system that the server does not handle itself: general interrogation (ASDU 7), general commands (ASDU 20), generic services (ASDUs 10 and 21), the disturbance orders (ASDUs 24 and 25) when no [DisturbanceSource](#type-disturbancesource) is configured, and any private ASDU. Calls are made one at a time from a goroutine of the server; the handler answers through the Server, whose methods it may call. Close from the handler does not wait for the handler's goroutine: it returns at once, and the close completes when the handler has returned. A handler that does not return normally is logged with its stack and closes the server; [Server.Err](#func-server-err) reports it, wrapping [iec103.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrCallbackExited) for one that ended its goroutine (runtime.Goexit).
 
 The ASDU is the handler's own: a new one is decoded for each call and the server keeps no reference to it, so the handler may keep or modify it.
 
@@ -196,6 +204,117 @@ func (f HandlerFunc) HandleASDU(s *Server, a *iec103.ASDU)
 ```
 
 HandleASDU calls f.
+
+### type Outcome
+
+```go
+type Outcome uint8
+```
+
+Outcome is what became of an ASDU the controlling system sent. Each names the stage it reports and no later one: an ASDU allowed or passed is acted on or handed to the Handler, which may still refuse it; nothing here says that an answer was transmitted.
+
+```go
+const (
+	// OutcomeUndecodable: the ASDU did not decode and was dropped; Err
+	// says why and the other fields are zero.
+	OutcomeUndecodable Outcome = iota + 1
+	// OutcomeOtherCommonAddr: the ASDU is for another common address and
+	// was dropped without asking the Authorizer.
+	OutcomeOtherCommonAddr
+	// OutcomePassed: no Authorizer is set; it is acted on.
+	OutcomePassed
+	// OutcomeAllowed: the Authorizer returned nil; it is acted on.
+	OutcomeAllowed
+	// OutcomeRefused: the Authorizer returned Err; it was answered as
+	// [Request] says, or discarded.
+	OutcomeRefused
+	// OutcomeFailed: the Authorizer panicked (refused) or ended its
+	// goroutine (the station stops).
+	OutcomeFailed
+	// OutcomeEnded: the Authorizer returned nil after the station stopped;
+	// Err is [iec103.ErrDecisionEnded] and nothing was done.
+	OutcomeEnded
+)
+```
+
+The outcomes of a received ASDU.
+
+#### func (Outcome) String
+
+```go
+func (o Outcome) String() string
+```
+
+String returns the name of the outcome.
+
+### type Refusal
+
+```go
+type Refusal struct {
+	// Silent sends no answer: the request is discarded.
+	Silent bool
+}
+```
+
+Refusal is an error an Authorizer returns to refuse a request without any answer. Any other non-nil error refuses with the answer [Request](#type-request) describes.
+
+#### func (Refusal) Error
+
+```go
+func (r *Refusal) Error() string
+```
+
+Error describes the refusal.
+
+### type Request
+
+```go
+type Request struct {
+	// Seq is the number of the ASDU since the server started, from 1,
+	// counting every decoded ASDU.
+	Seq uint64
+	// ASDU is the request.
+	ASDU *iec103.ASDU
+	// Broadcast reports a send/no reply to the broadcast address.
+	Broadcast bool
+}
+```
+
+Request is what [Config.Authorizer](#func-config-authorizer) decides: one control-direction ASDU of the controlling system, before the server acts on it or hands it to the [Handler](#type-handler).
+
+The Authorizer is a decision point for every ASDU addressed to the station (its common address or the global address 255): time synchronization (ASDU 6, addressed or broadcast; a refused one is not applied), general interrogation (ASDU 7), general commands (ASDU 20), generic services (ASDUs 10 and 21), the disturbance orders (ASDUs 24 and 25, whether the server runs the transfer from a [DisturbanceSource](#type-disturbancesource) or the Handler does) and private ASDUs. It is supplemental: it runs after the address check, and an ASDU to another common address is dropped without asking it; without it every ASDU is acted on. Not asked: the link procedures of IEC 60870-5-103 clause 6 (reset of the communication unit and of the FCB, which also send the identification, the request of link status, the polls of class 1 and 2 data), which the station answers to whoever asks on the line, and an ASDU that does not decode.
+
+It runs on the goroutine that calls the Handler; while it runs, later requests wait in the input (DFC is set while it is more than half full) and the link layer goes on answering the polls. ctx has no deadline and is cancelled when the server is closed or stops; a decision that returns nil after that has refused ([iec103.ErrDecisionEnded](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrDecisionEnded)) and nothing is done. A decision that blocks holds the next requests until it returns or the server stops.
+
+A decision grants one ASDU. A non-nil error refuses, answered as the standard answers a request the equipment does not carry out: a general command with a negative acknowledgement (cause 21, clause 7.4.4), a generic write command (ASDU 10, cause 40) with cause 41 and a generic read command (ASDU 21, cause 42) with cause 43, each an ASDU 10 without data sets (clause 7.4.8; that it carries none is an interpretation); every other ASDU, for which clause 7 defines no negative answer, is not answered. A [Refusal](#type-refusal) with Silent set answers nothing; the error text is never sent. A decision that panics refuses the ASDU and the station goes on; one that ends its goroutine (runtime.Goexit) stops the station with [iec103.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrCallbackExited). One that calls [Server.Close](#func-server-close) has refused.
+
+The request is a description: ASDU is a copy, decoded anew, and changing it changes nothing the station does. On a serial line the controlling system has no identity beyond the link address the configuration names.
+
+### type RequestEvent
+
+```go
+type RequestEvent struct {
+	// Seq is [Request.Seq], zero for an undecodable ASDU. It keys one
+	// request and is not a metric label.
+	Seq uint64
+	// Type, Cause, CommonAddr, Fun and Inf describe the ASDU; Broadcast
+	// is [Request.Broadcast].
+	Type       iec103.TypeID
+	Cause      iec103.Cause
+	CommonAddr uint8
+	Fun        iec103.FunctionType
+	Inf        iec103.InfoNumber
+	Broadcast  bool
+	Outcome    Outcome
+	// Err is the decoding error, the Authorizer's error, or why the
+	// decision failed or ended.
+	Err error
+}
+```
+
+RequestEvent is the outcome of one ASDU, reported to [Config.OnRequest](#func-config-onrequest).
+
+OnRequest is called synchronously: for an undecodable ASDU on the link's reader, which delays the answers of the link layer, and otherwise on the goroutine that calls the Handler, before it. It must return at once. One that panics is logged and changes nothing; the values are copies.
 
 ### type Server
 

@@ -114,7 +114,7 @@ identifiers. `NewSlogLogger` implements it through
 | Debug | `ignoring unsolicited confirmation`, `ignoring U frame from controlled station` | `function` |
 | Error | `handler panic` (server; the session is closed) | `asdu`, `panic`, `stack` |
 | Error | `logger did not return normally` (written through `Errorf`; the entry is lost) | `method`, `value`, `stack` |
-| Error | `callback did not return normally` (client: `Handler`, `state handler`, `start handler`, `switch handler`, `Dialer`, `tls.Config callback`, `sec.Config.OnEvent`; the client is closed. Server: `state handler`, `security endpoint factory`, `sec.Config.OnEvent`, which close the session, and `accept filter` and `tls.Config callback`, which reject the connection. Observations that change nothing: the `Metrics` hooks (`Metrics.OnConnect` and the other methods), `RequestMetrics.OnRequest`, `OnRequestDone`, `OnRetry`, `HandlerMetrics.OnHandled`, `Observer.Connection`, `Observer.Request`. `authorizer`: the request is refused) | `callback`, `value`, `stack` |
+| Error | `callback did not return normally` (client: `Handler`, `state handler`, `start handler`, `switch handler`, `Dialer`, `tls.Config callback`; the client is closed. Server: `state handler`, `security endpoint factory`, which close the session, and `accept filter` and `tls.Config callback`, which reject the connection. Observations that change nothing: the `Metrics` hooks (`Metrics.OnConnect` and the other methods), `RequestMetrics.OnRequest`, `OnRequestDone`, `OnRetry`, `HandlerMetrics.OnHandled`, `Observer.Connection`, `Observer.Request`, the `OnRequest` of the serial servers, and `sec.Config.OnEvent` (logged to `sec.Config.Logger`). `authorizer`: the request is refused) | `callback`, `value`, `stack` |
 | Info | `metrics configured` (client and server, once at construction) | `request_metrics` (client) or `handler_metrics` (server): whether the optional interface was found |
 | Info | `request refused by the authorizer` (server) | `asdu`, `error` |
 | Warn | `request refused: the authorizer did not return normally` (server) | `asdu` |
@@ -254,14 +254,33 @@ exchange it concerns and the close of its connection can be joined:
 
 `SessionID` is `Session.ID()`, unique within the server for its lifetime;
 `Seq` counts every ASDU received on a session. Neither is a metric label.
-The library adds no severity or schema. Security events of IEC 62351-5
-(`sec.Config.OnEvent`) are reported by the association, on the session's
-goroutine.
+The library adds no severity or schema.
 
-`iec101/server.Config.OnRequest` reports a `RequestEvent` with the same
-outcomes for a serial station (`OutcomeProfileRefused` for `Params.Strict`),
-keyed by `Seq` since the server started; an undecodable ASDU is reported
-from the link's reader with `Seq` 0.
+Security events of IEC 62351-5 (`sec.Config.OnEvent`) are reported by the
+association, on the goroutine that drives it (the session's or the
+client's connection's), after the call that caused them is done: a
+`sec.Event` with its `Stat`, the mnemonic and severity of IEC 62351-5
+(`STAS_PROC_SUCC`, `STAS_PROC_FAIL`, `SKEY_PROC_SUCC`, `SKEY_PROC_FAIL`, the
+key invalidations, `KEY_AUTN_ERR`, `DATA_AUTN_ERR`, `NODE_NOT_AUTR`,
+`OPER_NOT_AUTR`, the certificate failures and others), the counter after
+the increment and `Err` for why. An Endpoint is one association: its key
+is the Endpoint, so an OnEvent made for each one (in the factory of
+`server.WithSecurity`, which is given the group and the AIM) keys its
+events. `Endpoint.Statistics` holds the counters. An OnEvent that panics
+is logged to `sec.Config.Logger` and changes nothing.
+
+The serial servers report a `RequestEvent` for every ASDU to
+`Config.OnRequest`, keyed by `Seq` since the server started:
+
+| Server | Outcomes | Also carries | Goroutine |
+|---|---|---|---|
+| `iec101/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeProfileRefused` (`Params.Strict`), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | type, cause, common address, first IOA, P/N, test | the link's reader for an undecodable ASDU, the handler goroutine otherwise |
+| `iec102/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeUnknownCommonAddr` (refused with cause 16), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | type, cause, common address, record address | the goroutine that serves the requests |
+| `iec103/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeOtherCommonAddr` (dropped), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | type, cause, common address, FUN, INF, broadcast | the link's reader for an undecodable ASDU, the handler goroutine otherwise |
+
+Each names the stage it reports: decided, before the server acts on the
+ASDU; not that the `Handler` executed anything, nor that an answer was
+written.
 
 Delivery is synchronous, on the goroutine named: the function must return
 at once, and an application that forwards the facts elsewhere owns the
@@ -269,7 +288,10 @@ queue, its bound and what it drops. One that panics is logged and changes
 nothing; the values are copies. Without an observer, the request path
 allocates nothing more than decoding the ASDU does (3 allocations for a
 single command on go1.27.4, pinned by `TestRequestPathAllocationsUnset`),
-as before the observer and the authorizer existed.
+as before the observer and the authorizer existed. The decision of the
+serial servers allocates nothing without an `Authorizer` and `OnRequest`
+(`TestDecisionAllocationsUnset` in `iec101/server`, `iec102/server` and
+`iec103/server`).
 
 ## Connection state
 
@@ -307,7 +329,10 @@ through `Config.Logger`; nil is silent. They have no metrics interface.
 | Debug | `interrogation cycle aborted`, `ASDU for another common address dropped` (IEC 103 server) | - |
 | Debug | `unexpected ASDU in disturbance data transfer`, `end of transmission of another fault in disturbance data transfer` (IEC 103 client) | `asdu` |
 | Warn | `time synchronization after initialization failed`, `general interrogation after initialization failed` (IEC 103 client) | `error` |
-| Error | `callback did not return normally` (every client and server, and the `link` stations with `link.Config.Logger`; the station stops and `Err` reports it) | `callback`, `value`, `stack` |
+| Error | `callback did not return normally` (every client and server, and the `link` stations with `link.Config.Logger`; the station stops and `Err` reports it. Not the servers' `OnRequest`, which changes nothing, nor the `Authorizer`, which refuses that request) | `callback`, `value`, `stack` |
+| Error | `callback ended its goroutine` (IEC 101, 102 and 103 servers, and the `link` stations: a callback called `runtime.Goexit`; the station stops with `ErrCallbackExited`) | `goroutine` |
+| Info | `request refused by the authorizer` (IEC 101, 102 and 103 servers) | `asdu`, `error` |
+| Warn | `request refused: the authorizer did not return normally` (IEC 101, 102 and 103 servers) | `asdu` |
 | Error | `logger did not return normally` (written through `Errorf`, as for IEC 104; the entry is lost and the station goes on) | `method`, `value`, `stack` |
 
 Every entry carries `component` and `link` (the link address). The

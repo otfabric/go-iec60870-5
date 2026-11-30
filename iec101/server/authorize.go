@@ -14,10 +14,13 @@ import (
 // Request is what [Config.Authorizer] decides: one control-direction ASDU
 // of the controlling station, before the [Handler] sees it.
 //
-// The Authorizer is a decision point for every ASDU the station receives:
-// commands, set points, select and execute (each asked), interrogation,
-// counter interrogation, read, clock synchronisation, reset process, test
-// command and parameters. It is supplemental: it runs after the profile
+// The Authorizer is a decision point for every ASDU the station receives,
+// in unbalanced and in balanced transmission alike: commands, set points,
+// select and execute (each asked), interrogation, counter interrogation,
+// read, clock synchronisation, reset process, test command, parameters
+// and the file transfer (the call, select, acknowledgement and segment
+// ASDUs F_SC_NA_1 .. F_SG_NA_1 and the directory, all of which the
+// Handler serves). It is supplemental: it runs after the profile
 // checks of Params.Strict and can only refuse what they let through.
 // Without it every ASDU that passes them is handled. Not asked: the link
 // procedures of IEC 60870-5-2 (reset of remote link, reset of user
@@ -167,6 +170,18 @@ func (s *Server) observe(seq uint64, a *asdu.ASDU, out Outcome, err error) {
 		}
 	}
 	_ = callback.Call(s.log, "OnRequest", func() { f(ev) })
+}
+
+// decide reports whether a may be handled.
+func (s *Server) decide(seq uint64, a *asdu.ASDU) bool {
+	f := s.cfg.Authorizer
+	if f == nil {
+		if s.cfg.OnRequest != nil {
+			s.observe(seq, a, OutcomePassed, nil)
+		}
+		return true
+	}
+	return s.authorize(f, seq, a)
 }
 
 // authorize asks the Authorizer about a and answers a refusal. It reports

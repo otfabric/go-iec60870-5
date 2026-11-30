@@ -50,7 +50,9 @@ import (
 // from the handler does not wait for the handler's goroutine: it returns
 // at once, and the close completes when the handler has returned. A
 // handler that does not return normally is logged with its stack and
-// closes the server; [Server.Err] reports it.
+// closes the server; [Server.Err] reports it, wrapping
+// [iec102.ErrCallbackExited] for one that ended its goroutine
+// (runtime.Goexit).
 //
 // The ASDU is the handler's own: a new one is decoded for each call and the
 // server keeps no reference to it, so the handler may keep or modify it.
@@ -130,6 +132,14 @@ type Config struct {
 	OnState func(s iec102.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
+
+	// Authorizer, when set, decides every control-direction ASDU before
+	// the server serves it; see [Request] for what it is asked and how a
+	// refusal is answered.
+	Authorizer func(ctx context.Context, req Request) error
+	// OnRequest, when set, is told the outcome of every ASDU the
+	// controlling station sent; see [RequestEvent].
+	OnRequest func(RequestEvent)
 }
 
 // Server is an integrated total station.
@@ -464,7 +474,23 @@ func (u *linkUser) Reset(user bool) {
 
 func (s *Server) work() {
 	defer s.wg.Done()
+	// A Handler, Clock or Authorizer that ends this goroutine
+	// (runtime.Goexit) would leave the station without anyone to serve its
+	// requests: it is stopped instead.
+	normal := false
+	defer func() {
+		if !normal {
+			s.log.Error("callback ended its goroutine", "goroutine", "work")
+			s.stop(iec102.ErrCallbackExited)
+		}
+	}()
+	s.workLoop()
+	normal = true
+}
+
+func (s *Server) workLoop() {
 	s.workID.Store(callback.Goroutine())
+	var seq uint64
 	for {
 		select {
 		case data := <-s.in:
@@ -474,6 +500,11 @@ func (s *Server) work() {
 			a, err := iec102.Decode(data, s.cfg.Params)
 			if err != nil {
 				s.log.Warn("undecodable ASDU dropped", "error", err)
+				s.observe(0, nil, OutcomeUndecodable, err)
+				continue
+			}
+			seq++
+			if !s.decide(seq, data, a) {
 				continue
 			}
 			// serve calls the application's Handler or Clock.

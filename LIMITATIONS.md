@@ -29,25 +29,35 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   derived from cB-Sigma/iec60870 and are verified against that one
   implementation only.
 - Decision points (SEC-R02, [SECURITY.md](SECURITY.md#decision-points-sec-r02)):
-  `iec104/server` and `iec101/server` decide every ASDU, and the IEC 104
-  server admits connections by address, redundancy group and TLS. Not
+  `iec104/server`, `iec101/server`, `iec102/server` and `iec103/server`
+  decide every ASDU, and the IEC 104 server admits connections by address,
+  redundancy group and TLS. Not
   asked, by design: the APCI of IEC 104 (STARTDT, STOPDT, TESTFR, S
   frames), which the admission of the connection grants and for which the
   standard has no refusal; the IEC 62351-5 key management; undecodable
   ASDUs, ASDUs the roles of an association do not permit and unknown
   common addresses, which the library answers itself; for IEC 101 the
   link procedures of IEC 60870-5-2, including the reset of user process,
-  which discards the queued class 1 and class 2 data.
+  which discards the queued class 1 and class 2 data; for IEC 102 and 103
+  the link procedures likewise (the reset of remote link of IEC 102
+  empties the class 2 queue; the resets of IEC 103 send the
+  identification) and ASDUs to another common address.
 - The admission of an IEC 104 connection is asked once: a session is not
   re-evaluated when a client certificate expires. `Session.Close` ends it.
-- `iec101/server` has no decision on admission: a serial line has one
-  controlling station, identified only by its configured link address.
-  `iec101/client` restricts nothing of what it sends.
-- `iec102` and `iec103` have no authorizer and no `Observer` yet; they were
-  not part of the policy 1.7 review.
+- The serial servers (`iec101`, `iec102`, `iec103`) have no decision on
+  admission: a serial line has one controlling station, identified only by
+  its configured link address. The serial clients restrict nothing of what
+  they send.
+- IEC 60870-5-103 defines no negative answer for most control-direction
+  ASDUs: a request its `Authorizer` refuses is answered only for a general
+  command (negative acknowledgement) and the generic write and read
+  commands (causes 41 and 43, without data sets); any other is not
+  answered. IEC 60870-5-102 has no cause for a refused authorization: the
+  default refusal is the mirror with the P/N bit set.
 - A callback that ends its goroutine (`runtime.Goexit`) cannot be stopped;
   the library ends what that goroutine served (the session or the station),
-  so an `Observer` function or a `Metrics` hook that calls it ends a session
+  so an `Observer` function, a `Metrics` hook, an `OnRequest` or a
+  `sec.Config.OnEvent` that calls it ends a session or stops a station
   although a panic in it changes nothing.
 
 ## IEC 60870-5-101

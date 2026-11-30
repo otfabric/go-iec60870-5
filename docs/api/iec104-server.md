@@ -504,7 +504,7 @@ A connection is bound to the association its first security message names once a
 
 With security, an ASDU that is not protected is discarded, the [Handler](#type-handler) sees only the verified application data, and what the station sends waits until the controlling station has established a session. A request that the roles of the association do not permit is answered with a negative confirmation with cause [asdu.CauseNotAuthorized](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#CauseNotAuthorized) before it reaches the Handler. Security can be combined with [WithTLS](#func-withtls).
 
-An association tells its sec.Config.OnEvent of security events on the goroutine of the session that drives it. An OnEvent that does not return normally there is logged with its stack and ends that session, as for the state handler; the server goes on serving the others.
+An association tells its sec.Config.OnEvent of security events on the goroutine of the session that drives it. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing. One that ends its goroutine (runtime.Goexit) ends that session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited); the server goes on serving the others. The factory is given the group and the AIM, so an OnEvent made in it can key the events of its association.
 
 #### func WithStateHandler
 
