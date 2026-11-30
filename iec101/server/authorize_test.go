@@ -153,6 +153,7 @@ func sweep(t *testing.T, m iec101.Mode) {
 		t.Fatalf("swept %d ASDUs", sent)
 	}
 	eventually(t, "every ASDU decided", func() bool { return int(asked.Load()) == sent })
+	eventually(t, "every refusal observed", func() bool { return len(o.of(server.OutcomeRefused)) == sent })
 	if n := calls.Load(); n != 0 {
 		t.Fatalf("handler called %d times", n)
 	}

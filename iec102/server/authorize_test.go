@@ -128,6 +128,7 @@ func TestAuthorizerRefuseAllSweep(t *testing.T) {
 		}
 	}
 	eventually(t, "every ASDU decided", func() bool { return int(asked.Load()) == sent })
+	eventually(t, "every refusal observed", func() bool { return o.count(OutcomeRefused) == sent })
 	if n := handled.Load(); n != 0 {
 		t.Fatalf("Handler or Clock called %d times", n)
 	}

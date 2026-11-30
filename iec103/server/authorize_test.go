@@ -145,6 +145,7 @@ func TestAuthorizerRefuseAllSweep(t *testing.T) {
 		t.Fatalf("swept %d ASDUs", sent)
 	}
 	eventually(t, "every ASDU decided", func() bool { return int(asked.Load()) == sent })
+	eventually(t, "every refusal observed", func() bool { return o.count(OutcomeRefused) == sent })
 	if n := acted.Load(); n != 0 {
 		t.Fatalf("callbacks ran %d times", n)
 	}
