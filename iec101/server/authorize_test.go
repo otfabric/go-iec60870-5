@@ -88,6 +88,18 @@ func rigMode(t *testing.T, m iec101.Mode, cfg server.Config) (*server.Server, *c
 
 func confirm(s *server.Server, a *asdu.ASDU) { _ = s.Confirm(a) }
 
+// send sends a, again while the station refuses user data because its
+// input is full (NACK with DFC), and reports whether it was taken.
+func send(c *client.Client, a *asdu.ASDU) bool {
+	for range 500 {
+		if err := c.Send(context.Background(), a); err == nil {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return false
+}
+
 func negativeCause(t *testing.T, err error) asdu.Cause {
 	t.Helper()
 	var neg *telecontrol.NegativeError
@@ -124,7 +136,6 @@ func sweep(t *testing.T, m iec101.Mode) {
 		OnRequest: o.add,
 	})
 	params := iec101.DefaultParams().ASDU
-	ctx := context.Background()
 	sent := 0
 	for t8 := range 256 {
 		typ := asdu.TypeID(t8) // every type: the station hands on whatever decodes
@@ -143,10 +154,9 @@ func sweep(t *testing.T, m iec101.Mode) {
 		for cause := range asdu.Cause(64) {
 			r := *req
 			r.Cause = cause
-			if err := c.Send(ctx, &r); err != nil {
-				continue
+			if send(c, &r) {
+				sent++
 			}
-			sent++
 		}
 	}
 	if sent < 20*60 {
