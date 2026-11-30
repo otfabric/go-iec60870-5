@@ -202,8 +202,8 @@ captures-verify: ## Check the committed captures against the SHA256SUMS of every
 captures-fetch: ## Download the captures listed in iec104/testdata/captures/CACHED into the git-ignored cache and verify their SHA256
 	@./scripts/fetch-captures.sh
 
-captures-extended: captures-fetch ## Run the IEC 104 replay suites over the committed and the cached captures
-	@IEC104_CAPTURE_EXTENDED=1 go test -count=1 -timeout 30m -run '^TestCapture' ./iec104/client/ ./iec104/server/
+captures-extended: captures-fetch ## Run the IEC 104 replay suites over the committed and the cached captures (IEC104_CAPTURE_CACHE moves the cache)
+	@IEC104_CAPTURE_EXTENDED=1 $(if $(IEC104_CAPTURE_CACHE),IEC104_CAPTURE_CACHE=$(abspath $(IEC104_CAPTURE_CACHE)),) go test -count=1 -timeout 30m -run '^TestCapture' ./iec104/client/ ./iec104/server/
 
 captures-oracle: ## Regenerate the tshark oracle files next to the committed captures (needs tshark)
 	@IEC104_CAPTURE_ORACLE=1 go test -count=1 -run '^TestGenerateOracle$$' ./iec104/internal/capture/

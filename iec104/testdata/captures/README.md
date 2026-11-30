@@ -56,7 +56,9 @@ recordings are not. Four full recordings (29 to 75 MB, all IEC 104 and the
 rest of the testbed's traffic) are listed in [CACHED](CACHED):
 `make captures-fetch` downloads them from CERT.LV's copies (byte-identical
 to the archive members) into the git-ignored `cache/`, and
-`make captures-extended` runs the replay suites over them too. One of them
+`make captures-extended` runs the replay suites over them too
+(`IEC104_CAPTURE_CACHE=<dir>` keeps the cache elsewhere, for both; the
+suites fail when the cache holds no capture). One of them
 holds the MITM drop attack, of which the dataset has no filtered file.
 
 `certlv/zeek/<capture>/` holds the logs CERT.LV's test suite expects from

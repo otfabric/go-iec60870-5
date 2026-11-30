@@ -39,7 +39,16 @@ func captureFiles(t testing.TB) []string {
 		t.Fatal(err)
 	}
 	if os.Getenv("IEC104_CAPTURE_EXTENDED") != "" {
-		more, _ := filepath.Glob(filepath.Join("..", "testdata", "captures", "cache", "*", "*.pcap*"))
+		// The cache of scripts/fetch-captures.sh: IEC104_CAPTURE_CACHE (an
+		// absolute path; make captures-extended makes it one) or its default.
+		cache := os.Getenv("IEC104_CAPTURE_CACHE")
+		if cache == "" {
+			cache = filepath.Join("..", "testdata", "captures", "cache")
+		}
+		more, _ := filepath.Glob(filepath.Join(cache, "*", "*.pcap*"))
+		if len(more) == 0 {
+			t.Fatalf("IEC104_CAPTURE_EXTENDED is set and %s holds no captures: run make captures-fetch", cache)
+		}
 		files = append(files, more...)
 	}
 	if len(files) == 0 {
