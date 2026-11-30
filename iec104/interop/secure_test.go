@@ -336,6 +336,70 @@ type transport struct {
 	dir                   string
 	authority, otherCA    *x509.CertPool
 	station, scada, rogue tls.Certificate
+	ca                    *x509.Certificate
+	caKey                 *ecdsa.PrivateKey
+}
+
+// issueTransport makes a certificate and key valid from notBefore to
+// notAfter, signed by parent (self-signed when parent is nil), and writes
+// them to dir as name.pem and name.key.
+func issueTransport(t testing.TB, dir, name string, template, parent *x509.Certificate, signer *ecdsa.PrivateKey,
+	notBefore, notAfter time.Time) (*x509.Certificate, *ecdsa.PrivateKey, tls.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	template.SerialNumber = serial
+	template.Subject = pkix.Name{CommonName: name}
+	template.NotBefore, template.NotAfter = notBefore, notAfter
+	template.BasicConstraintsValid = true
+	if parent == nil {
+		parent, signer = template, key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	for file, data := range map[string][]byte{name + ".pem": certPEM, name + ".key": keyPEM} {
+		if err := os.WriteFile(filepath.Join(dir, file), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.Leaf = cert
+	return cert, key, pair
+}
+
+// leafTemplate is the template of a station or controlling station
+// certificate.
+func leafTemplate(hosts ...string) *x509.Certificate {
+	return &x509.Certificate{DNSNames: hosts, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyAgreement}
+}
+
+// reissue replaces name.pem and name.key with a certificate of the test
+// authority valid from notBefore to notAfter: a renewal, or an expired one.
+func (tr *transport) reissue(t testing.TB, name string, notBefore, notAfter time.Time, hosts ...string) tls.Certificate {
+	t.Helper()
+	_, _, pair := issueTransport(t, tr.dir, name, leafTemplate(hosts...), tr.ca, tr.caKey, notBefore, notAfter)
+	return pair
 }
 
 func newTransport(t testing.TB) *transport {
@@ -346,61 +410,21 @@ func newTransport(t testing.TB) *transport {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	from, until := now.Add(-time.Hour), now.Add(48*time.Hour)
 	issue := func(name string, template, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, tls.Certificate) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
-		if err != nil {
-			t.Fatal(err)
-		}
-		template.SerialNumber = serial
-		template.Subject = pkix.Name{CommonName: name}
-		template.NotBefore, template.NotAfter = now.Add(-time.Hour), now.Add(48*time.Hour)
-		template.BasicConstraintsValid = true
-		if parent == nil {
-			parent, signer = template, key
-		}
-		der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
-		keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-		for file, data := range map[string][]byte{name + ".pem": certPEM, name + ".key": keyPEM} {
-			if err := os.WriteFile(filepath.Join(dir, file), data, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		pair, err := tls.X509KeyPair(certPEM, keyPEM)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return cert, key, pair
+		return issueTransport(t, dir, name, template, parent, signer, from, until)
 	}
 	authority := func() *x509.Certificate {
 		return &x509.Certificate{IsCA: true, KeyUsage: x509.KeyUsageCertSign}
 	}
-	leaf := func(hosts ...string) *x509.Certificate {
-		return &x509.Certificate{DNSNames: hosts, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyAgreement}
-	}
 	ca, caKey, _ := issue("ca", authority(), nil, nil)
 	other, _, _ := issue("other-ca", authority(), nil, nil)
-	tr := &transport{dir: dir, authority: x509.NewCertPool(), otherCA: x509.NewCertPool()}
+	tr := &transport{dir: dir, authority: x509.NewCertPool(), otherCA: x509.NewCertPool(), ca: ca, caKey: caKey}
 	tr.authority.AddCert(ca)
 	tr.otherCA.AddCert(other)
-	_, _, tr.station = issue("station", leaf(tlsStationName), ca, caKey)
-	_, _, tr.scada = issue("scada", leaf(), ca, caKey)
-	_, _, tr.rogue = issue("rogue", leaf(), nil, nil)
+	_, _, tr.station = issue("station", leafTemplate(tlsStationName), ca, caKey)
+	_, _, tr.scada = issue("scada", leafTemplate(), ca, caKey)
+	_, _, tr.rogue = issue("rogue", leafTemplate(), nil, nil)
 	return tr
 }
 

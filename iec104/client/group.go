@@ -189,7 +189,7 @@ func (g *Group) inCallback() bool {
 		return true
 	}
 	for _, c := range g.clients {
-		if c.inCallback() {
+		if c.inCallback() || c.onBound() {
 			return true
 		}
 	}

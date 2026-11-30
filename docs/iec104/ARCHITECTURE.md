@@ -59,8 +59,9 @@ internal/logx           structured or formatted log entries             imports:
 iec104                  errors, State, Metrics                          imports: apci, asdu
   ├── apci              frames, sequence arithmetic, Params             imports: nothing
   ├── internal/link     connection state machine                        imports: iec104, apci, logx
-  ├── client            controlling station                             imports: iec60870, iec104, apci, asdu, sec, link, logx
-  └── server            controlled station                              imports: iec60870, iec104, apci, asdu, sec, link, logx
+  ├── internal/tlscert  TLS certificate policy (IEC 62351-3)            imports: iec104, callback, logx
+  ├── client            controlling station                             imports: iec60870, iec104, apci, asdu, sec, link, tlscert, logx
+  └── server            controlled station                              imports: iec60870, iec104, apci, asdu, sec, link, tlscert, logx
 ```
 
 - `iec104/apci` imports nothing from the module and nothing outside the

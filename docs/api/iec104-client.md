@@ -45,6 +45,7 @@ type Client struct {
 	// of the current or the last connection
 
 	// a connect attempt owns the connection state
+	// what the connection is doing, see Phase
 
 	// State notifications are queued and delivered one at a time, in
 	// order, by whichever goroutine finds the queue idle (see notify).
@@ -206,6 +207,14 @@ func (c *Client) Parameter(ctx context.Context, ca asdu.CommonAddr, obj asdu.Inf
 Parameter loads a parameter of measured value ([asdu.ParameterNormalized](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#ParameterNormalized), [asdu.ParameterScaled](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#ParameterScaled) or [asdu.ParameterFloat](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#ParameterFloat): a threshold, smoothing factor or limit of a measured value) or sends a parameter activation ([asdu.ParameterActivation](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#ParameterActivation)) with cause "activation", and waits for the activation confirmation (IEC 60870-5-104:2000 7.9; IEC 60870-5-101:2003 7.4.9 and 7.4.10).
 
 A negative confirmation or an "unknown ..." answer is returned as [\*iec104.NegativeError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#NegativeError).
+
+#### func (Client) Phase
+
+```go
+func (c *Client) Phase() Phase
+```
+
+Phase returns what the client's connection is doing now. Unlike [Client.State](#func-client-state), which follows when the state handler has been told, it reads the connection itself: a connection that is lost and not yet reported is PhaseWaiting with [WithReconnect](#func-withreconnect), PhaseIdle without. It takes no lock that a callback of the client holds and may be called from any of them.
 
 #### func (Client) PutFile
 
@@ -466,6 +475,14 @@ func (g *Group) Send(ctx context.Context, a *asdu.ASDU) error
 
 Send transmits one ASDU on the active connection. See [Client.Send](#func-client-send).
 
+#### func (Group) Status
+
+```go
+func (g *Group) Status() GroupStatus
+```
+
+Status returns what the group's connections are doing: whether one is usable and, when none is, whether a standby is being established or authenticated, or the group waits for its next attempt. It reads the connections themselves, as the group does, and may be called from any callback, the switch handler included. It is an observation only: it starts and stops nothing.
+
 #### func (Group) Switchover
 
 ```go
@@ -483,6 +500,22 @@ func (g *Group) TestCommand(ctx context.Context, ca asdu.CommonAddr) error
 ```
 
 TestCommand sends a test command over the active connection. See [Client.TestCommand](#func-client-testcommand).
+
+### type GroupStatus
+
+```go
+type GroupStatus struct {
+	// Active is [Group.Active]: the connection with data transfer started,
+	// nil when there is none.
+	Active *Client
+	// Recovery summarises the paths.
+	Recovery Recovery
+	// Paths are the connections, in the order of the addresses.
+	Paths []PathStatus
+}
+```
+
+GroupStatus is a snapshot of a [Group](#type-group), from [Group.Status](#func-group-status).
 
 ### type Handler
 
@@ -688,6 +721,78 @@ WithTLS secures the connection with TLS as profiled by IEC 62351-3. The conventi
 
 The callbacks of cfg (GetClientCertificate, VerifyPeerCertificate, VerifyConnection and the others) run during the handshake, on the goroutine that connects: Connect's or the reconnect loop's. One that does not return normally is logged with its stack and closes the client, as for the [Handler](#type-handler): the connect fails with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed), and the state handler is told "disconnected" with an error that names it. A renegotiation that cfg.Renegotiation allows (TLS 1.2; off by default) runs them again later, on the connection's reader, outside this.
 
+#### func WithTLSCertPolicy
+
+```go
+func WithTLSCertPolicy(p iec104.TLSCertPolicy) Option
+```
+
+WithTLSCertPolicy applies an opt-in lifecycle policy to the station's TLS certificate (IEC 62351-3, the transport; not the certificates of [WithSecurity](#func-withsecurity)): after every handshake, before anything is sent, the policy's Revalidate is asked, and a refusal fails that connect with an error wrapping [iec104.ErrConnectFailed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrConnectFailed) and [iec104.ErrTLSCertificateRefused](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrTLSCertificateRefused). On the established connection the policy reports the approaching and the passed expiry of the certificate ([iec104.TLSCertEvent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#TLSCertEvent)) and asks Revalidate again then and every Interval; a refusal ends the connection with an error wrapping ErrTLSCertificateRefused, which the state handler is told.
+
+With [WithReconnect](#func-withreconnect) the client then establishes the connection anew: a full handshake, in which the tls.Config verifies the certificate as on the first connect (an expired one fails it), and a new revalidation, so that a certificate that is not valid is refused and a renewed one is taken. Without it the client is disconnected.
+
+Expiry alone ends nothing: whether an expired certificate ends a connection is the decision of Revalidate. Without this option nothing is checked after the handshake. The policy needs a TLS connection ([WithTLS](#func-withtls), or a [Dialer](#type-dialer) that returns a \*tls.Conn): any other is refused. Revalidate runs on a goroutine of its own for the connection; [Client.Close](#func-client-close) cancels its context and waits for it to return, unless it calls Close itself.
+
+### type PathStatus
+
+```go
+type PathStatus struct {
+	Client *Client
+	// Phase is the connection's [Client.Phase]; PhaseIdle while the group
+	// runs is reported as PhaseWaiting, because the group dials it again.
+	Phase Phase
+	// Started reports whether data transfer is started on the connection.
+	Started bool
+}
+```
+
+PathStatus is one connection of a [GroupStatus](#type-groupstatus).
+
+### type Phase
+
+```go
+type Phase uint8
+```
+
+Phase is what a client's connection is doing on the way to being usable. It refines [iec104.StateConnecting](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#StateConnecting), which covers the wait before an attempt as much as the attempt itself, so that a monitor can tell a connection that is being established, or is in its TLS handshake, from one that is waiting or not tried at all. [Client.State](#func-client-state) stays the state the state handler is told; Phase is read with [Client.Phase](#func-client-phase).
+
+```go
+const (
+	// PhaseIdle: no connection and no attempt to come: never connected,
+	// failed without reconnection, or closed. A [Group] tries its
+	// connections again by itself; [Group.Status] reports such a one as
+	// PhaseWaiting.
+	PhaseIdle Phase = iota
+	// PhaseWaiting: the connection was lost or an attempt failed, and the
+	// next attempt waits for its backoff delay ([WithReconnect]).
+	PhaseWaiting
+	// PhaseDialing: the transport connection is being established (the
+	// [Dialer]).
+	PhaseDialing
+	// PhaseHandshaking: the TLS handshake is under way ([WithTLS]),
+	// with the establishment check of [WithTLSCertPolicy]: the peer is
+	// being authenticated.
+	PhaseHandshaking
+	// PhaseStarting: the connection is established and Connect is starting
+	// data transfer (STARTDT) and, with [WithSecurity], waiting for the
+	// secure session. Not usable yet.
+	PhaseStarting
+	// PhaseEstablished: the connection is established; [Client.State]
+	// says whether data transfer is started on it.
+	PhaseEstablished
+)
+```
+
+Phases of a connection.
+
+#### func (Phase) String
+
+```go
+func (p Phase) String() string
+```
+
+String returns "idle", "waiting", "dialing", "handshaking", "starting" or "established".
+
 ### type Reconnect
 
 ```go
@@ -701,6 +806,46 @@ type Reconnect struct {
 ```
 
 Reconnect configures automatic reconnection. The delay starts at MinDelay and doubles after every failed attempt up to MaxDelay; each wait is chosen at random between half the delay and the delay (equal jitter).
+
+### type Recovery
+
+```go
+type Recovery uint8
+```
+
+Recovery is what a [Group](#type-group) does about having no usable connection, from [Group.Status](#func-group-status). The switch handler is told nil at once when the active connection is lost and no standby can take over; Recovery says whether the group is recovering and how far it has got.
+
+```go
+const (
+	// RecoveryNotNeeded: a connection has data transfer started.
+	RecoveryNotNeeded Recovery = iota
+	// RecoveryTakeover: no connection has data transfer started, and a
+	// standby is established: the group is starting data transfer on it.
+	RecoveryTakeover
+	// RecoveryAuthenticating: none is established, and at least one is in
+	// its TLS handshake.
+	RecoveryAuthenticating
+	// RecoveryConnecting: none is established or in its TLS handshake,
+	// and at least one is being dialed or started.
+	RecoveryConnecting
+	// RecoveryWaiting: no attempt is under way; the group tries again when
+	// the backoff delay of a connection has passed.
+	RecoveryWaiting
+	// RecoveryStopped: the group is closed, or not connected yet: nothing
+	// is recovered.
+	RecoveryStopped
+)
+```
+
+The recovery states of a group, from the nearest to a usable connection.
+
+#### func (Recovery) String
+
+```go
+func (r Recovery) String() string
+```
+
+String returns "not needed", "takeover", "authenticating", "connecting", "waiting" or "stopped".
 
 ### type Retry
 

@@ -159,6 +159,8 @@ go-iec60870-5/
     ├── client/                     controlling station
     ├── server/                     controlled station, sessions, Mux
     ├── internal/link/              the protocol machine client and server share
+    ├── internal/tlscert/           the TLS certificate policy (IEC 62351-3)
+    │                               client and server share
     ├── internal/station/           a fixture-driven station for the tests below
     ├── internal/capture/           reads and replays the recorded traffic of
     │                               testdata/captures (tests only)

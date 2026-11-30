@@ -22,6 +22,7 @@ type options struct {
 	params      apci.Params
 	asduParams  asdu.Params
 	tls         *tls.Config
+	tlsPolicy   *iec104.TLSCertPolicy
 	logger      iec60870.Logger
 	metrics     iec104.Metrics
 	maxSessions int
@@ -71,7 +72,8 @@ func WithASDUParams(p asdu.Params) Option {
 // before a session exists, reported as [RejectTLSHandshake]. It is a
 // decision point of the transport, asked once per connection; the
 // session it admits lasts until it ends or [Session.Close] ends it, and
-// a certificate that expires meanwhile is not asked about again.
+// a certificate that expires meanwhile is not asked about again, unless
+// [WithTLSCertPolicy] is set.
 //
 // The server completes the handshake of each connection, within t0, on the
 // goroutine that accepted it, and the callbacks of the tls.Config
@@ -83,6 +85,30 @@ func WithASDUParams(p asdu.Params) Option {
 // normally", as for [WithAccept]; the server goes on serving the others.
 func WithTLS(cfg *tls.Config) Option {
 	return func(o *options) { o.tls = cfg }
+}
+
+// WithTLSCertPolicy applies an opt-in lifecycle policy to the certificate
+// of the controlling station (IEC 62351-3, the transport; not the
+// certificates of [WithSecurity]). After the handshake, before a session
+// exists, the policy's Revalidate is asked, within t0 and as part of the
+// handshake for [WithMaxSessions]; a refusal closes the connection,
+// reported as [RejectTLSCertificate]. On the session the policy reports
+// the approaching and the passed expiry of the certificate
+// ([iec104.TLSCertEvent], keyed by [Session.ID]) and asks Revalidate again
+// then and every Interval; a refusal ends the session with an error
+// wrapping [iec104.ErrTLSCertificateRefused], reported as
+// [ConnectionClosed] and to the state handler. A controlling station that
+// connects again goes through the handshake, whose tls.Config verifies the
+// certificate (an expired one fails it), and through the policy again.
+//
+// Expiry alone ends nothing: whether an expired certificate ends a
+// session is the decision of Revalidate. Without this option a session is
+// not asked about again. The policy needs TLS connections ([WithTLS], or
+// a TLS listener given to Serve): any other is refused. Revalidate runs on
+// a goroutine of its own for each session; [Server.Close] cancels its
+// context and waits for it to return, unless it calls Close itself.
+func WithTLSCertPolicy(p iec104.TLSCertPolicy) Option {
+	return func(o *options) { o.tlsPolicy = &p }
 }
 
 // WithLogger sets the logger. Nil, the default, disables logging. A call of

@@ -33,11 +33,13 @@ func (c *Client) reconnectLoop() {
 		if c.isClosed() {
 			c.mu.Lock()
 			c.dialing = false
+			c.phase = PhaseIdle
 			c.mu.Unlock()
 			c.setState(iec104.StateDisconnected, c.failure())
 			return
 		}
 		// Still connecting: report the failed attempt.
+		c.setPhase(PhaseWaiting)
 		c.setState(iec104.StateConnecting, err)
 		delay = min(delay*2, c.opts.reconnect.MaxDelay)
 		pause := c.opts.jitter(delay)

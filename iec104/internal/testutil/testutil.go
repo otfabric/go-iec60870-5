@@ -134,3 +134,70 @@ func TLSConfigs(t testing.TB) (server, client *tls.Config) {
 	client = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	return server, client
 }
+
+// PKI is a certificate authority for tests whose certificates have the
+// validity periods a test chooses.
+type PKI struct {
+	Pool *x509.CertPool
+	ca   *x509.Certificate
+	key  *ecdsa.PrivateKey
+	seq  int64
+}
+
+// NewPKI returns a fresh authority, valid for a day either side of now.
+func NewPKI(t testing.TB) *PKI {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "go-iec60870-5 test CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &PKI{Pool: x509.NewCertPool(), ca: ca, key: key, seq: 1}
+	p.Pool.AddCert(ca)
+	return p
+}
+
+// Issue returns a certificate for 127.0.0.1, for servers and clients,
+// valid from notBefore to notAfter. Its Leaf is set.
+func (p *PKI) Issue(t testing.TB, notBefore, notAfter time.Time) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.seq++
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(p.seq),
+		Subject:      pkix.Name{CommonName: "go-iec60870-5 test"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.ca, &key.PublicKey, p.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}

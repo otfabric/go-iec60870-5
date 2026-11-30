@@ -120,6 +120,8 @@ identifiers. `NewSlogLogger` implements it through
 | Warn | `request refused: the authorizer did not return normally` (server) | `asdu` |
 | Warn | `request refused: type not allowed` (client, `WithAllowedTypes`) | `type` |
 | Warn | `connection rejected` with `reason` `callback ended its goroutine` (server: the accept filter or a `tls.Config` callback called `runtime.Goexit`) | `remote`, `reason` |
+| Warn | `TLS certificate expiring`, `TLS certificate expired` (`WithTLSCertPolicy`, client and server) | `not_after` |
+| Warn | `TLS certificate refused` (`WithTLSCertPolicy`: Revalidate refused, panicked, or the connection is not TLS) | `check`, `error` |
 
 Every entry carries `component` (`iec104.client` or `iec104.server`). Client
 entries carry `remote`; entries of a server session carry `session`,
@@ -247,7 +249,7 @@ exchange it concerns and the close of its connection can be joined:
 
 | Fact | Key | Stage it names | Goroutine |
 |---|---|---|---|
-| `ConnectionEvent{Kind: ConnectionRejected}` with a `RejectReason` (`RejectNotAccepted`, `RejectNoGroup`, `RejectSessionLimit`, `RejectTLSHandshake`, `RejectCallback`, `RejectServerClosed`) and `Err` | `Remote`, `Group` when chosen; `SessionID` 0 | the connection is closed, no session existed | the one that accepted that connection |
+| `ConnectionEvent{Kind: ConnectionRejected}` with a `RejectReason` (`RejectNotAccepted`, `RejectNoGroup`, `RejectSessionLimit`, `RejectTLSHandshake`, `RejectCallback`, `RejectServerClosed`, `RejectTLSCertificate`) and `Err` | `Remote`, `Group` when chosen; `SessionID` 0 | the connection is closed, no session existed | the one that accepted that connection |
 | `ConnectionEvent{Kind: ConnectionOpened}` | `SessionID` | a session serves the connection, before its first state notification | the session's |
 | `ConnectionEvent{Kind: ConnectionClosed}` with `Err` | `SessionID` | the session ended and its connection is closed; `Err` nil when the server or the application closed it | the session's |
 | `RequestEvent` with an `Outcome`: `OutcomeUndecodable`, `OutcomeNotPermitted` (IEC 62351-5 roles), `OutcomeUnknownCommonAddr`, `OutcomePassed` (no authorizer), `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | `SessionID`, `Seq` (the ASDU's number on the session, from 1) | decided, before the `Handler` runs. Not that the `Handler` executed anything, nor that an answer was written | the session's, before the `Handler` |
@@ -255,6 +257,25 @@ exchange it concerns and the close of its connection can be joined:
 `SessionID` is `Session.ID()`, unique within the server for its lifetime;
 `Seq` counts every ASDU received on a session. Neither is a metric label.
 The library adds no severity or schema.
+
+The certificate policy of the TLS transport (IEC 62351-3;
+`client.WithTLSCertPolicy`, `server.WithTLSCertPolicy`) reports
+`iec104.TLSCertEvent` values to `TLSCertPolicy.OnEvent`, keyed by
+`SessionID` (0 on a client, and on a server before the session exists)
+and `Remote`, with the peer's leaf `Certificate`, the `NotAfter` the policy
+watches and the `Reason` of the check (`TLSCheckEstablished`,
+`TLSCheckInterval`, `TLSCheckExpiring`, `TLSCheckExpired`):
+
+| Fact | Stage it names | Goroutine |
+|---|---|---|
+| `TLSCertExpiring` | the expiry of the peer certificate of an established connection is within `Warning` | the policy's goroutine of that connection |
+| `TLSCertExpired` | the expiry has passed; the connection goes on unless `Revalidate` refuses | as above |
+| `TLSCertRevalidated` | `Revalidate` allowed the certificate | the connecting goroutine at establishment (the client's Connect or reconnect loop, the server's accepting goroutine), the policy's later |
+| `TLSCertRefused` with `Err` (wraps `iec104.ErrTLSCertificateRefused`) | the policy refused: the connection was closed unused (server: `ConnectionRejected` with `RejectTLSCertificate`) or is ended (server: `ConnectionClosed` with the same `Err`; client: the state handler is told it) | as above |
+
+They concern the TLS transport certificates only, never the certificates
+of IEC 62351-5 (`sec`), whose events are below. An `OnEvent` that panics
+is logged and changes nothing.
 
 Security events of IEC 62351-5 (`sec.Config.OnEvent`) are reported by the
 association, on the goroutine that drives it (the session's or the
@@ -298,7 +319,22 @@ serial servers allocates nothing without an `Authorizer` and `OnRequest`
 State is observable without logs or metrics:
 
 - `Client.State()` and `client.WithStateHandler` on the client
-- `Group.Active()`, `Group.Clients()` and `client.WithSwitchHandler` on a redundancy group
+- `Client.Phase()`: what the connection is doing on the way to being
+  usable (`PhaseIdle`, `PhaseWaiting` for the backoff delay, `PhaseDialing`,
+  `PhaseHandshaking` for the TLS handshake and the certificate policy's
+  establishment check, `PhaseStarting`, `PhaseEstablished`), which
+  `StateConnecting` does not tell apart
+- `Group.Active()`, `Group.Clients()` and `client.WithSwitchHandler` on a redundancy group.
+  The switch handler is told `nil` at once when the active connection is
+  lost and no standby can take over; `Group.Status()` says what the group
+  is doing about it: `Recovery` is `RecoveryTakeover` (a standby is
+  established and being started), `RecoveryAuthenticating` (a connection
+  is in its TLS handshake), `RecoveryConnecting` (one is being dialed or
+  started), `RecoveryWaiting` (no attempt under way until a backoff delay
+  has passed) or `RecoveryStopped` (closed, or not connected yet: no
+  recovery), and `RecoveryNotNeeded` while a connection has data transfer
+  started; `Paths` gives the `Phase` of each connection. It may be called
+  from the switch handler. It is an observation and changes nothing
 - `Server.Sessions()`, `Session.Started()`, `Session.Group()`,
   `Session.Err()` and `server.WithStateHandler` on the server
 - `Server.Pending(group)` and `Server.Dropped(group)` for the event queues:

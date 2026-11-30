@@ -4,7 +4,8 @@ What the IEC 60870-5-104 packages (`iec104/...`, with `asdu` and `sec`) do not d
 
 ## Scope not implemented
 
-- **IEC 60870-5-101** is in this module (`iec101`), without application-layer security.
+- **IEC 60870-5-101** is in this module (`iec101`), without application-layer security. Its target is IEC 62351-5:2023 with IEC TS 60870-5-7:2025; not implemented, waiting for the normative texts ([LIMITATIONS.md](../../LIMITATIONS.md#security)).
+- **TLS certificate lifecycle**: by default a connection's certificate is checked once, in its handshake. The opt-in `WithTLSCertPolicy` reports expiry and asks the application to revalidate; the library fetches no revocation information itself and watches only the peer's TLS certificate, not the local one and not those of IEC 62351-5. See [SECURITY.md](../../SECURITY.md#certificate-lifecycle-opt-in).
 - **File deletion and the query log**: their types are in the codec, with no procedure.
 - **IEC 62351-5 / IEC TS 60870-5-7**: no broadcast key, no IEC 62351-8 tokens, no secp256k1 or X448 (mandatory in the TS PICS), no brainpool, no certificate revocation (the four revocation statistics stay 0). See [SECURITY.md](../../SECURITY.md#checked-against-iec-ts-60870-5-72025).
 - **Event queue**: in memory. It survives an absent control centre, not a restart of the station.

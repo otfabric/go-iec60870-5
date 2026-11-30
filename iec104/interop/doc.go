@@ -19,7 +19,8 @@
 //     that declares the role that pairs with the library: interrogation groups,
 //     a quality on bitstrings, file upload, the file directory and redundancy
 //     (client_test.go, server_test.go), and mutual TLS with certificates made
-//     when the test runs (secure_test.go)
+//     when the test runs (secure_test.go), with their lifecycle: expiry,
+//     refusal, reconnection and renewal (tlscert_test.go)
 //
 // A test of contract 1.3 asks the image under test and skips a reference that
 // does not declare the feature, without failing under IEC104_REQUIRE_INTEROP:

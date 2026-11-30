@@ -32,6 +32,15 @@ tampering. IEC TS 60870-5-7 profiles security for 101 (and 104) only; `sec`
 is wired into IEC 104 only. Keep serial lines and the terminal servers
 that carry them on trusted, isolated networks.
 
+Secure authentication for IEC 60870-5-101 is **not implemented**. Its
+target is the A-Profile of IEC 62351-5:2023 as IEC TS 60870-5-7:2025
+applies it to IEC 101. The work waits for the normative texts (IEC
+62351-5:2023 is not held, [docs/STANDARDS.md](docs/STANDARDS.md)); no
+interpretation of the serial mapping is implemented in the meantime, and
+cB-Sigma/iec60870 is an interoperability peer, not normative evidence.
+The 2013 edition (the challenge-response of IEC 62351-5:2013) would be a
+separate legacy profile, considered only on demand from devices.
+
 What the serial stations do against a faulty or hostile peer: every frame
 and ASDU is checked before use and the decoders and receive paths are
 fuzzed; the send queues are bounded (`QueueSize`, `server.ErrQueueFull`);
@@ -92,6 +101,20 @@ Plain IEC 60870-5-104 carries no authentication and no encryption: anyone who ca
 - `server.WithTLS` is in force on every listener: `ListenAndServe` listens with it, and `Serve` runs the handshake with it on every accepted connection that is not already a `*tls.Conn`
 - Keep private keys out of source control and give key files restrictive permissions (`chmod 600`)
 - TLS protects the connection; the application-layer security of IEC 62351-5, below, protects the ASDUs end to end and authorizes per request. The two combine
+- An already-expired certificate is refused at establishment: the `tls.Config` verifies the validity period in the handshake (unless the application disables verification with `InsecureSkipVerify` and verifies nothing itself), on the client for the station's certificate and on the server for a client certificate that `ClientAuth` verifies. Tested in both directions (`TestTLSExpiredCertificateRefusedAtEstablishment`, `TestTLSExpiredClientCertificateRejected`) and against the reference stacks (`TestTLSCertificateLifecycleClient`, `TestTLSCertificateLifecycleServer`)
+
+#### Certificate lifecycle (opt-in)
+
+By default a connection's certificate is checked once, in its handshake. A certificate that expires while the connection is established does not end it: public material on IEC 62351-3:2014 says that expiry alone, unlike revocation, does not terminate an existing connection (we do not hold the text; another implementation's reading is not normative), so termination at `NotAfter` is not a default.
+
+`client.WithTLSCertPolicy` and `server.WithTLSCertPolicy` add an opt-in policy (`iec104.TLSCertPolicy`) for the peer certificate of the TLS transport:
+
+- **Observation**: the approaching (`Warning` before) and the passed expiry of the certificate are reported as typed facts (`TLSCertExpiring`, `TLSCertExpired`), keyed by session; the expiry watched is the earliest `NotAfter` of the verified chain. The clock is the `tls.Config`'s `Time` when it is set
+- **Revalidation**: `Revalidate(ctx, TLSCheck)` is the application's decision, asked after every handshake before the connection is used, at the warning, at the expiry and every `Interval`. It sees the TLS state (verified chains, stapled OCSP response) and can verify the chain again with revocation (CRL, OCSP) from its own sources. The library fetches nothing
+- **Termination is the application's**: an error (or a panic) refuses; at establishment the connection is closed unused, later it is ended with `iec104.ErrTLSCertificateRefused`. Expiry by itself ends nothing
+- **Controlled reconnection**: a client with `WithReconnect` establishes a refused connection anew, with a full handshake in which the `tls.Config` verifies the certificate (an expired one fails) and with another revalidation; a renewed certificate is taken (`GetCertificate`, `GetClientCertificate`, or new files and a restart on the other side). A controlling station that reconnects to a server goes through the same checks
+- **Scope**: the TLS transport certificates (IEC 62351-3) only. The certificates of the IEC 62351-5 application layer (package `sec`, below) are checked by `sec.Config.Trust` at every Station Association and are not affected; the two are configured and reported separately. The local certificate is the application's to renew through the `tls.Config` callbacks; a renewal applies to the next handshake
+- A connection that is not TLS is refused while a policy is set, so that a configured policy is never silently unused
 
 ### Application-layer security (IEC 62351-5)
 
@@ -174,6 +197,7 @@ The library gives the application one place to refuse each class of operation a 
 | `server.WithAccept` | admission by network address, before the TLS handshake | supplemental | the one that serves that connection; it delays no other | the connection |
 | `server.WithRedundancyGroups` (address lists) | admission into a group, a table | supplemental | as above | the connection in that group |
 | `tls.Config` of `server.WithTLS` (`VerifyConnection`, `VerifyPeerCertificate`) | admission by verified certificate | the transport's own, offered whole | as above | the connection |
+| `TLSCertPolicy.Revalidate` of `server.WithTLSCertPolicy` (and `client.WithTLSCertPolicy`) | the TLS certificate after the handshake, and again on the warning, the expiry and every `Interval` | supplemental: after the `tls.Config`'s verification, can only refuse | the accepting goroutine at establishment, then a goroutine of the policy per session; never the session's | the connection until the next check |
 | `server.WithSecurity` (`newEndpoint`, `sec.Config.Roles`) | the IEC 62351-5 association of an AIM, and the roles it may exercise | delegated: the factory must return the endpoint whose trust accepts only that station's certificate, and the roles that station holds | the session's | the association, until it is replaced or the session ends |
 | `server.WithAuthorizer` | every ASDU before the `Handler`: commands, set points, select and execute, interrogation, counter interrogation, read, clock synchronisation, reset process, test command, parameters, every ASDU of a file transfer | supplemental: after the roles and `WithCommonAddrs`, can only refuse | the session's, which calls the `Handler`; later ASDUs of that session wait, others do not | one ASDU |
 | `iec101/server.Config.Authorizer` | every ASDU before the `Handler`, in unbalanced and balanced transmission: commands, set points, select and execute, interrogation, counter interrogation, read, clock synchronisation, reset process, test command, parameters, the file transfer | supplemental: after `Params.Strict` | the handler goroutine; the link layer goes on answering polls | one ASDU |
@@ -190,7 +214,7 @@ What each holds and when it ends:
 - **A failure never grants.** An error refuses; a panic refuses that ASDU with the default answer and the session goes on; `runtime.Goexit` ends the session (IEC 104) or stops the station (IEC 101, 102, 103) with `ErrCallbackExited`. A decision that calls `Session.Close` or `Server.Close` has refused.
 - **Its input is a description**: `Request.ASDU` is a copy, with the values to be written; changing it changes nothing.
 - **Refused as the standard says**: by default the ASDU is mirrored with the P/N bit and, for an activation or deactivation, its confirmation cause (a negative confirmation, IEC 60870-5-101 7.2.3); `server.Refusal` selects another cause (for example `CauseUnknownIOA`, or `CauseNotAuthorized` of IEC TS 60870-5-7) or no answer. The error text is never sent. A refusal of an ASDU whose cause is neither activation nor deactivation (a read, a file transfer) mirrors the cause received, which the standard does not define for a refusal: an interpretation. IEC 102 is refused the same way (`iec102/server.Refusal` selects one of the causes 13..18 instead); it has no cause for a refused authorization. IEC 103 answers a refused general command with a negative acknowledgement (cause 21, clause 7.4.4) and a refused generic write or read command with cause 41 or 43 (clause 7.4.8); it defines no negative answer for the other ASDUs, which are not answered.
-- **What a grant lasts**: an ASDU decision grants that ASDU; select and execute are asked separately, and a time-tagged command is asked when it arrives, not when it takes effect. The admission of a connection grants the connection with STARTDT, STOPDT and, in a declared redundancy group, the takeover from another connection; the server does not ask again, also not when a client certificate expires. `Session.Close` ends what was granted.
+- **What a grant lasts**: an ASDU decision grants that ASDU; select and execute are asked separately, and a time-tagged command is asked when it arrives, not when it takes effect. The admission of a connection grants the connection with STARTDT, STOPDT and, in a declared redundancy group, the takeover from another connection; the server does not ask again, also not when a client certificate expires, unless `server.WithTLSCertPolicy` is set, whose `Revalidate` can end the session. `Session.Close` ends what was granted.
 - **Identity**: `Session.RemoteAddr` is a network address and the redundancy group is chosen by it; the certificates of `Session.Conn()` are verified cryptographically when `ClientAuth` verifies them (`RequireAndVerifyClientCert`, or `VerifyClientCertIfGiven` when sent) and claimed by the peer otherwise; `Session.Security()` is verified cryptographically for every ASDU the `Handler` and the authorizer see. The originator address of an ASDU is claimed. On a serial line (IEC 101, 102, 103) the controlling station has no identity beyond the configured link address.
 - **Not asked** (exemptions): the APCI (STARTDT, STOPDT, TESTFR, S frames) that IEC 60870-5-104 5 makes the server answer; the IEC 62351-5 key management; an ASDU that does not decode, that the roles do not permit or whose common address is unknown, each answered by the library as before; for the serial standards the link procedures of IEC 60870-5-2 and IEC 60870-5-103 clause 6, among them the reset of user process (IEC 101) and the reset of remote link (IEC 102) that discard the queued data, and an ASDU to another common address (IEC 102 refuses it with cause 16, IEC 103 drops it). Each is listed in [LIMITATIONS.md](LIMITATIONS.md#security).
 

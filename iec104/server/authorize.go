@@ -189,6 +189,10 @@ const (
 	RejectCallback
 	// RejectServerClosed: the server was closed meanwhile.
 	RejectServerClosed
+	// RejectTLSCertificate: the certificate policy of [WithTLSCertPolicy]
+	// refused the connection after its handshake; Err wraps
+	// [iec104.ErrTLSCertificateRefused].
+	RejectTLSCertificate
 )
 
 // String returns the name of the reason.
@@ -206,6 +210,8 @@ func (r RejectReason) String() string {
 		return "callback did not return normally"
 	case RejectServerClosed:
 		return "server closed"
+	case RejectTLSCertificate:
+		return "TLS certificate"
 	case 0:
 		return "none"
 	}

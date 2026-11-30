@@ -80,6 +80,7 @@ type options struct {
 	metrics    iec104.Metrics
 	dialer     Dialer
 	tls        *tls.Config
+	tlsPolicy  *iec104.TLSCertPolicy
 	autoStart  bool
 	reconnect  *Reconnect
 	retry      *Retry
@@ -254,6 +255,34 @@ func WithSecurity(ep *sec.Endpoint) Option {
 // runs them again later, on the connection's reader, outside this.
 func WithTLS(cfg *tls.Config) Option {
 	return func(o *options) { o.tls = cfg }
+}
+
+// WithTLSCertPolicy applies an opt-in lifecycle policy to the station's
+// TLS certificate (IEC 62351-3, the transport; not the certificates of
+// [WithSecurity]): after every handshake, before anything is sent, the
+// policy's Revalidate is asked, and a refusal fails that connect with an
+// error wrapping [iec104.ErrConnectFailed] and
+// [iec104.ErrTLSCertificateRefused]. On the established connection the
+// policy reports the approaching and the passed expiry of the certificate
+// ([iec104.TLSCertEvent]) and asks Revalidate again then and every
+// Interval; a refusal ends the connection with an error wrapping
+// ErrTLSCertificateRefused, which the state handler is told.
+//
+// With [WithReconnect] the client then establishes the connection anew:
+// a full handshake, in which the tls.Config verifies the certificate as
+// on the first connect (an expired one fails it), and a new revalidation,
+// so that a certificate that is not valid is refused and a renewed one is
+// taken. Without it the client is disconnected.
+//
+// Expiry alone ends nothing: whether an expired certificate ends a
+// connection is the decision of Revalidate. Without this option nothing
+// is checked after the handshake. The policy needs a TLS connection
+// ([WithTLS], or a [Dialer] that returns a *tls.Conn): any other is
+// refused. Revalidate runs on a goroutine of its own for the connection;
+// [Client.Close] cancels its context and waits for it to return, unless
+// it calls Close itself.
+func WithTLSCertPolicy(p iec104.TLSCertPolicy) Option {
+	return func(o *options) { o.tlsPolicy = &p }
 }
 
 // WithAutoStart controls whether STARTDT is sent as part of connecting and

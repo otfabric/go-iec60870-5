@@ -156,7 +156,7 @@ application functions marked "app" are the station's to provide.
 | Combined station (both directions on one connection) | no; run a client and a server side by side |
 | Transport | TCP, IPv4 and IPv6 |
 | Port | 2404 by default, any |
-| TLS (IEC 62351-3) | yes, standard `crypto/tls`, default port 19998 |
+| TLS (IEC 62351-3) | yes, standard `crypto/tls`, default port 19998; opt-in certificate lifecycle policy (`WithTLSCertPolicy`), see [SECURITY.md](../../SECURITY.md#certificate-lifecycle-opt-in) |
 | IEC 62351-5 application-layer security (IEC TS 60870-5-7) | yes, the A-Profile of the 2023 edition, package `sec`, both roles. See [Application-layer security](#application-layer-security) |
 | Redundant connections (redundancy groups) | yes, both roles. See [Redundancy](#redundancy) |
 
@@ -547,6 +547,7 @@ capabilities from the image under test and runs in both directions:
 | Interrogation groups | `TestClientGroups`: all five | `TestServerGroups`: all five |
 | Quality on `M_BO_NA_1` | `TestClientBitstringQuality`: all five (j60870 without read) | `TestServerBitstringQuality`: all five |
 | Mutual TLS, with certificates made when the test runs, and the wrong authority, no TLS on either side refused | `TestTLSClient`: lib60870-C, j60870, cB-Sigma | `TestTLSServer`: lib60870-C, j60870, wendy512, cB-Sigma |
+| TLS certificate lifecycle (`WithTLSCertPolicy`): the station's certificate expires by the client's clock (`tls.Config.Time`), the policy reports it and Revalidate ends the connection, the reconnection is refused by the handshake, the renewed certificate (new files, container restarted) is taken and revalidated; a station certificate that has expired is refused at establishment. Reverse: an expired client certificate fails our handshake, one Revalidate refuses gets no session, a valid one is served | `TestTLSCertificateLifecycleClient`: lib60870-C, j60870, cB-Sigma | `TestTLSCertificateLifecycleServer`: lib60870-C, j60870, wendy512, cB-Sigma |
 | File upload, read back, refusals | `TestClientUpload`: lib60870-C, j60870, cB-Sigma | `TestServerUpload`: lib60870-C, j60870, wendy512, cB-Sigma |
 | File directory | `TestClientDirectory`: lib60870-C, j60870, wendy512, cB-Sigma | `TestServerDirectory`: lib60870-C, j60870, wendy512, cB-Sigma |
 | Redundancy: STOPDT, takeover, queued event | `TestClientRedundancy`: lib60870-C, j60870, cB-Sigma | `TestServerRedundancy`: lib60870-C, j60870, wendy512, cB-Sigma |

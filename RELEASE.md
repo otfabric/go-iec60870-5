@@ -1,5 +1,67 @@
 # Release notes
 
+## v0.12.0
+
+**Date:** 2026-12-01
+**Previous release:** v0.11.0
+
+An opt-in lifecycle policy for the TLS certificates of IEC 104
+connections (IEC 62351-3, the transport), for the client and the server,
+and a recovery state for a redundancy group that tells a group still
+recovering from one that has nothing left to try. Nothing changes
+without the new options: a certificate is verified once, by the
+`tls.Config`, during the handshake, an already expired one fails it, and
+one that expires later does not end the connection. The API changes are
+additions only.
+
+### Added
+
+- `client.WithTLSCertPolicy` and `server.WithTLSCertPolicy` with
+  `iec104.TLSCertPolicy{Warning, Interval, Revalidate, OnEvent}`: after
+  every handshake, before the connection is used, the application's
+  `Revalidate` is asked (`TLSCheckEstablished`); on the established
+  connection the policy reports the approaching and the passed expiry of
+  the peer certificate as facts (`TLSCertExpiring`, `TLSCertExpired`) and
+  asks `Revalidate` again then and every `Interval`. A refusal (an error,
+  or a panic) closes the connection unused at establishment and ends it
+  later, with an error wrapping the new `iec104.ErrTLSCertificateRefused`.
+  A client with `WithReconnect` then establishes the connection anew,
+  with a full handshake and another revalidation, so an expired or
+  refused certificate is not taken and a renewed one is. Expiry alone
+  ends nothing: that is the decision of `Revalidate`. A policy refuses a
+  connection that is not TLS. The client and server take the clock of
+  `tls.Config.Time`. The policy concerns the TLS certificates only, not
+  those of IEC 62351-5 (`sec`).
+- `iec104.TLSCheck`, `TLSCheckReason`, `TLSCertEvent`, `TLSCertEventKind`
+  (expiring, expired, revalidated, refused) and `iec104.TLSExpiry`, the
+  earliest NotAfter of the verified chain.
+- `server.RejectTLSCertificate`: the `RejectReason` of a connection that
+  the certificate policy refused at establishment.
+- `client.(*Client).Phase` with `client.Phase` (idle, waiting, dialing,
+  handshaking, starting, established): where the client's connection
+  stands, the TLS handshake told apart from a usable connection.
+- `client.(*Group).Status` with `client.GroupStatus`, `client.PathStatus`
+  and `client.Recovery` (not needed, takeover, authenticating,
+  connecting, waiting, stopped). The switch handler is still told nil at
+  once when the active connection is lost and no standby could take
+  over; it, or a monitor, can now ask `Status` whether a standby is being
+  started, is in its TLS handshake or is being dialed, or whether the
+  group has stopped.
+- The station and the client log `TLS certificate expiring`,
+  `TLS certificate expired` and `TLS certificate refused` (warning).
+
+### Documentation
+
+- SECURITY.md and LIMITATIONS.md state the target of the IEC 101
+  application-layer security, which is not implemented: IEC 62351-5:2023
+  with IEC TS 60870-5-7:2025 (A-Profile). SECURITY.md describes the
+  certificate lifecycle and its decision point.
+- The interop suite shows the policy against independent TLS peers:
+  lib60870, j60870 (OpenMUC), wendy512 and cB-Sigma, as client and as
+  station.
+
+---
+
 ## v0.11.0
 
 **Date:** 2026-11-30

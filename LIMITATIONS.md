@@ -18,6 +18,11 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
 - Only IEC 60870-5-104 has security (TLS, and IEC 62351-5 with IEC TS
   60870-5-7). IEC 101, 102 and 103 have none; IEC TS 60870-5-7 covers 101
   and 104 only, and `sec` is not wired into `iec101`.
+- **IEC 101 secure authentication is not implemented.** The target is
+  IEC 62351-5:2023 with IEC TS 60870-5-7:2025 (A-Profile); it waits for
+  the normative texts (IEC 62351-5:2023 is not held), and no
+  interpretation is implemented meanwhile. cB-Sigma/iec60870 is an
+  interoperability peer, not a source of the standard's meaning.
 - Open gaps of `sec` against IEC TS 60870-5-7:2025, detailed in
   [SECURITY.md](SECURITY.md#checked-against-iec-ts-60870-5-72025): the
   curves secp256k1 and X448 (mandatory in the PICS), the contradictory
@@ -42,8 +47,15 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   the link procedures likewise (the reset of remote link of IEC 102
   empties the class 2 queue; the resets of IEC 103 send the
   identification) and ASDUs to another common address.
-- The admission of an IEC 104 connection is asked once: a session is not
-  re-evaluated when a client certificate expires. `Session.Close` ends it.
+- The admission of an IEC 104 connection is asked once by default: a
+  session is not re-evaluated when a client certificate expires.
+  `server.WithTLSCertPolicy` (and `client.WithTLSCertPolicy`) is the opt-in
+  revalidation; expiry alone ends nothing even then, the application's
+  `Revalidate` decides. The library does not fetch revocation information
+  (CRL, OCSP) itself: `Revalidate` does, from the application's sources.
+  `Session.Close` ends a session.
+- The certificate policy watches the peer's TLS certificate, not the local
+  one, and not the certificates of IEC 62351-5 (`sec`).
 - The serial servers (`iec101`, `iec102`, `iec103`) have no decision on
   admission: a serial line has one controlling station, identified only by
   its configured link address. The serial clients restrict nothing of what

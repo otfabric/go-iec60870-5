@@ -16,6 +16,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
+	"github.com/otfabric/go-iec60870-5/iec104/internal/tlscert"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -60,6 +61,12 @@ type Server struct {
 	// last callback has returned.
 	live    map[*Session]struct{}
 	pending map[net.Conn]struct{} // accepted, TLS handshake in progress
+	// watching holds the goroutines of the certificate policy
+	// (WithTLSCertPolicy), which Close waits for, unless it is called on
+	// one of them; one is added only under mu while the server is not
+	// closed.
+	watching map[uint64]struct{}
+	watches  sync.WaitGroup
 
 	groups []*group
 	done   chan struct{} // closed by Close
@@ -105,6 +112,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		sessions:  make(map[*Session]struct{}),
 		live:      make(map[*Session]struct{}),
 		pending:   make(map[net.Conn]struct{}),
+		watching:  make(map[uint64]struct{}),
 		done:      make(chan struct{}),
 	}
 	srv.closing.done = make(chan struct{})
@@ -259,6 +267,9 @@ func (s *Server) accept(conn net.Conn) {
 		case errors.Is(err, ErrServerClosed):
 			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
 			s.reject(conn, grp, RejectServerClosed, err)
+		case errors.Is(err, iec104.ErrTLSCertificateRefused):
+			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.reject(conn, grp, RejectTLSCertificate, err)
 		default:
 			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
 			s.reject(conn, grp, RejectTLSHandshake, err)
@@ -283,9 +294,16 @@ func (s *Server) accept(conn net.Conn) {
 	sess := newSession(s, conn, grp)
 	s.sessions[sess] = struct{}{}
 	s.live[sess] = struct{}{}
+	watch := s.opts.tlsPolicy != nil
+	if watch {
+		s.watches.Add(1)
+	}
 	s.mu.Unlock()
 	handed = true
 	sess.start()
+	if watch {
+		go s.watchTLS(sess)
+	}
 	go func() {
 		<-sess.link.Dispatched()
 		s.mu.Lock()
@@ -309,6 +327,9 @@ var errTLSCallback = errors.New("tls.Config callback did not return normally")
 func (s *Server) handshake(conn net.Conn) error {
 	tc, ok := conn.(*tls.Conn)
 	if !ok {
+		if s.opts.tlsPolicy != nil {
+			return s.tlsWatch(0, conn.RemoteAddr()).Establish(context.Background(), conn)
+		}
 		return nil
 	}
 	s.mu.Lock()
@@ -341,7 +362,37 @@ func (s *Server) handshake(conn net.Conn) error {
 	if err != nil {
 		return fmt.Errorf("TLS handshake: %w", err)
 	}
+	if s.opts.tlsPolicy != nil {
+		return s.tlsWatch(0, conn.RemoteAddr()).Establish(ctx, conn)
+	}
 	return nil
+}
+
+// tlsWatch returns the certificate policy for the connection from remote of
+// session id (zero before the session exists), on the clock of the
+// tls.Config of WithTLS.
+func (s *Server) tlsWatch(id uint64, remote net.Addr) *tlscert.Watch {
+	w := &tlscert.Watch{Policy: s.opts.tlsPolicy, Log: s.log, SessionID: id, Remote: remote}
+	if cfg := s.opts.tls; cfg != nil && cfg.Time != nil {
+		w.Now = cfg.Time
+	}
+	return w
+}
+
+// watchTLS watches the certificate of the session until the session ends:
+// a refusal of the policy ends it. Accept has counted it in watches.
+func (s *Server) watchTLS(sess *Session) {
+	defer s.watches.Done()
+	id := callback.Goroutine()
+	s.mu.Lock()
+	s.watching[id] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.watching, id)
+		s.mu.Unlock()
+	}()
+	s.tlsWatch(sess.id, sess.conn.RemoteAddr()).Run(sess.ctx, tlscert.State(sess.conn), sess.link.Abort)
 }
 
 func (s *Server) remove(sess *Session) {
@@ -477,6 +528,9 @@ func (s *Server) Close() error {
 			// The event queues: their sessions are gone, so a send in
 			// progress has ended.
 			s.pumps.Wait()
+			// The certificate policy's goroutines: their sessions have
+			// ended, and with them their contexts.
+			s.watches.Wait()
 			close(s.closing.done)
 		}()
 	}
@@ -488,6 +542,12 @@ func (s *Server) Close() error {
 		if sess.link.OnDispatcher() {
 			return nil
 		}
+	}
+	s.mu.Lock()
+	_, watching := s.watching[callback.Goroutine()]
+	s.mu.Unlock()
+	if watching {
+		return nil
 	}
 	<-s.closing.done
 	return s.closing.err

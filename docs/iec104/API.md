@@ -38,6 +38,7 @@ var (
 	ErrCallbackExited // a callback ended its goroutine (runtime.Goexit); connection closed
 	ErrTypeNotAllowed // client.WithAllowedTypes refused the type; nothing sent
 	ErrDecisionEnded  // a server authorizer allowed after the session ended; refused
+	ErrTLSCertificateRefused // the TLS certificate policy refused; wraps Revalidate's error
 )
 
 type NegativeError struct{ ASDU *asdu.ASDU }
@@ -59,6 +60,52 @@ const (
 )
 func (s State) String() string
 ```
+
+### TLS certificate policy
+
+The opt-in lifecycle policy of the peer's TLS certificate (IEC 62351-3, the
+transport; not the certificates of `sec`), for `client.WithTLSCertPolicy`
+and `server.WithTLSCertPolicy`. See
+[SECURITY.md](../../SECURITY.md#certificate-lifecycle-opt-in).
+
+```go
+type TLSCertPolicy struct {
+	Warning    time.Duration // report TLSCertExpiring this long before the expiry; 0: no warning
+	Interval   time.Duration // also revalidate every Interval; 0: not periodically
+	Revalidate func(ctx context.Context, check TLSCheck) error // nil allows; an error or panic refuses
+	OnEvent    func(TLSCertEvent)                              // facts; a panic changes nothing
+}
+
+type TLSCheckReason uint8 // TLSCheckEstablished, TLSCheckInterval, TLSCheckExpiring, TLSCheckExpired
+type TLSCheck struct {
+	Reason      TLSCheckReason
+	SessionID   uint64 // server session; 0 on a client and before the session exists
+	Remote      net.Addr
+	State       tls.ConnectionState
+	Certificate *x509.Certificate // peer leaf, nil when none
+	NotAfter    time.Time         // the expiry watched
+	Now         time.Time         // tls.Config.Time when set
+}
+
+type TLSCertEventKind uint8 // TLSCertExpiring, TLSCertExpired, TLSCertRevalidated, TLSCertRefused
+type TLSCertEvent struct {
+	Kind        TLSCertEventKind
+	Reason      TLSCheckReason
+	SessionID   uint64
+	Remote      net.Addr
+	Certificate *x509.Certificate
+	NotAfter    time.Time
+	Err         error // TLSCertRefused: wraps ErrTLSCertificateRefused
+}
+
+func TLSExpiry(state tls.ConnectionState) time.Time // earliest NotAfter of the verified chain
+```
+
+- Expiry alone ends nothing; `Revalidate` decides. A refusal at establishment
+  closes the connection unused; later it ends the connection, and a client
+  with `WithReconnect` establishes it anew with a full handshake and another
+  revalidation.
+- A connection that is not TLS is refused while a policy is set.
 
 ### Metrics
 
@@ -105,6 +152,7 @@ func Dial(ctx context.Context, addr string, opts ...Option) (*Client, error)
 func (c *Client) Connect(ctx context.Context) error
 func (c *Client) Close() error
 func (c *Client) State() iec104.State
+func (c *Client) Phase() Phase // PhaseIdle, PhaseWaiting, PhaseDialing, PhaseHandshaking, PhaseStarting, PhaseEstablished
 func (c *Client) Addr() string
 ```
 
@@ -136,6 +184,7 @@ func (c *Client) Addr() string
 | `WithAllowedTypes(...asdu.TypeID)` | all | Decision point for what the client sends: any other type fails with `iec104.ErrTypeNotAllowed` before anything is sent; no types allows nothing |
 | `WithMaxResult(int)` | `DefaultMaxResult` (65536) | Bound of what one collecting request returns: the ASDUs of `Interrogate` and `CounterInterrogate`, the entries of `ListFiles`. The answer beyond it ends the request with the results so far and an error wrapping `telecontrol.ErrResultLimit`, not retried; 0 is the default, negative is no bound |
 | `WithTLS(*tls.Config)` | none | TLS on top of the dialled connection |
+| `WithTLSCertPolicy(iec104.TLSCertPolicy)` | none | Opt-in lifecycle policy of the station's TLS certificate: Revalidate after every handshake (a refusal fails the connect with `ErrConnectFailed` and `ErrTLSCertificateRefused`), expiry facts, revalidation at the warning, the expiry and every `Interval`; a refusal ends the connection, and `WithReconnect` establishes it anew. A plain connection is refused |
 | `WithSecurity(*sec.Endpoint)` | none | IEC 62351-5 application-layer security; the endpoint must have role `sec.Controlling`. `Connect` returns once the secure session is established; share one endpoint among the clients of a `Group`, which serve one controlled station |
 | `WithDialer(Dialer)` | `net.Dialer` | Custom transport |
 | `WithLogger(iec60870.Logger)` | silent | Logging |
@@ -264,7 +313,19 @@ func (g *Group) Connect(ctx context.Context) error
 func (g *Group) Close() error
 func (g *Group) Active() *Client   // nil when no connection is started
 func (g *Group) Clients() []*Client
+func (g *Group) Status() GroupStatus // recovery state; callable from any callback
 func (g *Group) Switchover(ctx context.Context) error
+
+type GroupStatus struct {
+	Active   *Client
+	Recovery Recovery // RecoveryNotNeeded, RecoveryTakeover, RecoveryAuthenticating, RecoveryConnecting, RecoveryWaiting, RecoveryStopped
+	Paths    []PathStatus
+}
+type PathStatus struct {
+	Client  *Client
+	Phase   Phase
+	Started bool
+}
 
 // On the active connection; ErrNotConnected when there is none:
 func (g *Group) Interrogate(ctx context.Context, ca asdu.CommonAddr, qoi asdu.QOI) ([]*asdu.ASDU, error)
@@ -299,6 +360,10 @@ others established in STOPDT and supervised by test frames.
   `WithSwitchHandler`.
 - A select and its execute must use the same connection: select again after
   a switchover.
+- The switch handler is told `nil` at once when no connection can take
+  over. `Status` tells recovery in progress (a standby being started, a
+  connection in its TLS handshake or being dialed, a backoff delay) from
+  none (closed): see [OBSERVABILITY.md](../../OBSERVABILITY.md#connection-state).
 
 ## Package `server`
 
@@ -351,6 +416,7 @@ var ErrServerClosed error
 | `WithObserver(server.Observer{Connection, Request})` | none | Typed facts: `ConnectionEvent` (rejected with a `RejectReason`, opened, closed; keyed by `SessionID`) and `RequestEvent` (the `Outcome` of every ASDU, keyed by `SessionID` and `Seq`), on the goroutine named in [OBSERVABILITY.md](../../OBSERVABILITY.md#security-relevant-facts); a panic changes nothing |
 | `WithStateHandler(func(*Session, iec104.State, error))` | none | Session accepted / started / stopped / ended |
 | `WithTLS(*tls.Config)` | none | TLS only: `ListenAndServe` listens with it and `Serve` runs the handshake with it on every connection that is not already a `*tls.Conn`; `VerifyConnection` admits by certificate |
+| `WithTLSCertPolicy(iec104.TLSCertPolicy)` | none | Opt-in lifecycle policy of the client certificate: Revalidate after the handshake (a refusal rejects with `RejectTLSCertificate`), expiry facts keyed by `Session.ID`, revalidation at the warning, the expiry and every `Interval`; a refusal ends the session with `iec104.ErrTLSCertificateRefused`. A plain connection is refused |
 | `WithSecurity(func(group string, aim uint16) (*sec.Endpoint, error))` | none | IEC 62351-5 application-layer security: one endpoint, role `sec.Controlled`, per controlling station (AIM) and redundancy group, made when that station is first heard; an error refuses the AIM. A connection is bound to the association its first security message names once a message on it is authenticated (a Station Association or Session Key Change that completes, or Secure Data under the current keys); until then its key management runs apart and changes nothing of the association, and an association no message authenticated is not kept. Unprotected ASDUs are discarded; requests the endpoint's `Roles` do not permit are refused with `asdu.CauseNotAuthorized` before the handler; without MONITOR DATA no monitor-direction data goes to the association (`Session.Send` fails with `sec.ErrNotPermitted`, `Broadcast` skips it, `Enqueue` drops the event); statistic reports of `sec.Config.Reports` go out with the endpoint's output |
 | `WithLogger(iec60870.Logger)` | silent | Logging |
 | `WithMetrics(iec104.Metrics)` | none | Metrics callbacks |

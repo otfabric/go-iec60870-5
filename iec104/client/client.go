@@ -19,6 +19,7 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
+	"github.com/otfabric/go-iec60870-5/iec104/internal/tlscert"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -40,7 +41,8 @@ type Client struct {
 	remote    net.Addr   // of the current or the last connection
 	state     iec104.State
 	closed    bool
-	dialing   bool // a connect attempt owns the connection state
+	dialing   bool  // a connect attempt owns the connection state
+	phase     Phase // what the connection is doing, see Phase
 	exchanges []*exchange
 	testSeq   uint16
 
@@ -189,6 +191,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		c.mu.Lock()
 		c.dialing = false
+		c.phase = PhaseIdle
 		c.mu.Unlock()
 		// A callback that stopped the client during the connect names
 		// itself in the notice, as it does after the connect.
@@ -215,6 +218,7 @@ func (c *Client) connect(ctx context.Context) error {
 		}
 	}()
 
+	c.setPhase(PhaseDialing)
 	conn, err := c.dial(ctx)
 	if err != nil {
 		return c.connectFailed(c.addr, err)
@@ -285,6 +289,7 @@ func (c *Client) connect(ctx context.Context) error {
 	c.at("link-published")
 
 	if c.opts.autoStart {
+		c.setPhase(PhaseStarting)
 		if err := l.StartDT(ctx); err != nil {
 			c.detach(l)
 			_ = l.Close()
@@ -308,6 +313,7 @@ func (c *Client) connect(ctx context.Context) error {
 	alive := c.link == l && !closed
 	if alive {
 		c.dialing = false
+		c.phase = PhaseEstablished
 	}
 	c.mu.Unlock()
 	if closed {
@@ -319,6 +325,9 @@ func (c *Client) connect(ctx context.Context) error {
 		return fmt.Errorf("%w: %s: %w", iec104.ErrConnectFailed, c.addr, l.Err())
 	}
 	c.syncState(l)
+	if c.opts.tlsPolicy != nil {
+		c.watchTLS(l, conn)
+	}
 	if f := c.opts.onStart; f != nil && l.Started() {
 		c.runStart(f, l)
 	}
@@ -328,6 +337,17 @@ func (c *Client) connect(ctx context.Context) error {
 // runStart runs the start handler for l on a goroutine of its own, which
 // Close waits for. Its context ends with l or the client.
 func (c *Client) runStart(f func(ctx context.Context, c *Client), l *link.Link) {
+	c.goBound(l, func(ctx context.Context) {
+		if err := callback.Call(c.log, "start handler", func() { f(ctx, c) }); err != nil {
+			c.stop(err)
+		}
+	})
+}
+
+// goBound runs f on a goroutine of its own, which Close waits for unless f
+// calls Close itself (see closingFromStart). Its context ends with l or the
+// client.
+func (c *Client) goBound(l *link.Link, f func(ctx context.Context)) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -354,9 +374,7 @@ func (c *Client) runStart(f func(ctx context.Context, c *Client), l *link.Link) 
 			c.startIdle.Broadcast()
 			c.startMu.Unlock()
 		}()
-		if err := callback.Call(c.log, "start handler", func() { f(ctx, c) }); err != nil {
-			c.stop(err)
-		}
+		f(ctx)
 	}()
 	go func() {
 		defer c.watchers.Done()
@@ -388,6 +406,16 @@ func (c *Client) closingFromStart() func() {
 		c.closing--
 		c.startMu.Unlock()
 	}
+}
+
+// onBound reports whether the caller is a goroutine of goBound of this
+// client: a start handler or the certificate policy's.
+func (c *Client) onBound() bool {
+	id := goroutineID()
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	_, ok := c.starters[id]
+	return ok
 }
 
 // waitStarts waits until every start handler has returned or is inside a
@@ -517,7 +545,21 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		return nil, errNoConnection
 	}
 	if c.opts.tls == nil {
-		return conn, nil
+		if tc, ok := conn.(*tls.Conn); ok && c.opts.tlsPolicy != nil {
+			// A Dialer's TLS connection: the policy needs its handshake
+			// done, which runs the callbacks of its tls.Config here.
+			c.setPhase(PhaseHandshaking)
+			var herr error
+			if !c.call(tlsCallbacks, func() { herr = tc.HandshakeContext(ctx) }) {
+				_ = conn.Close()
+				return nil, c.closedErr()
+			}
+			if herr != nil {
+				_ = conn.Close()
+				return nil, herr
+			}
+		}
+		return c.establish(ctx, conn)
 	}
 	cfg := c.opts.tls
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
@@ -528,6 +570,7 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	// (GetClientCertificate, VerifyPeerCertificate, VerifyConnection, ...)
 	// on this goroutine.
 	tc := tls.Client(conn, cfg)
+	c.setPhase(PhaseHandshaking)
 	var herr error
 	if !c.call(tlsCallbacks, func() { herr = tc.HandshakeContext(ctx) }) {
 		_ = conn.Close()
@@ -537,7 +580,49 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, herr
 	}
-	return tc, nil
+	return c.establish(ctx, tc)
+}
+
+// establish asks the certificate policy ([WithTLSCertPolicy]) about conn
+// before it is used, and closes it when the policy refuses. Without a
+// policy it returns conn.
+func (c *Client) establish(ctx context.Context, conn net.Conn) (net.Conn, error) {
+	if c.opts.tlsPolicy == nil {
+		return conn, nil
+	}
+	// A Revalidate that ends this goroutine leaves no connection open.
+	normal := false
+	defer func() {
+		if !normal {
+			_ = conn.Close()
+		}
+	}()
+	err := c.tlsWatch(conn.RemoteAddr()).Establish(ctx, conn)
+	normal = true
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// tlsWatch returns the certificate policy for a connection to remote, on
+// the clock of the tls.Config.
+func (c *Client) tlsWatch(remote net.Addr) *tlscert.Watch {
+	w := &tlscert.Watch{Policy: c.opts.tlsPolicy, Log: c.log, Remote: remote}
+	if cfg := c.opts.tls; cfg != nil && cfg.Time != nil {
+		w.Now = cfg.Time
+	}
+	return w
+}
+
+// watchTLS watches the certificate of the established connection conn of
+// l, which establish has allowed, on a goroutine of its own: a refusal of
+// the policy ends l, which the client answers as a lost connection.
+func (c *Client) watchTLS(l *link.Link, conn net.Conn) {
+	state := tlscert.State(conn)
+	w := c.tlsWatch(conn.RemoteAddr())
+	c.goBound(l, func(ctx context.Context) { w.Run(ctx, state, l.Abort) })
 }
 
 // tlsCallbacks names the callbacks of a tls.Config given to [WithTLS] in
@@ -615,6 +700,7 @@ func (c *Client) finishClose(l *link.Link) {
 		}
 	}
 	c.wg.Wait()
+	c.setPhase(PhaseIdle)
 	c.setState(iec104.StateDisconnected, c.failure())
 	c.flushNotices()
 	close(c.closeDone)
@@ -1117,7 +1203,10 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 	reconnect := c.opts.reconnect != nil && !c.closed && !local && !dialing
 	if reconnect {
 		c.dialing = true
+		c.phase = PhaseWaiting
 		c.wg.Add(1)
+	} else if !dialing {
+		c.phase = PhaseIdle
 	}
 	c.mu.Unlock()
 

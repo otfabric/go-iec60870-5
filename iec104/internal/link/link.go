@@ -236,7 +236,10 @@ type Link struct {
 	closeOnce sync.Once
 	// exited is set when a callback ended the dispatcher's goroutine: the
 	// link then terminates with ErrCallbackExited instead of ErrClosed.
-	exited    atomic.Bool
+	exited atomic.Bool
+	// aborted is why the owner ended the link with Abort: written once,
+	// before closeCh is closed, and read after.
+	aborted   error
 	isStarted atomic.Bool
 
 	errMu sync.Mutex
@@ -325,8 +328,16 @@ func (l *Link) Close() error {
 }
 
 // Shutdown begins closing the link and returns at once. It is idempotent.
-func (l *Link) Shutdown() {
+func (l *Link) Shutdown() { l.Abort(nil) }
+
+// Abort begins closing the link, as Shutdown does, and returns at once.
+// With a non-nil err the link ends with err instead of ErrClosed: the
+// owner is told that reason, and an owner that reconnects treats it as a
+// lost connection. Only the first of Shutdown and Abort counts; a link
+// that has already terminated keeps its reason.
+func (l *Link) Abort(err error) {
 	l.closeOnce.Do(func() {
+		l.aborted = err
 		close(l.closeCh)
 		// Unblocks a write the loop may be stuck in.
 		_ = l.conn.Close()
@@ -594,6 +605,9 @@ func (l *Link) run() {
 		// Close also closes the connection, which may surface first as a
 		// read or write error.
 		err = iec104.ErrClosed
+		if l.aborted != nil {
+			err = l.aborted
+		}
 		if l.exited.Load() {
 			err = iec104.ErrCallbackExited
 		}

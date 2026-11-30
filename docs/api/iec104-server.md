@@ -524,9 +524,19 @@ func WithTLS(cfg *tls.Config) Option
 
 WithTLS makes the server accept TLS connections only, as profiled by IEC 62351-3: [Server.ListenAndServe](#func-server-listenandserve) listens with cfg, and [Server.Serve](#func-server-serve) runs the handshake with cfg on every accepted connection that is not already a \*tls.Conn (from a TLS listener given to Serve, whose own configuration then applies). Set cfg.ClientAuth to tls.RequireAndVerifyClientCert to authenticate controlling stations; the server adds no check of its own to the configuration.
 
-The tls.Config is how an application admits controlling stations by their certificate: VerifyConnection (or VerifyPeerCertificate) sees the verified chains and refuses with an error, which closes the connection before a session exists, reported as RejectTLSHandshake. It is a decision point of the transport, asked once per connection; the session it admits lasts until it ends or [Session.Close](#func-session-close) ends it, and a certificate that expires meanwhile is not asked about again.
+The tls.Config is how an application admits controlling stations by their certificate: VerifyConnection (or VerifyPeerCertificate) sees the verified chains and refuses with an error, which closes the connection before a session exists, reported as RejectTLSHandshake. It is a decision point of the transport, asked once per connection; the session it admits lasts until it ends or [Session.Close](#func-session-close) ends it, and a certificate that expires meanwhile is not asked about again, unless [WithTLSCertPolicy](#func-withtlscertpolicy) is set.
 
 The server completes the handshake of each connection, within t0, on the goroutine that accepted it, and the callbacks of the tls.Config (GetCertificate, GetConfigForClient, VerifyPeerCertificate, VerifyConnection and the others) run there: of cfg, or of the TLS listener given to Serve. One that does not return normally is logged with its stack and rejects only that connection, logged as "connection rejected" with the reason "tls.Config callback did not return normally", as for [WithAccept](#func-withaccept); the server goes on serving the others.
+
+#### func WithTLSCertPolicy
+
+```go
+func WithTLSCertPolicy(p iec104.TLSCertPolicy) Option
+```
+
+WithTLSCertPolicy applies an opt-in lifecycle policy to the certificate of the controlling station (IEC 62351-3, the transport; not the certificates of [WithSecurity](#func-withsecurity)). After the handshake, before a session exists, the policy's Revalidate is asked, within t0 and as part of the handshake for [WithMaxSessions](#func-withmaxsessions); a refusal closes the connection, reported as RejectTLSCertificate. On the session the policy reports the approaching and the passed expiry of the certificate ([iec104.TLSCertEvent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#TLSCertEvent), keyed by [Session.ID](#func-session-id)) and asks Revalidate again then and every Interval; a refusal ends the session with an error wrapping [iec104.ErrTLSCertificateRefused](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrTLSCertificateRefused), reported as ConnectionClosed and to the state handler. A controlling station that connects again goes through the handshake, whose tls.Config verifies the certificate (an expired one fails it), and through the policy again.
+
+Expiry alone ends nothing: whether an expired certificate ends a session is the decision of Revalidate. Without this option a session is not asked about again. The policy needs TLS connections ([WithTLS](#func-withtls), or a TLS listener given to Serve): any other is refused. Revalidate runs on a goroutine of its own for each session; [Server.Close](#func-server-close) cancels its context and waits for it to return, unless it calls Close itself.
 
 ### type Outcome
 
@@ -644,6 +654,10 @@ const (
 	RejectCallback
 	// RejectServerClosed: the server was closed meanwhile.
 	RejectServerClosed
+	// RejectTLSCertificate: the certificate policy of [WithTLSCertPolicy]
+	// refused the connection after its handshake; Err wraps
+	// [iec104.ErrTLSCertificateRefused].
+	RejectTLSCertificate
 )
 ```
 
@@ -725,6 +739,10 @@ type Server struct {
 	// last callback has returned.
 
 	// accepted, TLS handshake in progress
+	// watching holds the goroutines of the certificate policy
+	// (WithTLSCertPolicy), which Close waits for, unless it is called on
+	// one of them; one is added only under mu while the server is not
+	// closed.
 
 	// closed by Close
 	// pumps counts the goroutines of the event queues, which Close waits

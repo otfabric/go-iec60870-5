@@ -43,6 +43,7 @@ The library is pure Go with no dependencies outside the standard library.
 | Client retries of read-only requests | ✅ | `TestRetry` | none |
 | Concurrent sessions | ✅ | `TestConcurrentSessions` | all five |
 | TLS (IEC 62351-3) | ✅ | the `tls` variant of the station scenarios, `TestMutualTLS` | none |
+| TLS certificate lifecycle: opt-in policy (`WithTLSCertPolicy`), expiry facts, revalidation, refusal and controlled reconnection; an expired certificate refused at establishment | ✅ | `TestTLSClientCertificateLifecycle`; client and server unit tests (`TestTLSCertPolicy*`, `TestTLSExpired*`) | `TestTLSCertificateLifecycleClient` (lib60870, OpenMUC, cB-Sigma stations: expiry by the client's clock, refusal, reconnect refused by the handshake, renewed station certificate, expired station certificate at establishment), `TestTLSCertificateLifecycleServer` (lib60870, OpenMUC, wendy512, cB-Sigma clients: expired client certificate, refusal by Revalidate, valid) |
 
 ### Application functions
 
@@ -74,6 +75,7 @@ The library is pure Go with no dependencies outside the standard library.
 | Feature | Status | E2E | Independent |
 |---|---|---|---|
 | Client redundancy group, failover, switchover | ✅ | `TestRedundancyGroup`, `TestSwitchoverStaysInStep` | one group across two reference stacks |
+| Recovery status of a client group (`Group.Status`, `Client.Phase`: takeover, TLS handshake, dialing, waiting) | ✅ | `TestGroupStatus*`, `TestClientPhase*` (client package) | none |
 | Server redundancy groups | ✅ | `TestServerRedundancyGroups`, `TestReconnectingStandbyDoesNotEvictActive`, `TestFailoverThenRejoinDoesNotEvict` | none |
 | Event queue with acknowledged delivery, in memory | ✅ | `TestEventQueue`, `TestEventQueueOverflow` | reference clients (`TestServerEventQueue`) |
 | Clearing the event queue (`Server.ClearEvents`; reset of pending information with time tag, QRP 2) | ✅ | `TestClearEvents`, `TestClearEventsKeepsWhatIsInFlight`, `TestChaos` (e2e) | none |

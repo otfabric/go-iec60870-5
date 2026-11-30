@@ -43,6 +43,7 @@ companion standards add their own layers, described in
 | Data transfer stopped (before STARTDT, after STOPDT) | `iec104.ErrNotStarted` | stays up |
 | Operation after `Close`; `Connect` while `Close` runs, also when STARTDT was confirmed by then | `iec104.ErrClosed` | - |
 | `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `tls.Config` callback, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
+| `WithTLSCertPolicy`: Revalidate refused the TLS certificate (or panicked), or the connection is not TLS | `iec104.ErrTLSCertificateRefused`, wrapping Revalidate's error; at establishment also `ErrConnectFailed` | closed; reconnected with `WithReconnect` |
 | Peer closed, write or read failed | `iec104.ErrConnectionLost` | closed |
 | I frame not acknowledged or U frame not confirmed within `t1` | `iec104.ErrTimeout` | closed |
 | Malformed APDU, sequence error, I frame in STOPDT | `iec104.ErrProtocol` | closed |
@@ -73,6 +74,7 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 | `ErrCallbackExited` | An application callback ended its goroutine (`runtime.Goexit`) instead of returning; the connection was closed. Reported by `Session.Err`, the state handler, `Metrics.OnDisconnect` and `Observer.Connection` |
 | `ErrDecisionEnded` | A `server.WithAuthorizer` decision allowed a request after its session had ended: the request was refused and not handled. Reported in `RequestEvent.Err` |
 | `ErrTypeNotAllowed` | A client request or `Send` of a type that `client.WithAllowedTypes` does not list; nothing was sent |
+| `ErrTLSCertificateRefused` | The certificate policy (`client.WithTLSCertPolicy`, `server.WithTLSCertPolicy`) refused the peer's TLS certificate: Revalidate returned an error (wrapped too) or panicked, or the connection is not a TLS connection. At establishment the connection is not used (client: `Connect` fails with `ErrConnectFailed` too; server: `ConnectionRejected` with `RejectTLSCertificate`); later it is ended (the state handler, `Session.Err`, `ConnectionClosed`), and a client with `WithReconnect` establishes it anew. With `ErrCallbackExited` when Revalidate or OnEvent ended the policy's goroutine |
 
 `server.ErrServerClosed` is what `Serve` and `ListenAndServe` return after
 `Server.Close`. It is the normal way for them to end.

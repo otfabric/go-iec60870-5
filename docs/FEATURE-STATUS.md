@@ -25,8 +25,9 @@ library against itself), **independent** (pinned reference images),
 | Parameter loading and activation, confirmed (`Parameter`) | yes: e2e, chaos; no independent evidence | n/a | n/a | yes: client tests; no independent evidence |
 | File transfer | no | - | - | yes: independent |
 | TLS (IEC 62351-3) | n/a | n/a | n/a | yes: independent |
-| IEC 62351-5 / TS 60870-5-7 | no | n/a | n/a | yes: independent (cB-Sigma); statistics reports, FILEMNGT and MONITOR DATA: unit and e2e |
-| Redundancy (104 cl. 10) | n/a | n/a | n/a | yes: independent |
+| TLS certificate lifecycle (opt-in revalidation, expiry facts, refusal of an expired certificate) | n/a | n/a | n/a | yes: unit and e2e; independent (lib60870, OpenMUC, cB-Sigma stations; lib60870, OpenMUC, wendy512, cB-Sigma clients) |
+| IEC 62351-5 / TS 60870-5-7 | no: target IEC 62351-5:2023 with TS 60870-5-7:2025, waiting for the normative texts | n/a | n/a | yes: independent (cB-Sigma); statistics reports, FILEMNGT and MONITOR DATA: unit and e2e |
+| Redundancy (104 cl. 10) | n/a | n/a | n/a | yes: independent; recovery status (`Group.Status`, `Client.Phase`): unit |
 | Protection functions: GI, time sync, general commands, generic services, disturbance transfer | n/a | n/a | yes: e2e; independent for GI, time sync, general commands and class 2 measurands (server, 4 client stacks); disturbance transfer: independent for the server's procedure (clause 7.4.7, figure 10), ASDU 23 after the GI, ASDU 26 and 27 descriptions and the tags with their positions (Open103 client; its channel values are a known bug of Open103, `open103-asdu30-nfe`); generic services and the disturbance list: no conforming independent peer (vitusdong uses INF 0 for every generic ASDU and its own disturbance procedure; known bugs, iec60870-5-interop contract 2.3) | n/a |
 | Fuzzed decoders | ft12, asdu, cp | iec102 | iec103 | apci, asdu, sec, e2e |
 | Fuzzed protocol machines | link (secondary, balanced, primary), telecontrol dispatch, client and server receive paths | link, server, client answers | link, server dispatch, client receive | link, server stream |
