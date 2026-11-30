@@ -335,14 +335,16 @@ func (l *Link) Shutdown() {
 
 // Ending reports whether the link has terminated or its owner has begun
 // closing it.
-func (l *Link) Ending() bool {
+func (l *Link) Ending() bool { return isClosed(l.done) || isClosed(l.closeCh) }
+
+// isClosed reports whether ch is closed, without waiting.
+func isClosed(ch <-chan struct{}) bool {
 	select {
-	case <-l.closeCh:
-	case <-l.done:
+	case <-ch:
+		return true
 	default:
 		return false
 	}
-	return true
 }
 
 // shutdownWith begins closing the link, which then ends with err instead
