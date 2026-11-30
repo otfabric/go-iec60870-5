@@ -385,3 +385,14 @@ func TestOutcomeAndRefusalNames(t *testing.T) {
 		}
 	}
 }
+
+// A request whose octets do not decode again is decided on the decoded
+// ASDU itself.
+func TestAuthorizerWithoutOctets(t *testing.T) {
+	s := bare(t, Config{})
+	a := readReq(iec102.CauseActivation, iec102.C_RD_NA_2)
+	var got *iec102.ASDU
+	if !s.authorize(func(_ context.Context, r Request) error { got = r.ASDU; return nil }, 1, nil, a) || got != a {
+		t.Fatalf("decided on %v", got)
+	}
+}

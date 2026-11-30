@@ -134,8 +134,8 @@ Behaviour only; no exported identifier changes.
   or `OnTimeSync` and the `DisturbanceSource`, and `OnState` on the link's
   reader), `TestOnRequestFacts`, `TestRequestIsACopy` and
   `TestDecisionAllocationsUnset` (IEC 102 and IEC 103; the allocation test
-  also for IEC 101), `TestAuthorizerClosedWhileDeciding` and
-  `TestAuthorizerWithoutOctets` (IEC 103).
+  also for IEC 101), `TestAuthorizerWithoutOctets`, and
+  `TestAuthorizerClosedWhileDeciding` (IEC 103).
 - `sec.TestOnEventPanicChangesNothing` and `TestOnEventPanicWithoutLogger`;
   `iec104/e2e.TestSecurityEventHandlerOfTheClient` and
   `TestSecurityEventHandlerOfTheStation` now test that a panicking

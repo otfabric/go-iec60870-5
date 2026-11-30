@@ -113,7 +113,7 @@ func sweep(t *testing.T, m iec101.Mode) {
 	var mu sync.Mutex
 	types := map[asdu.TypeID]bool{}
 	_, c := rigMode(t, m, server.Config{
-		Handler:    server.HandlerFunc(func(*server.Server, *asdu.ASDU) { calls.Add(1) }),
+		Handler: server.HandlerFunc(func(*server.Server, *asdu.ASDU) { calls.Add(1) }),
 		Authorizer: func(_ context.Context, r server.Request) error {
 			asked.Add(1)
 			mu.Lock()
