@@ -142,8 +142,11 @@ type FileServer struct {
 	// OnDone, when not nil, is called when a transfer ends: with nil once
 	// the controlling station acknowledged the file, with
 	// [ErrFileNotAcknowledged] or the error that stopped it otherwise. It
-	// is not called for a transfer that ends because its session did. Set
-	// it before the server starts.
+	// is not called for a transfer that ends because its session did. What
+	// the controlling station sent before its connection closed still
+	// counts: a file it acknowledged and then closed the connection is
+	// reported with nil, possibly after the context of the session has
+	// ended. Set it before the server starts.
 	OnDone func(s *Session, ca asdu.CommonAddr, ioa asdu.IOA, name uint16, err error)
 
 	// MaxTransfers bounds the transfers one session has open at once,
@@ -304,33 +307,18 @@ func (f *FileServer) done(key fileKey, t *fileTransfer, err error) {
 
 // put records a transfer and makes sure it goes away with its session.
 func (f *FileServer) put(key fileKey, t *fileTransfer) {
+	f.watch(key.s)
 	f.mu.Lock()
 	f.transfers[key] = t
-	_, watched := f.watched[key.s]
-	f.watched[key.s] = struct{}{}
 	f.mu.Unlock()
-	if watched {
-		return
-	}
-	go func() {
-		<-key.s.Context().Done()
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		delete(f.watched, key.s)
-		for k := range f.transfers {
-			if k.s == key.s {
-				delete(f.transfers, k)
-			}
-		}
-		for k := range f.uploads {
-			if k.s == key.s {
-				delete(f.uploads, k)
-			}
-		}
-	}()
 }
 
-// watch makes sure the state of a session goes away with it.
+// watch makes sure the state of a session goes away with it: once the
+// session has delivered its last ASDU to the Handler, not when its context
+// ends. The context ends as soon as the connection does, while ASDUs that
+// arrived before, such as the acknowledgement of a file, may still wait
+// for the Handler; they find their transfer and end it as they would
+// otherwise.
 func (f *FileServer) watch(s *Session) {
 	f.mu.Lock()
 	_, watched := f.watched[s]
@@ -340,7 +328,7 @@ func (f *FileServer) watch(s *Session) {
 		return
 	}
 	go func() {
-		<-s.Context().Done()
+		<-s.dispatched()
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		delete(f.watched, s)

@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/client"
@@ -158,6 +160,69 @@ func TestFileDownload(t *testing.T) {
 	if sections != 3 || lastOfFile5 != 4 {
 		t.Errorf("file 5: %d sections, last section named %d; want 3 and 4", sections, lastOfFile5)
 	}
+}
+
+// A file the controlling station acknowledged is reported as done although
+// the connection closes behind the acknowledgement: GetFile returns once the
+// acknowledgement is sent, and a client that closes then ends the session
+// while that ASDU still waits for the Handler. The Handler is held there
+// until the session's context has ended and every other goroutine is
+// blocked, the order a busy station meets by chance.
+func TestFileDoneWhenTheConnectionClosesBehindTheAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &fileStation{files: map[asdu.IOA]server.File{1: server.NewFile(pattern(600, 1), 300)}}
+		fs := server.NewFileServer(st)
+		done := make(chan error, 1)
+		fs.OnDone = func(_ *server.Session, _ asdu.CommonAddr, _ asdu.IOA, _ uint16, err error) { done <- err }
+		forwarded := make(chan struct{})
+		hold := server.HandlerFunc(func(s *server.Session, a *asdu.ASDU) {
+			if ack, ok := a.First().(asdu.FileAck); ok && ack.Qualifier == asdu.AckFilePositive {
+				<-s.Context().Done()
+				synctest.Wait()
+				defer close(forwarded)
+			}
+			fs.HandleASDU(s, a)
+		})
+		mux := server.NewMux()
+		mux.Handle(hold, server.FileTypes...)
+		srv, err := server.New(mux, server.WithParams(testutil.Params()), server.WithLogger(iec60870.NopLogger()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pn := newPipeNet()
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(pn) }()
+		defer func() {
+			_ = srv.Close()
+			if err := <-served; !errors.Is(err, server.ErrServerClosed) {
+				t.Errorf("Serve returned %v, want ErrServerClosed", err)
+			}
+		}()
+		c, err := client.Dial(context.Background(), "station:2404", client.WithParams(testutil.Params()),
+			client.WithDialer(pn), client.WithLogger(iec60870.NopLogger()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.GetFile(context.Background(), 1, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, pattern(600, 1)) {
+			t.Errorf("GetFile: %d octets that differ from the 600 served", len(got))
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-forwarded
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("OnDone: %v, want nil", err)
+			}
+		default:
+			t.Error("OnDone was not called for the file the controlling station acknowledged")
+		}
+	})
 }
 
 func TestFileRefused(t *testing.T) {

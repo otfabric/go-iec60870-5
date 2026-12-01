@@ -307,6 +307,10 @@ func (s *Session) LocalAddr() net.Addr { return s.conn.LocalAddr() }
 // closed.
 func (s *Session) Conn() net.Conn { return s.conn }
 
+// dispatched is closed when the session has made its last call of the
+// Handler and the state handler.
+func (s *Session) dispatched() <-chan struct{} { return s.link.Dispatched() }
+
 // Context returns a context that is cancelled when the session ends. Use it
 // to bound the work a handler does on behalf of the session.
 func (s *Session) Context() context.Context { return s.ctx }

@@ -509,7 +509,9 @@ mux.Handle(server.NewFileServer(source), server.FileTypes...)
   an address again starts over. Transfers end with their session.
 - `OnDone` reports the end of a transfer: `nil` once the file was
   acknowledged, `ErrFileNotAcknowledged` after a negative acknowledgement, a
-  deactivation or a new selection.
+  deactivation or a new selection. An acknowledgement that arrived before the
+  connection closed still ends its transfer and is reported, possibly after
+  the session's context has ended.
 - **Taking a file**: the station is sent `F_FR_NA_1` and asks `Sink.AcceptFile`.
   It then calls the file and each section (`F_SC_NA_1`), checks the length
   and checksum of every section and of the file, and calls `Sink.StoreFile`

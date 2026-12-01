@@ -1,5 +1,31 @@
 # Release notes
 
+## v0.12.1
+
+**Date:** 2026-12-01
+**Previous release:** v0.12.0
+
+A fix of the IEC 104 file server. The API is unchanged.
+
+### Fixed
+
+- `server.FileServer.OnDone` was not called for a file the controlling
+  station acknowledged (`F_AF_NA_1`, file positive) when the station closed
+  the connection right behind that acknowledgement, as `client.GetFile`
+  followed by `Close` does. The file server dropped the transfers of a
+  session as soon as the session's context ended, which happens when the
+  connection ends, while the acknowledgement could still wait for the
+  Handler; it then found no transfer and answered "unknown information
+  object address" on a closed connection. The transfers of a session now go
+  away once the session has made its last call of the Handler, so every
+  ASDU received before the connection closed is handled against them, and
+  `OnDone` reports the acknowledged file with `nil`, possibly after
+  `Session.Context` has ended. A transfer that ends because its session did
+  is still not reported. Regression test
+  `TestFileDoneWhenTheConnectionClosesBehindTheAck` (testing/synctest).
+
+---
+
 ## v0.12.0
 
 **Date:** 2026-12-01

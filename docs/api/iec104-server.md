@@ -173,8 +173,11 @@ type FileServer struct {
 	// OnDone, when not nil, is called when a transfer ends: with nil once
 	// the controlling station acknowledged the file, with
 	// [ErrFileNotAcknowledged] or the error that stopped it otherwise. It
-	// is not called for a transfer that ends because its session did. Set
-	// it before the server starts.
+	// is not called for a transfer that ends because its session did. What
+	// the controlling station sent before its connection closed still
+	// counts: a file it acknowledged and then closed the connection is
+	// reported with nil, possibly after the context of the session has
+	// ended. Set it before the server starts.
 	OnDone func(s *Session, ca asdu.CommonAddr, ioa asdu.IOA, name uint16, err error)
 
 	// MaxTransfers bounds the transfers one session has open at once,
