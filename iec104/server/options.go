@@ -27,6 +27,7 @@ type options struct {
 	metrics     iec104.Metrics
 	maxSessions int
 	maxPending  int
+	maxPerAddr  int
 	groups      []RedundancyGroup
 	queueSize   int
 	commonAddrs map[asdu.CommonAddr]struct{}
@@ -157,9 +158,33 @@ const DefaultMaxPendingConnections = 64
 // counted ones; those are reported together, as one ConnectionRejected
 // per batch with [RejectAdmissionLimit] or [RejectSessionLimit], from a
 // goroutine of their own.
-// Zero means [DefaultMaxPendingConnections].
+// Zero means [DefaultMaxPendingConnections]. No single source takes all of
+// them: see [WithMaxPendingPerAddress].
 func WithMaxPendingConnections(n int) Option {
 	return func(o *options) { o.maxPending = n }
+}
+
+// WithMaxPendingPerAddress limits the share of one source among the
+// connections that have no session yet ([WithMaxPendingConnections]), so
+// that the connections of one controlling station, in a slow accept filter
+// or TLS handshake, leave places for the others. A source is one IPv4
+// address (also when mapped into IPv6), or the /64 prefix of an IPv6
+// address, which one host commonly holds whole: the addresses of one /64
+// share one budget. A connection accepted while its source has n counted
+// is closed at once, before any application code runs for it, and
+// reported in batches as [RejectAddressLimit]; connections from other
+// sources are still admitted. A connection whose remote address is not an
+// IP address (a listener of another network) has no source and counts
+// against the other bounds only.
+//
+// Zero, the default, means one eighth of the smaller of
+// [WithMaxPendingConnections] and [WithMaxSessions] (when set), at least
+// one: 8 of the default 64, so that it takes 8 sources to fill the bound. A
+// station that has several controlling stations behind one address (a NAT
+// gateway, for one) that connect at the same moment raises it. A value at
+// or above the bound shares nothing: one source may then take every place.
+func WithMaxPendingPerAddress(n int) Option {
+	return func(o *options) { o.maxPerAddr = n }
 }
 
 // WithCommonAddrs declares the common addresses this station answers to.
@@ -223,8 +248,12 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 // under the current session keys. Until then the station answers the key
 // management on that connection, runs it apart from the association, and
 // sends nothing else: the connection that carries the association keeps
-// it, and what the other connection sends changes nothing of it. Bound,
-// the connection takes the association over. An association that no
+// it, and what the other connection sends changes nothing of it. In the
+// "default" group a connection that is not bound does not take the event
+// queue of [Server.Enqueue] with its STARTDT either: it is given the
+// queue once it is bound while data transfer is started. (A declared
+// redundancy group switches on STARTDT, see [WithRedundancyGroups].)
+// Bound, the connection takes the association over. An association that no
 // message has authenticated is kept only while a connection waits for it;
 // newEndpoint makes it again when that station is heard next.
 //
@@ -245,8 +274,11 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 //
 // newEndpoint is called on a goroutine of its own, never under a lock of
 // the server and never on a connection's goroutines, one call at a time
-// per AIM and at most 8 calls at once per redundancy group; a message that
-// names another AIM while 8 calls run is discarded. A connection waits for
+// per AIM and at most 8 calls at once per redundancy group, of which the
+// connections of one source (one IPv4 address, or one IPv6 /64 prefix)
+// start at most one, abandoned calls included, until it returns; a message
+// that names another AIM while 8 calls run, or while a call its source
+// started runs, is discarded. A connection waits for
 // the call of its AIM at most for the link parameter t2 and only until it
 // closes; then that message is discarded and the connection goes on. A
 // call still running after t2 is abandoned: until it returns, a message

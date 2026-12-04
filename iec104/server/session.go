@@ -109,7 +109,9 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 		},
 	}
 	if grp.assoc != nil {
-		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, call: s.call, closing: s.closing}
+		src, _ := sourceOf(conn.RemoteAddr())
+		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, call: s.call, closing: s.closing,
+			bound: func() { s.group.bound(s) }, source: src}
 		cfg.Security, cfg.NotReady = s.sec, sec.ErrNotReady
 	}
 	s.link = link.New(conn, cfg)

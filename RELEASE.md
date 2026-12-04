@@ -1,5 +1,143 @@
 # Release notes
 
+## v0.14.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.13.0
+
+A minor release of the IEC 104 controlled station and the IEC 62351-5
+associations: each source has a share of the connections without a
+session, the event queue of the `default` group stays with the
+connections bound to their association, and connections that have not
+authenticated no longer draw on a configured random source. This release
+closes GHSA-hxxq-rvjq-7wr6, GHSA-6j69-qmjr-pfmg and GHSA-9hrj-6qxw-h95f.
+The API changes are additions; four behaviours change, below. See
+[docs/upgrading.md](docs/upgrading.md).
+
+IEC 104 controlled station (`iec104/server`): one controlling station
+whose connections wait in a slow accept filter or TLS handshake no longer
+takes every place among the connections without a session. Each source,
+one IPv4 address or one IPv6 /64 prefix, has a share of them (the new
+`WithMaxPendingPerAddress`, by default one eighth of the bound, 8 of the
+64 of `WithMaxPendingConnections`); a connection beyond it is closed as it is
+accepted, and connections from other sources are still admitted. With
+`WithSecurity` and without `WithRedundancyGroups`, the event queue of
+`Server.Enqueue` goes to the connection that started last among those
+bound to their association; a STARTDT on a connection that has not
+authenticated takes it from no one. Declared redundancy groups switch on
+STARTDT as before. The connections of one source start at most one call
+of the `WithSecurity` endpoint factory at a time, so that stations at
+other addresses are still made their associations.
+
+IEC 62351-5 (`sec`): a connection that has not authenticated takes the
+random data of its answers from `crypto/rand`; what it sends neither
+reads a configured `Config.Rand` nor waits for it, so the connection
+that carries the association keeps the random data it needs. An
+association that no connection carries yet starts no read of
+`Config.Rand`.
+
+### Breaking
+
+Behaviour only; no exported identifier changes or disappears. See
+[docs/upgrading.md](docs/upgrading.md).
+
+- **One source holds at most its share of the connections without a
+  session.** A connection accepted while its source (one IPv4 address,
+  also when mapped into IPv6, or one IPv6 /64 prefix) has
+  `WithMaxPendingPerAddress` connections counted is closed at once,
+  before any application code runs for it, and reported in a batch as
+  `ConnectionRejected` with the new `RejectAddressLimit` (`Remote` nil,
+  `Err` says how many) and logged as `connections rejected` with `reason`
+  `address admission limit reached`. The default is one eighth of the smaller
+  of `WithMaxPendingConnections` and `WithMaxSessions`, at least one, so
+  that it takes 8 sources to fill the bound. Before, one source could hold every place. The bounds of
+  `WithMaxPendingConnections` and `WithMaxSessions` are checked first and
+  reported as before. A remote address that is not an IP address has no
+  share.
+- **One source starts at most one call of the `WithSecurity` endpoint
+  factory at a time.** Of the 8 calls a redundancy group runs at once,
+  abandoned ones included, the connections of one source (one IPv4
+  address, or one IPv6 /64 prefix) start at most one, counted until it
+  returns. A message from that source that names another AIM needing a
+  call meanwhile is discarded, as one beyond the 8 is, and logged as `no
+  association for the controlling station`. Before, the connections of
+  one source could start all 8. A connection whose remote address is not
+  an IP address has no share.
+- **With `WithSecurity` in the `default` group, a connection takes the
+  event queue only once it is bound to its association.** Its STARTDT no
+  longer moves the queue to it; it is given the queue when a message on
+  it authenticates while data transfer is started, and the hand-over at a
+  STOPDT or the end of the active connection passes over connections not
+  yet bound. Before, any connection's STARTDT took the queue, and the
+  events waited for a connection that could not receive them, until the
+  queue was full and the oldest were dropped. A declared redundancy group
+  (`WithRedundancyGroups`) and a station without security behave as
+  before: there the last STARTDT takes the queue (SECURITY.md).
+- **A connection that has not authenticated does not use `Config.Rand`.**
+  Its Association Response and Session Response take their random data
+  from `crypto/rand`, and its key management messages start no read of
+  `Config.Rand` and wait for none. Before, they took from the pool of the
+  association and started and waited for its reads, so that they could
+  use up the random data that the connection carrying the association
+  needed, and an association made for an AIM read `Config.Rand` for a
+  message that was then discarded. Now a read starts only for the
+  connection that carries the association, and when a connection becomes
+  bound. Without `Config.Rand` nothing changes.
+
+### Added
+
+- `server.WithMaxPendingPerAddress`.
+- `server.RejectAddressLimit`.
+
+### Tests
+
+- `iec104/server.TestPendingShareLeavesRoomForOtherAddresses`: one
+  address that keeps connecting while its connections wait in the accept
+  filter holds no more than its share, and a controlling station at
+  another address is admitted. Fails at v0.13.0 (the address holds all 4
+  places, and the other address is closed at accept).
+- `iec104/server.TestPendingShareCapsOneSource` (with the default bounds
+  one address holds 8 of 64) and
+  `TestPendingShareTakesEightSourcesToFillTheBound` (8 addresses hold 8
+  each before the bound is reached, a ninth is closed). Both fail at
+  v0.13.0 (one address holds 9; the first seven fill the bound).
+- `iec104/server.TestC5PendingShareBySource` (IPv4 by address, an IPv4
+  address mapped into IPv6 as that address, IPv6 by /64, the events),
+  `TestC5PendingShareReleased` (a share is released when the session
+  exists; non-IP addresses have none), `TestPendingShareOption`,
+  `TestSourceOf`.
+- `iec104/server.TestFactoryShareLeavesRoomForOtherStations` (connections
+  of one address naming 8 AIMs start one factory call, and a station at
+  another address is made its association),
+  `TestFactoryShareTakesEightSourcesToUseUpTheBudget` (8 addresses start
+  one call each, a ninth is refused) and `TestFactoryShareByIPv6Prefix`.
+  All three fail at v0.13.0 (one address starts all 8 calls; the first
+  four addresses use up the budget; a second address of one /64 starts a
+  call).
+- `iec104/e2e.TestSecureDefaultQueueStaysWithTheBoundStation`: with
+  `WithSecurity`, a connection that sends STARTDT and nothing else does
+  not take the queue; the bound controlling station receives all 101
+  events, none is dropped (`WithEventQueue(50)`), and the other
+  connection receives none. Fails at v0.13.0.
+- `iec104/e2e.TestSecureDefaultQueueFollowsABoundStation` (a second bound
+  station takes the queue, and the first takes it back with STOPDT and
+  STARTDT), `TestSecureDeclaredGroupSwitchesOnStartDT` (a declared group
+  still switches on STARTDT and closes the connection that was active)
+  and `TestDefaultQueueFollowsTheLastStartDT` (without security, the last
+  STARTDT takes the queue): unchanged behaviour, pinned.
+- `sec.TestCandidateSessionRequestsLeaveTheAssociationsRandomData`
+  (testing/synctest, a slow `Config.Rand`): Session Requests on eight
+  connections that have not authenticated, while a read runs, leave the
+  bound connection's own Session Request answered, with no read of
+  `Config.Rand` and no wait. Fails at v0.13.0 (`ErrRandomSource` for the
+  bound connection).
+- `sec.TestMessageForAnEndpointWithoutAConnectionReadsNoRandomSource` and
+  `iec104/server.TestMessageNamingANewAIMReadsNoRandomSource`: a message
+  for an association no connection carries reads nothing of
+  `Config.Rand`. Both fail at v0.13.0 (one read).
+
+---
+
 ## v0.13.0
 
 **Date:** 2026-12-04

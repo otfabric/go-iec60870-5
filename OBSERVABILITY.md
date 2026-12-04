@@ -108,7 +108,7 @@ identifiers. `NewSlogLogger` implements it through
 | Warn | `dropping undecodable ASDU` | `error` |
 | Warn | `connection rejected` (server; `reason` is `not accepted`, `accept filter did not return normally`, or `tls.Config callback did not return normally`) | `remote`, `reason` |
 | Warn | `accept failed` (server; Serve retries after `retry_in`) | `retry_in`, `error` |
-| Warn | `connections rejected` (server; `reason` is `admission limit reached`, `WithMaxPendingConnections`, or `session limit reached`, `WithMaxSessions`; one entry per batch of connections closed as they were accepted) | `reason`, `count`, `limit` |
+| Warn | `connections rejected` (server; `reason` is `admission limit reached`, `WithMaxPendingConnections`, `address admission limit reached`, `WithMaxPendingPerAddress`, or `session limit reached`, `WithMaxSessions`; one entry per batch of connections closed as they were accepted) | `reason`, `count`, `limit` |
 | Warn | `event queue full, dropping the oldest events` (server; once per overflow) | `group`, `size` |
 | Warn | `file transfer refused: the session has the most transfers open` (server, `FileServer.MaxTransfers`) | `open`, `max` |
 | Info | `redundancy group switched over` (server) | `group`, `session`, `previous` |
@@ -251,7 +251,7 @@ exchange it concerns and the close of its connection can be joined:
 | Fact | Key | Stage it names | Goroutine |
 |---|---|---|---|
 | `ConnectionEvent{Kind: ConnectionRejected}` with a `RejectReason` (`RejectNotAccepted`, `RejectNoGroup`, `RejectTLSHandshake`, `RejectCallback`, `RejectServerClosed`, `RejectTLSCertificate`) and `Err` | `Remote`, `Group` when chosen; `SessionID` 0 | the connection is closed, no session existed | the one that accepted that connection |
-| `ConnectionEvent{Kind: ConnectionRejected}` with `RejectAdmissionLimit` (`WithMaxPendingConnections`) or `RejectSessionLimit` (`WithMaxSessions`); `Err` says how many | none: `Remote` nil, `SessionID` 0; one event per batch | the connections were closed as they were accepted, before the accept filter | one goroutine of the server that reports the batches |
+| `ConnectionEvent{Kind: ConnectionRejected}` with `RejectAdmissionLimit` (`WithMaxPendingConnections`), `RejectAddressLimit` (`WithMaxPendingPerAddress`) or `RejectSessionLimit` (`WithMaxSessions`); `Err` says how many | none: `Remote` nil, `SessionID` 0; one event per batch | the connections were closed as they were accepted, before the accept filter | one goroutine of the server that reports the batches |
 | `ConnectionEvent{Kind: ConnectionOpened}` | `SessionID` | a session serves the connection, before its first state notification | the session's |
 | `ConnectionEvent{Kind: ConnectionClosed}` with `Err` | `SessionID` | the session ended and its connection is closed; `Err` nil when the server or the application closed it | the session's |
 | `RequestEvent` with an `Outcome`: `OutcomeUndecodable`, `OutcomeNotPermitted` (IEC 62351-5 roles), `OutcomeUnknownCommonAddr`, `OutcomePassed` (no authorizer), `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | `SessionID`, `Seq` (the ASDU's number on the session, from 1) | decided, before the `Handler` runs. Not that the `Handler` executed anything, nor that an answer was written | the session's, before the `Handler` |
@@ -300,7 +300,11 @@ are discarded with `sec.ErrKeyStoreUncertain` until it is reconciled),
 `KEY_STORE_RECONCILED` (Notice: a save of the full, current state
 returned) and `RANDOM_SOURCE_ERR` (Alarm: a configured `Config.Rand`
 failed). The first three and the late outcome of an abandoned save or
-read may be reported on the Endpoint's own goroutine that ran it.
+read may be reported on the Endpoint's own goroutine that ran it. A
+connection that has not authenticated (in the IEC 104 server, a session
+not yet bound to its association) reads nothing of `Config.Rand`: its
+challenge data comes from `crypto/rand`, so it adds nothing to these
+counts.
 `Endpoint.Status` reports `StoreUncertain`, `SavesAbandoned`,
 `RandomAbandoned` and `RandomDiscarded`.
 

@@ -42,7 +42,10 @@ func init() {
 // receiveAs is [Endpoint.Receive] for a connection owner that does not
 // carry the association; bound reports that owner carries it now.
 func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte) (data []byte, out [][]byte, bound bool, err error) {
-	if mayNeedRandom(raw) {
+	// Random data is prepared for the connection that carries the
+	// association only: a candidate's challenge data comes from
+	// crypto/rand (random.go), and what it receives starts no fill.
+	if mayNeedRandom(raw) && e.Owns(owner) {
 		e.prepareRandom()
 	}
 	e.mu.Lock()
@@ -74,6 +77,9 @@ func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte) (data []byte,
 	}
 	delete(e.cands, owner)
 	e.takeOver(c, owner, now)
+	// The association has a connection now: its own random data is
+	// prepared for what comes next.
+	e.startFill()
 	return data, e.flushReports(now, out), true, err
 }
 

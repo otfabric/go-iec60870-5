@@ -52,7 +52,15 @@ type RedundancyGroup struct {
 //
 // Without this option there is one group, "default", for every client. It is
 // only a queue: its connections are independent sessions, each with its own
-// STARTDT and STOPDT, and none is closed because another one started.
+// STARTDT and STOPDT, and none is closed because another one started. Its
+// queue ([Server.Enqueue]) goes to the connection that started data
+// transfer last. With [WithSecurity] that is the last one to start among
+// those whose association is bound (a message of the controlling station
+// authenticated on it): a connection that has not authenticated takes the
+// queue from no other, and is given it once it is bound while started.
+// Without WithSecurity any admitted connection's STARTDT takes the queue;
+// one declared group per controlling station, with Allow lists, gives each
+// its own (see SECURITY.md).
 func WithRedundancyGroups(groups ...RedundancyGroup) Option {
 	return func(o *options) { o.groups = groups }
 }
@@ -257,6 +265,12 @@ func (g *group) releaseAll(s *Session) {
 // and so before the STARTDT con of s is written: nothing goes out on it after
 // that. A connection that is stopping sends nothing new and may finish that.
 func (g *group) started(s *Session) {
+	if !g.eligible(s) {
+		// Not before its association is bound: see bound.
+		g.srv.log.Debug("event queue not handed to a session that is not bound to its association",
+			"group", g.name, "session", s.id)
+		return
+	}
 	g.mu.Lock()
 	prev := g.active
 	if prev != nil && prev != s {
@@ -275,6 +289,23 @@ func (g *group) started(s *Session) {
 	// Not under mu: the logger is the application's.
 	if prev != nil && prev != s {
 		g.srv.log.Info("redundancy group switched over", "group", g.name, "session", s.id, "previous", prev.id)
+	}
+}
+
+// eligible reports whether s may be the active connection: in the default
+// group with security, only once its session is bound to its association.
+// A declared group switches on STARTDT (clause 10 of IEC 60870-5-104),
+// whatever the state of the session's security.
+func (g *group) eligible(s *Session) bool {
+	return g.declared || s.sec == nil || s.sec.endpoint() != nil
+}
+
+// bound is called, on the link's goroutine, when the session s of the
+// default group is bound to its association: started now, it becomes the
+// active connection, as it would have at its STARTDT.
+func (g *group) bound(s *Session) {
+	if !g.declared && s.transferring() {
+		g.started(s)
 	}
 }
 
@@ -305,7 +336,7 @@ func (g *group) handOver(s *Session) {
 	g.active = nil
 	// Another connection of the group may have data transfer started.
 	for _, other := range g.srv.Sessions() {
-		if other != s && other.group == g && other.transferring() {
+		if other != s && other.group == g && other.transferring() && g.eligible(other) {
 			g.active = other
 			break
 		}
@@ -317,7 +348,7 @@ func (g *group) handOver(s *Session) {
 func (g *group) next() (*queued, *Session) {
 	for {
 		g.mu.Lock()
-		if s := g.active; s != nil && s.transferring() {
+		if s := g.active; s != nil && s.transferring() && g.eligible(s) {
 			for _, q := range g.queue {
 				if q.owner == nil {
 					q.owner = s
@@ -395,6 +426,9 @@ func (g *group) pending() int {
 //     controlling station may see an event twice across a switchover but
 //     does not miss one;
 //   - when the queue is full ([WithEventQueue]) the oldest event is dropped.
+//
+// In the "default" group with [WithSecurity], only a connection bound to
+// its association is given the queue (see [WithRedundancyGroups]).
 //
 // Enqueue never blocks. Compare [Server.Broadcast], which sends immediately
 // to every started session and buffers nothing.

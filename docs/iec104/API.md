@@ -412,6 +412,7 @@ var ErrServerClosed error
 | `WithEventQueue(int)` | 1024 | Events buffered per redundancy group; the oldest is dropped when full |
 | `WithMaxSessions(int)` | unlimited | Close connections beyond the limit on accept; connections without a session yet (accept filter, TLS handshake) count from accept; reported in batches as `RejectSessionLimit` |
 | `WithMaxPendingConnections(int)` | `DefaultMaxPendingConnections` (64) | Connections accepted but without a session yet (accept filter, group, TLS handshake, certificate policy); counted on accept, before the accept filter; beyond it a connection is closed at once and reported in batches as `RejectAdmissionLimit`; `Close` closes them and does not wait for the filter |
+| `WithMaxPendingPerAddress(int)` | one eighth of the smaller of the pending and session bounds, at least 1 (8 of the default 64) | The share of one source among the connections without a session: one IPv4 address, or one IPv6 /64 prefix (its addresses share one budget); beyond it a connection is closed at once and reported in batches as `RejectAddressLimit`, while other sources are admitted; a remote address that is not an IP address has no share |
 | `WithAccept(func(net.Addr) bool)` | all | Filter connections by address before any exchange; asked once per connection; panic or `runtime.Goexit` rejects |
 | `WithAuthorizer(func(ctx, server.Request) error)` | none | Decision point for every ASDU before the `Handler` (after the IEC 62351-5 roles and `WithCommonAddrs`). nil allows; an error refuses with a negative confirmation, or as `*server.Refusal{Cause, Silent}` selects; a panic refuses that ASDU; a nil returned after the session ended refuses (`iec104.ErrDecisionEnded`). `Request{Session, Seq, ASDU}`, `ASDU` a copy. See [SECURITY.md](../../SECURITY.md#decision-points-sec-r02) |
 | `WithObserver(server.Observer{Connection, Request})` | none | Typed facts: `ConnectionEvent` (rejected with a `RejectReason`, opened, closed; keyed by `SessionID`) and `RequestEvent` (the `Outcome` of every ASDU, keyed by `SessionID` and `Seq`), on the goroutine named in [OBSERVABILITY.md](../../OBSERVABILITY.md#security-relevant-facts); a panic changes nothing |
@@ -816,7 +817,7 @@ type Config struct {
 	Roles                []AccessRole  // controlled: roles of the controlling station; nil: no access control
 	Reports              map[Stat]StatisticReport // controlled: statistics reported in M_IT_TB_1 (TS 5.4.2.3, 9.7)
 	OnEvent              func(Event)   // security events; must not block
-	Rand                 io.Reader     // nil: crypto/rand; a configured one is read off the lock into a pool, fails closed (ErrRandomSource)
+	Rand                 io.Reader     // nil: crypto/rand; a configured one is read off the lock into a pool, fails closed (ErrRandomSource); only for the connection that carries the association: an unauthenticated one uses crypto/rand
 }
 
 type Settings struct {

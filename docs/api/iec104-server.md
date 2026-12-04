@@ -89,8 +89,8 @@ type ConnectionEvent struct {
 	// connection and is not a metric label.
 	SessionID uint64
 	// Remote is the network address of the controlling station; nil for
-	// [RejectAdmissionLimit] and [RejectSessionLimit], which report many
-	// connections at once.
+	// [RejectAdmissionLimit], [RejectAddressLimit] and
+	// [RejectSessionLimit], which report many connections at once.
 	Remote net.Addr
 	// Group is the redundancy group, empty when none was chosen.
 	Group string
@@ -465,7 +465,17 @@ WithLogger sets the logger. Nil, the default, disables logging. A call of the lo
 func WithMaxPendingConnections(n int) Option
 ```
 
-WithMaxPendingConnections limits the number of accepted connections that have no session yet: in the filter of [WithAccept](#func-withaccept), the choice of the redundancy group, the TLS handshake ([WithTLS](#func-withtls)) or the certificate policy ([WithTLSCertPolicy](#func-withtlscertpolicy)). A connection is counted as it is accepted, before any of these runs, and its count is released when the goroutine that serves it until its session exists has ended, also when [Server.Close](#func-server-close) closed the connection meanwhile. A connection accepted while n are counted is closed at once, before any application code runs for it, and so is one that [WithMaxSessions](#func-withmaxsessions) would exceed with the counted ones; those are reported together, as one ConnectionRejected per batch with RejectAdmissionLimit or RejectSessionLimit, from a goroutine of their own. Zero means DefaultMaxPendingConnections.
+WithMaxPendingConnections limits the number of accepted connections that have no session yet: in the filter of [WithAccept](#func-withaccept), the choice of the redundancy group, the TLS handshake ([WithTLS](#func-withtls)) or the certificate policy ([WithTLSCertPolicy](#func-withtlscertpolicy)). A connection is counted as it is accepted, before any of these runs, and its count is released when the goroutine that serves it until its session exists has ended, also when [Server.Close](#func-server-close) closed the connection meanwhile. A connection accepted while n are counted is closed at once, before any application code runs for it, and so is one that [WithMaxSessions](#func-withmaxsessions) would exceed with the counted ones; those are reported together, as one ConnectionRejected per batch with RejectAdmissionLimit or RejectSessionLimit, from a goroutine of their own. Zero means DefaultMaxPendingConnections. No single source takes all of them: see [WithMaxPendingPerAddress](#func-withmaxpendingperaddress).
+
+#### func WithMaxPendingPerAddress
+
+```go
+func WithMaxPendingPerAddress(n int) Option
+```
+
+WithMaxPendingPerAddress limits the share of one source among the connections that have no session yet ([WithMaxPendingConnections](#func-withmaxpendingconnections)), so that the connections of one controlling station, in a slow accept filter or TLS handshake, leave places for the others. A source is one IPv4 address (also when mapped into IPv6), or the /64 prefix of an IPv6 address, which one host commonly holds whole: the addresses of one /64 share one budget. A connection accepted while its source has n counted is closed at once, before any application code runs for it, and reported in batches as RejectAddressLimit; connections from other sources are still admitted. A connection whose remote address is not an IP address (a listener of another network) has no source and counts against the other bounds only.
+
+Zero, the default, means one eighth of the smaller of [WithMaxPendingConnections](#func-withmaxpendingconnections) and [WithMaxSessions](#func-withmaxsessions) (when set), at least one: 8 of the default 64, so that it takes 8 sources to fill the bound. A station that has several controlling stations behind one address (a NAT gateway, for one) that connect at the same moment raises it. A value at or above the bound shares nothing: one source may then take every place.
 
 #### func WithMaxSessions
 
@@ -507,7 +517,7 @@ func WithRedundancyGroups(groups ...RedundancyGroup) Option
 
 WithRedundancyGroups declares the redundancy groups of the station. A connection belongs to the first group that allows its address; one that no group allows is closed before any protocol exchange.
 
-Without this option there is one group, "default", for every client. It is only a queue: its connections are independent sessions, each with its own STARTDT and STOPDT, and none is closed because another one started.
+Without this option there is one group, "default", for every client. It is only a queue: its connections are independent sessions, each with its own STARTDT and STOPDT, and none is closed because another one started. Its queue ([Server.Enqueue](#func-server-enqueue)) goes to the connection that started data transfer last. With [WithSecurity](#func-withsecurity) that is the last one to start among those whose association is bound (a message of the controlling station authenticated on it): a connection that has not authenticated takes the queue from no other, and is given it once it is bound while started. Without WithSecurity any admitted connection's STARTDT takes the queue; one declared group per controlling station, with Allow lists, gives each its own (see SECURITY.md).
 
 #### func WithSecurity
 
@@ -519,13 +529,13 @@ WithSecurity applies the application-layer security of IEC 62351-5 (IEC TS 60870
 
 The station keeps one association per controlling station, which names itself by the AIM in every security message. newEndpoint makes the association when a controlling station is first heard in a redundancy group ("default" without [WithRedundancyGroups](#func-withredundancygroups)); it must return an endpoint with the role sec.Controlled, or an error to refuse that AIM. Give each AIM a sec.Trust that accepts only that station's certificate (sec.Trust.Subjects or a pinned certificate), and the sec.Config.Roles it may exercise. The connections of one controlling station in a group (a client redundancy group) share its association, carried by the one with data transfer started; other controlling stations have their own.
 
-A connection is bound to the association its first security message names once a message on it is authenticated for that association: a Station Association or Session Key Change that completes, or Secure Data under the current session keys. Until then the station answers the key management on that connection, runs it apart from the association, and sends nothing else: the connection that carries the association keeps it, and what the other connection sends changes nothing of it. Bound, the connection takes the association over. An association that no message has authenticated is kept only while a connection waits for it; newEndpoint makes it again when that station is heard next.
+A connection is bound to the association its first security message names once a message on it is authenticated for that association: a Station Association or Session Key Change that completes, or Secure Data under the current session keys. Until then the station answers the key management on that connection, runs it apart from the association, and sends nothing else: the connection that carries the association keeps it, and what the other connection sends changes nothing of it. In the "default" group a connection that is not bound does not take the event queue of [Server.Enqueue](#func-server-enqueue) with its STARTDT either: it is given the queue once it is bound while data transfer is started. (A declared redundancy group switches on STARTDT, see [WithRedundancyGroups](#func-withredundancygroups).) Bound, the connection takes the association over. An association that no message has authenticated is kept only while a connection waits for it; newEndpoint makes it again when that station is heard next.
 
 With security, an ASDU that is not protected is discarded, the [Handler](#type-handler) sees only the verified application data, and what the station sends waits until the controlling station has established a session. A request that the roles of the association do not permit is answered with a negative confirmation with cause [asdu.CauseNotAuthorized](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#CauseNotAuthorized) before it reaches the Handler. Security can be combined with [WithTLS](#func-withtls).
 
 An association tells its sec.Config.OnEvent of security events on the goroutine of the session that drives it. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing. One that ends its goroutine (runtime.Goexit) ends that session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited); the server goes on serving the others. The factory is given the group and the AIM, so an OnEvent made in it can key the events of its association.
 
-newEndpoint is called on a goroutine of its own, never under a lock of the server and never on a connection's goroutines, one call at a time per AIM and at most 8 calls at once per redundancy group; a message that names another AIM while 8 calls run is discarded. A connection waits for the call of its AIM at most for the link parameter t2 and only until it closes; then that message is discarded and the connection goes on. A call still running after t2 is abandoned: until it returns, a message that names its AIM is discarded at once, and the call keeps its place among the 8. What a call returns after every connection waiting for it has stopped waiting is discarded, and the AIM is made again when that station is heard next. Server.Close does not wait for newEndpoint. A newEndpoint that panics or ends its goroutine ends the sessions waiting for it. newEndpoint may call the server, Server.Close included.
+newEndpoint is called on a goroutine of its own, never under a lock of the server and never on a connection's goroutines, one call at a time per AIM and at most 8 calls at once per redundancy group, of which the connections of one source (one IPv4 address, or one IPv6 /64 prefix) start at most one, abandoned calls included, until it returns; a message that names another AIM while 8 calls run, or while a call its source started runs, is discarded. A connection waits for the call of its AIM at most for the link parameter t2 and only until it closes; then that message is discarded and the connection goes on. A call still running after t2 is abandoned: until it returns, a message that names its AIM is discarded at once, and the call keeps its place among the 8. What a call returns after every connection waiting for it has stopped waiting is discarded, and the AIM is made again when that station is heard next. Server.Close does not wait for newEndpoint. A newEndpoint that panics or ends its goroutine ends the sessions waiting for it. newEndpoint may call the server, Server.Close included.
 
 #### func WithStateHandler
 
@@ -687,6 +697,12 @@ const (
 	// every connection closed for it since the last one; Err says how
 	// many, and Remote is nil.
 	RejectAdmissionLimit
+	// RejectAddressLimit: connections were closed as they were accepted
+	// because their source (one IPv4 address, or one IPv6 /64 prefix)
+	// held its share of [WithMaxPendingPerAddress]. One event reports
+	// every connection closed for it since the last one; Err says how
+	// many, and Remote is nil.
+	RejectAddressLimit
 )
 ```
 
@@ -771,12 +787,15 @@ type Server struct {
 	// counted in Serve before its goroutine starts (accept filter, group,
 	// TLS handshake, certificate policy) and released when that goroutine
 	// ends, also after Close, which closes these connections but does not
-	// wait for their goroutines.
+	// wait for their goroutines. Each has its source (sourceOf), not
+	// valid when it has none; pendingBy counts them by source, for
+	// WithMaxPendingPerAddress.
 
-	// refusedPending and refusedSessions count the connections closed at
-	// the admission bound (WithMaxPendingConnections, WithMaxSessions)
-	// since the last report; reporting is set while the goroutine that
-	// reports them runs (one at most).
+	// refusedPending, refusedAddress and refusedSessions count the
+	// connections closed at the admission bound (WithMaxPendingConnections,
+	// WithMaxPendingPerAddress, WithMaxSessions) since the last report;
+	// reporting is set while the goroutine that reports them runs (one at
+	// most).
 
 	// watching holds the goroutines of the certificate policy
 	// (WithTLSCertPolicy), which Close waits for, unless it is called on
@@ -859,6 +878,8 @@ Enqueue queues an event (spontaneous or periodic data) for every redundancy grou
   - while no connection of a group is started, events wait in the queue;
   - when the active connection is lost or stopped before it acknowledged an event, the event is sent again on the next active connection, so a controlling station may see an event twice across a switchover but does not miss one;
   - when the queue is full ([WithEventQueue](#func-witheventqueue)) the oldest event is dropped.
+
+In the "default" group with [WithSecurity](#func-withsecurity), only a connection bound to its association is given the queue (see [WithRedundancyGroups](#func-withredundancygroups)).
 
 Enqueue never blocks. Compare [Server.Broadcast](#func-server-broadcast), which sends immediately to every started session and buffers nothing.
 

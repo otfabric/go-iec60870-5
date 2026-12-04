@@ -471,7 +471,11 @@ type Config struct {
 	// message that needs it is discarded with [ErrRandomSource] and the
 	// remote station repeats it, or the procedure that needs it fails and
 	// is tried again later. The Endpoint never uses crypto/rand in place
-	// of a configured Rand.
+	// of a configured Rand for the connection that carries the
+	// association. A connection of a shared association that has not
+	// authenticated yet (see [Endpoint.Attach]) does not draw on Rand:
+	// its challenge data comes from crypto/rand, and what it receives
+	// neither reads Rand nor waits for it.
 	Rand io.Reader
 }
 ```

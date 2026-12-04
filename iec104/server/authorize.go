@@ -201,6 +201,12 @@ const (
 	// every connection closed for it since the last one; Err says how
 	// many, and Remote is nil.
 	RejectAdmissionLimit
+	// RejectAddressLimit: connections were closed as they were accepted
+	// because their source (one IPv4 address, or one IPv6 /64 prefix)
+	// held its share of [WithMaxPendingPerAddress]. One event reports
+	// every connection closed for it since the last one; Err says how
+	// many, and Remote is nil.
+	RejectAddressLimit
 )
 
 // String returns the name of the reason.
@@ -222,6 +228,8 @@ func (r RejectReason) String() string {
 		return "TLS certificate"
 	case RejectAdmissionLimit:
 		return "admission limit"
+	case RejectAddressLimit:
+		return "address admission limit"
 	case 0:
 		return "none"
 	}
@@ -236,8 +244,8 @@ type ConnectionEvent struct {
 	// connection and is not a metric label.
 	SessionID uint64
 	// Remote is the network address of the controlling station; nil for
-	// [RejectAdmissionLimit] and [RejectSessionLimit], which report many
-	// connections at once.
+	// [RejectAdmissionLimit], [RejectAddressLimit] and
+	// [RejectSessionLimit], which report many connections at once.
 	Remote net.Addr
 	// Group is the redundancy group, empty when none was chosen.
 	Group string

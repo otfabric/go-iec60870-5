@@ -3,6 +3,54 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.14.0
+
+IEC 104 controlled station (`iec104/server`).
+
+- **One source takes at most its share of the connections without a
+  session.** A source is one IPv4 address, or one IPv6 /64 prefix. By
+  default its share is one eighth of the smaller of
+  `WithMaxPendingConnections` and `WithMaxSessions`, at least one: 8 of
+  the default 64, and 1 for a bound below 16. A connection beyond it is closed as it is
+  accepted and reported in a batch as the new `RejectAddressLimit`
+  (logged as `connections rejected` with `reason` `address admission
+  limit reached`). A station that has several controlling stations
+  behind one address (a NAT gateway) which connect at the same moment,
+  or whose controlling stations hold several connections in the TLS
+  handshake at once, sets `WithMaxPendingPerAddress`. An
+  `Observer.Connection` that switches over `RejectReason` handles the new
+  value.
+- **One source starts at most one call of the `WithSecurity` endpoint
+  factory at a time.** While a call that a connection of one IPv4
+  address or IPv6 /64 started runs (abandoned or not), a message from that
+  source naming another AIM nobody has associated is discarded, logged as
+  `no association for the controlling station` with an error saying too
+  many calls run for this address. Controlling stations behind one
+  address (a NAT gateway) that are first heard at the same moment are
+  made their associations one after another: the later ones repeat their
+  message, as for a factory call that did not return in time.
+- **With `WithSecurity` and without `WithRedundancyGroups`, a STARTDT
+  alone no longer takes the event queue.** The queue of `Server.Enqueue`
+  goes to the connection that started last among those bound to their
+  association; a connection gets it when it is bound while started. A
+  controlling station that sends STARTDT and then authenticates gets the
+  queue as before, once its first security procedure completes, so events
+  queued meanwhile wait until then. Declared redundancy groups and
+  stations without security are unchanged.
+
+IEC 62351-5 (`sec`).
+
+- **A connection that has not authenticated does not use `Config.Rand`.**
+  The random data of the answers it gets (Association Response, Session
+  Response) comes from `crypto/rand`, and what it sends neither reads
+  `Config.Rand` nor waits for it. `Config.Rand` serves the connection that
+  carries the association, and its first read starts when a connection is
+  bound or attached, not when an unbound one sends a key management
+  message. An application that relied on every random octet of a
+  controlled station coming from `Config.Rand` (a deterministic source in
+  a test, say) gets that only on the connection that carries the
+  association. Without `Config.Rand` nothing changes.
+
 ## v0.13.0
 
 IEC 62351-5 (`sec`).

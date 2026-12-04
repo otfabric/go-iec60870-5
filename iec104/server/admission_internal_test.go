@@ -113,7 +113,10 @@ func TestC5AdmissionBoundBeforeTheAcceptFilter(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			check := leakcheck.Check(t)
-			r := newAdmissionRig(t, tc.opt)
+			// Every connection comes from 127.0.0.1: its share is the
+			// whole bound here (admission_share_internal_test.go tests
+			// the share).
+			r := newAdmissionRig(t, tc.opt, WithMaxPendingPerAddress(2))
 			held := []net.Conn{r.dial(t), r.dial(t)}
 			<-r.entered
 			<-r.entered
@@ -183,7 +186,7 @@ func TestC1AdmissionSessionsBeyondABlockedFilter(t *testing.T) {
 	var once atomic.Bool
 	entered := make(chan struct{}, 1)
 	srv, err := New(nil, WithParams(testutil.Params()), WithLogger(iec60870.NopLogger()),
-		WithMaxPendingConnections(2),
+		WithMaxPendingConnections(2), WithMaxPendingPerAddress(2),
 		WithAccept(func(net.Addr) bool {
 			if once.CompareAndSwap(false, true) {
 				entered <- struct{}{}

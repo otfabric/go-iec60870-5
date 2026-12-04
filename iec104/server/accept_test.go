@@ -152,7 +152,9 @@ func TestTLSHandshakesCountAgainstTheSessionLimit(t *testing.T) {
 				}
 				ln := newStubListener(steps...)
 				srv, err := server.New(nil, server.WithParams(testutil.Params()), server.WithTLS(serverTLS),
-					server.WithMaxSessions(limit), server.WithLogger(iec60870.NopLogger()))
+					// Every connection comes from 127.0.0.1: no share.
+					server.WithMaxSessions(limit), server.WithMaxPendingPerAddress(limit),
+					server.WithLogger(iec60870.NopLogger()))
 				if err != nil {
 					t.Fatal(err)
 				}

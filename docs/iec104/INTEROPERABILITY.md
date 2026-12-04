@@ -378,7 +378,12 @@ is how this library keeps it at one; it is not taken from the text of clause 10.
   started the one that is not active still gets answers, and queued events when
   the active one stops. `Server.Enqueue` delivers events to
   the active connection of every group, buffers them while there is none
-  and repeats what was not acknowledged after a switchover.
+  and repeats what was not acknowledged after a switchover. With
+  `WithSecurity`, the `default` group's active connection is the one that
+  started last among those bound to their association: a STARTDT on a
+  connection that has not authenticated takes the queue from none, and
+  the connection gets it once it is bound while started. A declared group
+  switches on STARTDT as described above, with or without security.
 - **Client**: `client.Group` manages a redundancy group: every connection
   established, exactly one started, the standbys supervised by test frames,
   automatic failover when the active one is lost and manual `Switchover`.

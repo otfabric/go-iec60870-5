@@ -32,6 +32,17 @@ import (
 // random data to start fails and is retried later. The Endpoint never
 // falls back to crypto/rand for a configured Rand.
 //
+// Only the association's own connection draws on Config.Rand: a fill
+// starts only for a call on the connection that carries the association
+// (Up, Attach, Tick, Receive, and receiveAs for that connection). A
+// connection that has not authenticated (a candidate, bind.go) takes its
+// challenge data from crypto/rand, neither from the pool nor from a fill,
+// so that unauthenticated connections never read Config.Rand, never
+// start or wait for a fill, and never take what the association's own
+// connection needs. An Endpoint that no connection carries yet (one a
+// factory made for an AIM no message has authenticated) therefore starts
+// no fill for what its candidates receive.
+//
 // Without Config.Rand the Endpoint reads crypto/rand directly, which
 // neither blocks nor fails (crypto/rand.Read, Go 1.24 and later).
 
@@ -64,35 +75,26 @@ type randFill struct {
 	finished, abandoned bool
 }
 
-// randRoot is the Endpoint that keeps the pool: a candidate (bind.go) uses
-// its parent's.
-func (e *Endpoint) randRoot() *Endpoint {
-	if e.parent != nil {
-		return e.parent
-	}
-	return e
-}
-
 // random returns n octets of random data, or ErrRandomSource when a
-// configured Config.Rand has not provided them. The caller holds e.mu (the
-// parent's, for a candidate).
+// configured Config.Rand has not provided them. A candidate (bind.go)
+// takes them from crypto/rand. The caller holds e.mu (the parent's, for a
+// candidate).
 func (e *Endpoint) random(n int) ([]byte, error) {
-	r := e.randRoot()
-	if r.cfg.Rand == nil {
+	if e.cfg.Rand == nil || e.parent != nil {
 		b := make([]byte, n)
 		// crypto/rand.Read never returns an error (Go 1.24 and later): it
 		// ends the program if the operating system fails it.
 		_, _ = rand.Read(b)
 		return b, nil
 	}
-	if len(r.pool) < n {
-		return nil, fmt.Errorf("%w: %d octets wanted, %d available", ErrRandomSource, n, len(r.pool))
+	if len(e.pool) < n {
+		return nil, fmt.Errorf("%w: %d octets wanted, %d available", ErrRandomSource, n, len(e.pool))
 	}
 	b := make([]byte, n)
-	copy(b, r.pool[:n])
-	clear(r.pool[:n])
-	r.pool = r.pool[n:]
-	r.poolLen.Store(int32(len(r.pool)))
+	copy(b, e.pool[:n])
+	clear(e.pool[:n])
+	e.pool = e.pool[n:]
+	e.poolLen.Store(int32(len(e.pool)))
 	return b, nil
 }
 
@@ -103,11 +105,22 @@ func (e *Endpoint) randomFailed(err error) ([]byte, error) {
 	return nil, err
 }
 
-// startFill starts a fill when the pool is low, no fill runs and the last
+// startFill is fill for an association that a connection carries (e.up),
+// called as a call releases the lock: an Endpoint that no connection
+// carries yet starts no fill for what its candidates receive. The caller
+// holds e.mu.
+func (e *Endpoint) startFill() *randFill {
+	if !e.up {
+		return nil
+	}
+	return e.fill()
+}
+
+// fill starts a fill when the pool is low, no fill runs and the last
 // failure is long enough ago, and returns the fill that runs, nil when
 // none does or the one that runs has passed its bound. The caller holds
 // e.mu.
-func (e *Endpoint) startFill() *randFill {
+func (e *Endpoint) fill() *randFill {
 	if e.cfg.Rand == nil || e.parent != nil {
 		return nil
 	}
@@ -170,15 +183,15 @@ func (e *Endpoint) runFill(f *randFill) {
 // prepareRandom waits, before the caller takes e.mu, for random data a
 // call may need: while the pool is low it starts a fill and waits for the
 // fill that runs until that fill's bound. It never waits for a fill past
-// its bound, and does nothing without a configured Config.Rand.
+// its bound, and does nothing without a configured Config.Rand. Only
+// calls for the connection that carries the association call it.
 func (e *Endpoint) prepareRandom() {
-	r := e.randRoot()
-	if r.cfg.Rand == nil || r.poolLen.Load() >= randLow {
+	if e.cfg.Rand == nil || e.poolLen.Load() >= randLow {
 		return
 	}
-	r.mu.Lock()
-	f := r.startFill()
-	r.mu.Unlock()
+	e.mu.Lock()
+	f := e.fill()
+	e.mu.Unlock()
 	if f == nil {
 		return
 	}
@@ -186,12 +199,12 @@ func (e *Endpoint) prepareRandom() {
 	select {
 	case <-f.done:
 	case <-t.C:
-		r.mu.Lock()
+		e.mu.Lock()
 		if !f.finished && !f.abandoned {
 			f.abandoned = true
-			r.randAbandoned++
+			e.randAbandoned++
 		}
-		r.mu.Unlock()
+		e.mu.Unlock()
 	}
 	t.Stop()
 }

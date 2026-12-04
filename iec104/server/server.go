@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -64,14 +65,18 @@ type Server struct {
 	// counted in Serve before its goroutine starts (accept filter, group,
 	// TLS handshake, certificate policy) and released when that goroutine
 	// ends, also after Close, which closes these connections but does not
-	// wait for their goroutines.
-	admitting map[net.Conn]struct{}
-	// refusedPending and refusedSessions count the connections closed at
-	// the admission bound (WithMaxPendingConnections, WithMaxSessions)
-	// since the last report; reporting is set while the goroutine that
-	// reports them runs (one at most).
-	refusedPending, refusedSessions int
-	reporting                       bool
+	// wait for their goroutines. Each has its source (sourceOf), not
+	// valid when it has none; pendingBy counts them by source, for
+	// WithMaxPendingPerAddress.
+	admitting map[net.Conn]netip.Prefix
+	pendingBy map[netip.Prefix]int
+	// refusedPending, refusedAddress and refusedSessions count the
+	// connections closed at the admission bound (WithMaxPendingConnections,
+	// WithMaxPendingPerAddress, WithMaxSessions) since the last report;
+	// reporting is set while the goroutine that reports them runs (one at
+	// most).
+	refusedPending, refusedAddress, refusedSessions int
+	reporting                                       bool
 	// watching holds the goroutines of the certificate policy
 	// (WithTLSCertPolicy), which Close waits for, unless it is called on
 	// one of them; one is added only under mu while the server is not
@@ -118,6 +123,12 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	if o.maxPending == 0 {
 		o.maxPending = DefaultMaxPendingConnections
 	}
+	if o.maxPerAddr < 0 {
+		return nil, fmt.Errorf("%w: max pending connections per address %d, want >= 0", iec104.ErrInvalidOption, o.maxPerAddr)
+	}
+	if o.maxPerAddr == 0 {
+		o.maxPerAddr = defaultPerAddress(o.maxPending, o.maxSessions)
+	}
 	if h == nil {
 		h = NewMux()
 	}
@@ -128,7 +139,8 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		listeners: make(map[net.Listener]struct{}),
 		sessions:  make(map[*Session]struct{}),
 		live:      make(map[*Session]struct{}),
-		admitting: make(map[net.Conn]struct{}),
+		admitting: make(map[net.Conn]netip.Prefix),
+		pendingBy: make(map[netip.Prefix]int),
 		watching:  make(map[uint64]struct{}),
 		done:      make(chan struct{}),
 	}
@@ -229,38 +241,65 @@ func (s *Server) Serve(ln net.Listener) error {
 
 // admit counts an accepted connection before any application code runs
 // for it, or closes it at once: after Close, or at the admission bound
-// (WithMaxPendingConnections, and WithMaxSessions with the sessions). A
+// (WithMaxPendingConnections; WithMaxSessions with the sessions; and the
+// share of its source, WithMaxPendingPerAddress, checked in that order). A
 // connection closed at the bound is reported later, in a batch, by one
 // goroutine, so that the accept loop runs no application code.
 func (s *Server) admit(conn net.Conn) bool {
+	src, hasSource := sourceOf(conn.RemoteAddr())
 	s.mu.Lock()
 	closed := s.closed
-	pendingFull := !closed && len(s.admitting) >= s.opts.maxPending
-	sessionsFull := !closed && !pendingFull &&
-		s.opts.maxSessions > 0 && len(s.sessions)+len(s.admitting) >= s.opts.maxSessions
+	full := true
 	switch {
-	case pendingFull:
+	case closed:
+		full = false
+	case len(s.admitting) >= s.opts.maxPending:
 		s.refusedPending++
-	case sessionsFull:
+	case s.opts.maxSessions > 0 && len(s.sessions)+len(s.admitting) >= s.opts.maxSessions:
 		s.refusedSessions++
-	case !closed:
-		s.admitting[conn] = struct{}{}
+	case hasSource && s.pendingBy[src] >= s.opts.maxPerAddr:
+		s.refusedAddress++
+	default:
+		full = false
+		s.admitting[conn] = src
+		if hasSource {
+			s.pendingBy[src]++
+		}
 	}
-	if (pendingFull || sessionsFull) && !s.reporting {
+	if full && !s.reporting {
 		s.reporting = true
 		go s.reportRefused()
 	}
 	s.mu.Unlock()
-	if closed || pendingFull || sessionsFull {
+	if closed || full {
 		_ = conn.Close()
 		return false
 	}
 	return true
 }
 
+// unadmitLocked releases the admission count of conn, and that of its
+// source, once; s.mu is held.
+func (s *Server) unadmitLocked(conn net.Conn) {
+	src, ok := s.admitting[conn]
+	if !ok {
+		return
+	}
+	delete(s.admitting, conn)
+	if src.IsValid() {
+		if s.pendingBy[src]--; s.pendingBy[src] == 0 {
+			delete(s.pendingBy, src)
+		}
+	}
+}
+
 // errAdmissionLimit is why connections are closed at the bound of
 // [WithMaxPendingConnections].
 var errAdmissionLimit = errors.New("admission limit reached")
+
+// errAddressLimit is why connections are closed at the share of their
+// source, [WithMaxPendingPerAddress].
+var errAddressLimit = errors.New("address admission limit reached")
 
 // reportRefused logs and observes the connections closed at the admission
 // bound, one event per reason for as many as there were since the last
@@ -268,9 +307,9 @@ var errAdmissionLimit = errors.New("admission limit reached")
 func (s *Server) reportRefused() {
 	for {
 		s.mu.Lock()
-		pending, sessions := s.refusedPending, s.refusedSessions
-		s.refusedPending, s.refusedSessions = 0, 0
-		if pending == 0 && sessions == 0 {
+		pending, address, sessions := s.refusedPending, s.refusedAddress, s.refusedSessions
+		s.refusedPending, s.refusedAddress, s.refusedSessions = 0, 0, 0
+		if pending == 0 && address == 0 && sessions == 0 {
 			s.reporting = false
 			s.mu.Unlock()
 			return
@@ -283,6 +322,13 @@ func (s *Server) reportRefused() {
 			s.log.Warn("connections rejected", "reason", "admission limit reached", "count", pending,
 				"limit", s.opts.maxPending)
 			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAdmissionLimit, Err: err})
+		}
+		if address > 0 {
+			err := fmt.Errorf("%w: %d connections closed (limit %d per address)",
+				errAddressLimit, address, s.opts.maxPerAddr)
+			s.log.Warn("connections rejected", "reason", "address admission limit reached", "count", address,
+				"limit", s.opts.maxPerAddr)
+			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAddressLimit, Err: err})
 		}
 		if sessions > 0 {
 			err := fmt.Errorf("%w: %d connections closed (%d sessions, %d pending; limit %d)",
@@ -298,7 +344,7 @@ func (s *Server) reportRefused() {
 // it was rejected, or the goroutine that admitted it ended.
 func (s *Server) admitted(conn net.Conn) {
 	s.mu.Lock()
-	delete(s.admitting, conn)
+	s.unadmitLocked(conn)
 	s.mu.Unlock()
 }
 
@@ -382,7 +428,7 @@ func (s *Server) accept(conn net.Conn) {
 	// The session limit needs no check here: admit counted this
 	// connection within it, and it moves from admitting to sessions.
 	sess := newSession(s, conn, grp)
-	delete(s.admitting, raw)
+	s.unadmitLocked(raw)
 	s.sessions[sess] = struct{}{}
 	s.live[sess] = struct{}{}
 	watch := s.opts.tlsPolicy != nil

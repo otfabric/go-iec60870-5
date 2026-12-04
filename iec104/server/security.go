@@ -5,6 +5,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,7 +28,8 @@ import (
 // goroutine of its own, never under mu and never on a link's goroutine. A
 // placeholder (making) marks the AIM while it runs, so that one call at a
 // time makes the association of an AIM; at most factoryBudget calls run at
-// once in a group. A connection waits for the call within bound and until
+// once in a group, and at most factoryPerSource of them for AIMs that
+// connections of one source (sourceOf) named first. A connection waits for the call within bound and until
 // its link begins closing; a call still running past bound is abandoned:
 // it keeps its placeholder and its unit of the budget, counted in
 // abandoned, until it returns, and what it returns then is discarded.
@@ -43,6 +45,9 @@ type associations struct {
 	byAIM   map[uint16]*sec.Endpoint // authenticated
 	pending map[uint16]*pendingAssoc // made, nothing authenticated yet
 	making  map[uint16]*making       // the factory runs for these
+	// makingBy counts the placeholders in making by the source of the
+	// connection that named the AIM first, until the call returns.
+	makingBy map[netip.Prefix]int
 	// abandoned counts the factory calls still running that no
 	// connection waits for any more; discarded counts the results of
 	// factory calls that nobody waited for when they returned.
@@ -54,6 +59,14 @@ type associations struct {
 // that names another AIM while the budget is used up is refused at once.
 const factoryBudget = 8
 
+// factoryPerSource bounds the calls of factoryBudget that the connections
+// of one source (one IPv4 address, or one IPv6 /64 prefix) start, abandoned
+// ones included, so that it takes 8 sources to use up the budget. A
+// connection whose source has its share running is refused at once when
+// it names an AIM that needs a call; one whose address is not an IP
+// address has no share.
+const factoryPerSource = factoryBudget / 8
+
 // pendingAssoc is an association no message has authenticated yet, and
 // how many connections wait for one.
 type pendingAssoc struct {
@@ -63,6 +76,7 @@ type pendingAssoc struct {
 
 // making is the placeholder of an AIM while the factory runs for it.
 type making struct {
+	source   netip.Prefix  // of the connection that named the AIM first; may be invalid
 	done     chan struct{} // closed when the factory has returned
 	deadline time.Time     // the connections wait until then at most
 	refs     int           // connections that wait for it
@@ -82,6 +96,10 @@ var (
 	// errFactoryBusy is why a message is discarded that names an AIM while
 	// the group's factory budget is used up.
 	errFactoryBusy = errors.New("security endpoint factory: too many calls running")
+	// errFactoryShare is why a message is discarded that names an AIM
+	// while the calls started for its connection's source use up its share
+	// of the budget.
+	errFactoryShare = errors.New("security endpoint factory: too many calls running for this address")
 	// errLinkClosing is why a connection stopped waiting for the factory:
 	// its link began closing.
 	errLinkClosing = fmt.Errorf("%w: waiting for the security endpoint factory", iec104.ErrClosed)
@@ -94,8 +112,9 @@ var (
 // acquire waits for it until its placeholder's deadline or until closing
 // is closed, whichever comes first, and installs nothing itself. A factory
 // that does not return normally is logged to log and reported as
-// errFactory.
-func (a *associations) acquire(aim uint16, log *logx.Logger, closing <-chan struct{}) (ep *sec.Endpoint, pending bool, err error) {
+// errFactory. src is the source of the connection (sourceOf), invalid when
+// it has none: a call it starts counts against its share until it returns.
+func (a *associations) acquire(aim uint16, src netip.Prefix, log *logx.Logger, closing <-chan struct{}) (ep *sec.Endpoint, pending bool, err error) {
 	a.mu.Lock()
 	if ep, ok := a.byAIM[aim]; ok {
 		a.mu.Unlock()
@@ -111,12 +130,21 @@ func (a *associations) acquire(aim uint16, log *logx.Logger, closing <-chan stru
 	case m == nil && len(a.making) >= factoryBudget:
 		a.mu.Unlock()
 		return nil, false, errFactoryBusy
+	case m == nil && src.IsValid() && a.makingBy[src] >= factoryPerSource:
+		a.mu.Unlock()
+		return nil, false, errFactoryShare
 	case m == nil:
-		m = &making{done: make(chan struct{}), deadline: time.Now().Add(a.bound)}
+		m = &making{source: src, done: make(chan struct{}), deadline: time.Now().Add(a.bound)}
 		if a.making == nil {
 			a.making = map[uint16]*making{}
 		}
 		a.making[aim] = m
+		if src.IsValid() {
+			if a.makingBy == nil {
+				a.makingBy = map[netip.Prefix]int{}
+			}
+			a.makingBy[src]++
+		}
 		go a.make(aim, m, log)
 	case m.abandoned:
 		a.mu.Unlock()
@@ -184,6 +212,11 @@ func (a *associations) settle(aim uint16, m *making, ep *sec.Endpoint, err error
 	m.finished, m.err = true, err
 	if a.making[aim] == m {
 		delete(a.making, aim)
+	}
+	if m.source.IsValid() {
+		if a.makingBy[m.source]--; a.makingBy[m.source] == 0 {
+			delete(a.makingBy, m.source)
+		}
 	}
 	wasAbandoned := m.abandoned
 	if wasAbandoned {
@@ -283,6 +316,12 @@ type route struct {
 	// closing returns a channel closed when the session's link begins
 	// closing; nil in tests that have none.
 	closing func() <-chan struct{}
+	// bound, when not nil, is called on the link's goroutine once the
+	// session is bound to its association.
+	bound func()
+	// source is the source of the session's connection (sourceOf), for
+	// the share of factory calls; invalid when it has none.
+	source netip.Prefix
 
 	ep      atomic.Pointer[sec.Endpoint]
 	owner   any // the link, while data transfer is started and ep is nil
@@ -372,7 +411,7 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 		if r.closing != nil {
 			closing = r.closing()
 		}
-		ep, pending, err := r.set.acquire(aim, r.log, closing)
+		ep, pending, err := r.set.acquire(aim, r.source, r.log, closing)
 		if err != nil {
 			if errors.Is(err, errFactory) && r.abort != nil {
 				r.abort()
@@ -402,6 +441,9 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 		r.ep.Store(ep)
 		r.owner = nil
 		r.log.Debug("session bound to the association of the controlling station", "aim", r.candAIM)
+		if r.bound != nil {
+			r.bound()
+		}
 	}
 	return data, out, err
 }

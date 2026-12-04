@@ -65,7 +65,7 @@ func request(t *testing.T, aim uint16) []byte {
 // says that the session got its association: the key management of the
 // association may still refuse the message itself.
 func associated(err error) bool {
-	for _, e := range []error{errFactory, errFactoryTimeout, errFactoryBusy, errLinkClosing, iec104.ErrInvalidOption} {
+	for _, e := range []error{errFactory, errFactoryTimeout, errFactoryBusy, errFactoryShare, errLinkClosing, iec104.ErrInvalidOption} {
 		if errors.Is(err, e) {
 			return false
 		}
