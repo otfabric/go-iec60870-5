@@ -168,6 +168,10 @@ Behaviour only; no exported identifier changes or disappears. See
   `sec.TestC7RandomSourceThatAnswersWithinTheBound`,
   `sec.TestC10RandomSourceThatFails` (error, panic, Goexit),
   `sec.TestC10ControllingRandomSourceFails`.
+- Each key management step fails closed on its own and completes when
+  repeated: `sec.TestKeyManagementStepsFailClosed` (no random data, or
+  the store uncertain, at each step of either station),
+  `sec.TestSessionInitiationWaitsForRandomData`.
 - `sec.TestC12SecureDataAllocations`: the Secure Data path allocates no
   more than v0.12.2, with and without a configured `Config.Rand`.
 - Admission (rows C1, C5, C7, C11 of the callback matrix):

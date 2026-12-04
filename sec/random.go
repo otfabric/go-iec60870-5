@@ -79,7 +79,11 @@ func (e *Endpoint) randRoot() *Endpoint {
 func (e *Endpoint) random(n int) ([]byte, error) {
 	r := e.randRoot()
 	if r.cfg.Rand == nil {
-		return readRand(make([]byte, n))
+		b := make([]byte, n)
+		// crypto/rand.Read never returns an error (Go 1.24 and later): it
+		// ends the program if the operating system fails it.
+		_, _ = rand.Read(b)
+		return b, nil
 	}
 	if len(r.pool) < n {
 		return nil, fmt.Errorf("%w: %d octets wanted, %d available", ErrRandomSource, n, len(r.pool))
@@ -97,14 +101,6 @@ func (e *Endpoint) random(n int) ([]byte, error) {
 func (e *Endpoint) randomFailed(err error) ([]byte, error) {
 	e.inc(StatDiscardedMessages, nil)
 	return nil, err
-}
-
-// readRand is crypto/rand.Read with the error the configured path uses.
-func readRand(b []byte) ([]byte, error) {
-	if _, err := rand.Read(b); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrRandomSource, err)
-	}
-	return b, nil
 }
 
 // startFill starts a fill when the pool is low, no fill runs and the last

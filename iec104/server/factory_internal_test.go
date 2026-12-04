@@ -17,6 +17,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/client"
+	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -416,4 +417,29 @@ func TestC4EndpointFactoryClosesTheServer(t *testing.T) {
 	}
 	hangUp()
 	check()
+}
+
+// TestSessionClosingBeforeItsLinkExists: a session's link goroutines start
+// before the session records the link, so a message may ask for the
+// closing signal first: it gets none (a nil channel, which a wait for the
+// endpoint factory never selects), and the link's once it is recorded.
+func TestSessionClosingBeforeItsLinkExists(t *testing.T) {
+	s := &Session{}
+	if ch := s.closing(); ch != nil {
+		t.Fatalf("closing before the link exists: %v, want nil", ch)
+	}
+	station, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	l := link.New(station, link.Config{Role: link.Controlled, Params: testutil.Params()})
+	s.lk.Store(l)
+	if s.closing() != l.Closing() {
+		t.Fatal("closing is not the link's")
+	}
+	_ = l.Close()
+	select {
+	case <-s.closing():
+	case <-time.After(10 * time.Second): // bounds a hang only
+		t.Fatal("closing not closed by the link's Close")
+	}
+	<-l.Dispatched()
 }
