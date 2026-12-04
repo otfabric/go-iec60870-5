@@ -214,9 +214,12 @@ func WithStateHandler(f func(state iec104.State, err error)) Option {
 // was cancelled) once it is released ([telecontrol.Ended]): its answer
 // arrived late (Late, which the [Handler] receives as well), or it did not
 // and the outcome is unknown (Err says why: the abandon timeout ended the
-// connection, [iec104.ErrAnswerOverdue]; the connection or the started
-// period ended; the client was closed). The requests released by the end
-// of a connection are told before the state handler is told of that end.
+// connection, [iec104.ErrAnswerOverdue]; the connection ended otherwise;
+// the client was closed). A request whose started period ended before its
+// answer returned [iec104.ErrNotStarted] and is told the same way, when
+// its answer arrives or its connection ends. The requests released by the
+// end of a connection are told before the state handler is told of that
+// end.
 //
 // It matters for commands: a command whose outcome is unknown may or may
 // not have operated the process. After such an event, and after a
@@ -456,8 +459,11 @@ func WithRequestTimeout(d time.Duration) Option {
 // first object address, for the same station or with the broadcast
 // address) returns an error wrapping [iec104.ErrBusy] and
 // [iec104.ErrPending]; [WithRetry] waits for it instead. The answer that
-// ends the request, the end of the started period or of the connection,
-// and Close release it. At most [telecontrol.MaxAbandoned] requests wait
+// ends the request, the end of the connection and Close release it. The
+// end of the started period (STOPDT) does not: a request still waiting
+// for its answer then returns [iec104.ErrNotStarted] and is held in the
+// same way, because the station sends a confirmation it still owes once
+// data transfer is started again on that connection. At most [telecontrol.MaxAbandoned] requests wait
 // so; while they do every new request returns that error. Zero or
 // negative means the request timeout ([WithRequestTimeout]), or
 // [telecontrol.DefaultAbandonTimeout] without one: the wait is always
@@ -477,11 +483,13 @@ func WithRequestTimeout(d time.Duration) Option {
 // of that connection: when it was the active one, the group starts data
 // transfer on a standby and establishes the lost one again in the
 // background. A switchover ([Group.Switchover]) ends the started period
-// of the connection it leaves, after the station's confirmation of
-// STOPDT and what the station sent before it: the requests that ended on
-// that connection without their answer are released then (their outcome
-// unknown, [WithEndedHandler]), and a request on the new active connection
-// cannot take an answer sent on the old one.
+// of the connection it leaves: the requests held on it stay with that
+// connection. The answer the station sends there when data transfer is
+// started on it again releases them; when their abandon timeout passes
+// first, that connection, now a standby, ends as a lost one, the group
+// establishes it again, and they are released with their outcome unknown
+// ([WithEndedHandler]). A request on the new active connection cannot
+// take an answer sent on the old one.
 //
 // Choose it above the longest time the station takes to answer.
 func WithAbandonTimeout(d time.Duration) Option {

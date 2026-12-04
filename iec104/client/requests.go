@@ -39,9 +39,10 @@ type exchange struct {
 
 	// Under the client's lock. answered is set once done reported the
 	// answer that ends the request. abandoned is set when the request
-	// returned without that answer: the exchange stays registered until
-	// the answer arrives, the started period or the connection ends, the
-	// client is closed or timer fires, and released is then closed.
+	// returned without that answer, or its started period ended first:
+	// the exchange stays registered until the answer arrives, the
+	// connection ends or the client is closed, and released is then
+	// closed; timer ends the connection when the answer is overdue.
 	answered  bool
 	abandoned bool
 	timer     *time.Timer
@@ -263,17 +264,25 @@ func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also, done func(a *a
 // that returned without the answer that ends it, neither with success nor
 // with the station's refusal, keeps its exchange registered as abandoned:
 // its answers are taken by no other request until the answer that ends it
-// arrives, its started period or connection ends or the client is closed.
-// When the abandon timeout ([WithAbandonTimeout]) passes first, overdue
-// ends the connection.
+// arrives, its connection ends or the client is closed. When the abandon
+// timeout ([WithAbandonTimeout]) passes first, overdue ends the
+// connection. The end of the started period held it already (failPending).
 func (c *Client) end(x *exchange, err error) {
 	var neg *iec104.NegativeError
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if x.answered || err == nil || errors.As(err, &neg) || !slices.Contains(c.exchanges, x) {
+	switch {
+	case x.abandoned:
+	case x.answered || err == nil || errors.As(err, &neg) || !slices.Contains(c.exchanges, x):
 		c.remove(x, nil) // nothing when the end of its connection removed it
-		return
+	default:
+		c.hold(x)
 	}
+}
+
+// hold marks the registered exchange x abandoned: it waits for its answer
+// up to the abandon timeout. The caller holds c.mu.
+func (c *Client) hold(x *exchange) {
 	x.abandoned = true
 	x.released = make(chan struct{})
 	c.abandoned++
@@ -345,23 +354,19 @@ func (c *Client) release(x *exchange, late *asdu.ASDU, err error) {
 	}
 }
 
-// takeExchanges unregisters the exchanges for which take reports true, as
-// the end of their started period or connection or the close does, for
-// err: it releases the abandoned ones and returns those whose requests
-// still wait, for the caller to fail. The caller holds c.mu.
-func (c *Client) takeExchanges(take func(x *exchange) bool, err error) (waiting []*exchange) {
-	var keep []*exchange
+// takeExchanges unregisters every exchange, as the end of the connection
+// or the close does, for err: it releases the abandoned ones and returns
+// those whose requests still wait, for the caller to fail. The caller
+// holds c.mu.
+func (c *Client) takeExchanges(err error) (waiting []*exchange) {
 	for _, x := range c.exchanges {
-		switch {
-		case !take(x):
-			keep = append(keep, x)
-		case x.abandoned:
+		if x.abandoned {
 			c.release(x, nil, err)
-		default:
+		} else {
 			waiting = append(waiting, x)
 		}
 	}
-	c.exchanges = keep
+	c.exchanges = nil
 	return waiting
 }
 

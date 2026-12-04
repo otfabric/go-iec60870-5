@@ -55,12 +55,17 @@ var (
 	ErrPending = errors.New("iec104: an ended identical request is still awaiting its answer")
 
 	// ErrAnswerOverdue reports a connection the client ended because the
-	// answer of a request that ended without it (at its deadline, say)
-	// did not arrive within the abandon timeout
-	// (client.WithAbandonTimeout): nothing sent on that connection can be
-	// answered on another. The error the connection ends with wraps it
-	// and ErrConnectionLost: with client.WithReconnect the client
-	// reconnects, as after any lost connection.
+	// answer of a request that ended without it (at its deadline, say, or
+	// at the end of its started period) did not arrive within the abandon
+	// timeout (client.WithAbandonTimeout): nothing sent on that connection
+	// can be answered on another. ErrAnswerOverdue itself wraps nothing.
+	// The error the connection ends with wraps both ErrConnectionLost and
+	// ErrAnswerOverdue, so that errors.Is matches either, and not
+	// ErrClosed, which reports a close by the application: with
+	// client.WithReconnect the client reconnects, as after any lost
+	// connection. The requests still waiting on that connection, the state
+	// handler and the ended handler (client.WithEndedHandler) get that
+	// error.
 	ErrAnswerOverdue = errors.New("iec104: answer of an ended request overdue")
 
 	// ErrInHandler reports a client request method (one that waits for the

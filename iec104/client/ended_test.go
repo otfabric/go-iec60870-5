@@ -275,24 +275,66 @@ func TestEndedCommandWaitsForItsConfirmation(t *testing.T) {
 	}
 }
 
-// The end of the started period and the loss of the connection release
-// the requests that ended without their answers: none follows.
-func TestEndedRequestsReleasedWithTheirConnection(t *testing.T) {
+// The end of the started period does not release a request that ended
+// without its answer: the station sends a confirmation it owes once data
+// transfer is started again, and no later request may take it. The loss
+// of the connection releases it.
+func TestEndedRequestsHeldAcrossStartedPeriods(t *testing.T) {
 	addr, ch := heldStation(t)
 	c := dialHeld(t, addr, WithAbandonTimeout(time.Minute))
-	abandonCommand(t, c, ch, 1, 5)
+	on := abandonCommand(t, c, ch, 1, 5)
 	if err := c.StopDT(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	testutil.Eventually(t, "released at STOPDT", func() bool { return waitingExchanges(c) == 0 })
 	if err := c.StartDT(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if n := waitingExchanges(c); n != 1 {
+		t.Fatalf("%d requests wait for their answers after STOPDT and STARTDT, want 1", n)
+	}
+	wantPending(t, "the same command in the next started period", c.Command(context.Background(), 1, asdu.SingleCommand{IOA: 5}))
+	_ = on.s.Confirm(on.req)
+	testutil.Eventually(t, "the confirmation", func() bool { return waitingExchanges(c) == 0 })
 	h := abandonCommand(t, c, ch, 1, 6)
 	_ = h.s.Close()
 	testutil.Eventually(t, "released with the connection", func() bool { return waitingExchanges(c) == 0 })
-	if c.StaleTimeouts() != 0 || c.StaleDropped() != 0 {
+	if c.StaleTimeouts() != 0 || c.StaleDropped() != 1 {
 		t.Errorf("StaleTimeouts %d, StaleDropped %d", c.StaleTimeouts(), c.StaleDropped())
+	}
+}
+
+// A request still waiting for its answer when the started period ends
+// returns ErrNotStarted at once and is held as one that ended at its
+// deadline: its answer in the next period is taken by no later request.
+func TestWaitingRequestHeldAtStopDT(t *testing.T) {
+	addr, ch := heldStation(t)
+	r := &recorder{}
+	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(time.Minute))...)
+	done := make(chan error, 1)
+	go func() { done <- c.Command(context.Background(), 1, asdu.SetpointScaled{IOA: 7, Value: 18}) }()
+	h := takeHeld(t, ch)
+	if err := c.StopDT(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, iec104.ErrNotStarted) {
+		t.Fatalf("command waiting at STOPDT: %v, want ErrNotStarted", err)
+	}
+	if err := c.StartDT(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, "another set point", c.Command(context.Background(), 1, asdu.SetpointScaled{IOA: 7, Value: 28}))
+	_ = h.s.Confirm(h.req)
+	if e := r.endedEvents(t, 1)[0]; e.Late == nil || e.Request.First().(asdu.SetpointScaled).Value != 18 {
+		t.Errorf("ended event: %+v, want the late confirmation of 18", e)
+	}
+	go func() { done <- c.Command(context.Background(), 1, asdu.SetpointScaled{IOA: 7, Value: 28}) }()
+	h = takeHeld(t, ch)
+	if v := h.req.First().(asdu.SetpointScaled).Value; v != 28 {
+		t.Fatalf("station received %d", v)
+	}
+	_ = h.s.Confirm(h.req)
+	if err := <-done; err != nil {
+		t.Errorf("second set point: %v", err)
 	}
 }
 
@@ -578,21 +620,22 @@ func TestCloseDuringAbandonTimeout(t *testing.T) {
 	}
 }
 
-// The end of the started period and of the connection tell the ended
-// handler of the requests they release, with their reason.
+// The late answer and the end of the connection tell the ended handler of
+// the requests they release; the end of the started period releases none.
 func TestEndedHandlerToldOfReleases(t *testing.T) {
 	addr, ch := heldStation(t)
 	r := &recorder{}
 	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(time.Minute))...)
-	abandonCommand(t, c, ch, 1, 5)
+	on := abandonCommand(t, c, ch, 1, 5)
 	if err := c.StopDT(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if e := r.endedEvents(t, 1)[0]; e.Late != nil || !errors.Is(e.Err, iec104.ErrNotStarted) {
-		t.Errorf("at STOPDT: %+v", e)
-	}
 	if err := c.StartDT(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	_ = on.s.Confirm(on.req)
+	if e := r.endedEvents(t, 1)[0]; e.Late == nil || e.Err != nil {
+		t.Errorf("confirmation in the next started period: %+v", e)
 	}
 	h := abandonCommand(t, c, ch, 1, 6)
 	_ = h.s.Close()
@@ -665,4 +708,73 @@ func TestAwaitReconnect(t *testing.T) {
 			t.Error("awaitReconnect = true with an ended context, want false")
 		}
 	})
+}
+
+// In a Group, a request that ended without its answer stays held on the
+// connection it was sent on when a switchover leaves that connection: the
+// new active connection takes no answer of it, and when its abandon
+// timeout passes the connection left, now a standby, ends and is
+// established again.
+func TestGroupSwitchoverKeepsEndedRequestsWithTheirConnection(t *testing.T) {
+	addrA, chA := heldStation(t)
+	addrB, chB := heldStation(t)
+	stations := map[string]chan heldReq{addrA: chA, addrB: chB}
+	r := &recorder{}
+	g, err := NewGroup([]string{addrA, addrB}, append(r.options(), WithParams(testutil.Params()),
+		WithAbandonTimeout(300*time.Millisecond),
+		WithReconnect(Reconnect{MinDelay: 10 * time.Millisecond, MaxDelay: 50 * time.Millisecond}))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = g.Close() })
+	ctx := context.Background()
+	if err := g.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	left := g.Active()
+	testutil.Eventually(t, "standby established", func() bool {
+		for _, c := range g.Clients() {
+			if c != left && c.State() != iec104.StateStopped {
+				return false
+			}
+		}
+		return true
+	})
+
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	err = g.Command(short, 1, asdu.SingleCommand{IOA: 5, Value: true})
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("command: %v, want DeadlineExceeded", err)
+	}
+	takeHeld(t, stations[left.Addr()])
+	if err := g.Switchover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	active := g.Active()
+	if active == left {
+		t.Fatal("the switchover left the active connection as it was")
+	}
+	if n := waitingExchanges(left); n != 1 {
+		t.Errorf("%d requests held on the connection left, want 1", n)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- g.Command(ctx, 1, asdu.SingleCommand{IOA: 5, Value: true}) }()
+	h := takeHeld(t, stations[active.Addr()])
+	_ = h.s.Confirm(h.req)
+	if err := <-done; err != nil {
+		t.Errorf("the same command on the new active connection: %v", err)
+	}
+
+	if e := r.endedEvents(t, 1)[0]; e.Late != nil || !errors.Is(e.Err, iec104.ErrAnswerOverdue) {
+		t.Errorf("ended handler: %+v, want ErrAnswerOverdue", e)
+	}
+	if left.StaleTimeouts() != 1 || active.StaleTimeouts() != 0 {
+		t.Errorf("StaleTimeouts: connection left %d, active %d", left.StaleTimeouts(), active.StaleTimeouts())
+	}
+	testutil.Eventually(t, "the connection left established again", func() bool { return left.State() == iec104.StateStopped && waitingExchanges(left) == 0 })
+	if g.Active() != active {
+		t.Error("the end of the connection left changed the active one")
+	}
 }

@@ -71,7 +71,7 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 | `ErrTimeout` | `t1` expired; the connection was closed |
 | `ErrProtocol` | The peer violated the protocol; the connection was closed |
 | `ErrBusy` | An identical request, or a conflicting STARTDT/STOPDT, is in progress |
-| `ErrAnswerOverdue` | The client ended the connection because the answer of a request that ended without it did not arrive within the abandon timeout (`client.WithAbandonTimeout`): what is sent on that connection later could be taken for a later request. Wrapped together with `ErrConnectionLost`; the ended handler (`client.WithEndedHandler`) is told the request's outcome is unknown |
+| `ErrAnswerOverdue` | The client ended the connection because the answer of a request that ended without it did not arrive within the abandon timeout (`client.WithAbandonTimeout`): what is sent on that connection later could be taken for a later request. `ErrAnswerOverdue` wraps nothing; the error the connection ends with wraps both `ErrConnectionLost` and `ErrAnswerOverdue`, and not `ErrClosed` (the application did not close the client; `WithReconnect` reconnects). The ended handler (`client.WithEndedHandler`) is told the request's outcome is unknown |
 | `ErrPending` | An identical request ended without its answer and still waits for it, so that a later request does not take that answer (`client.WithAbandonTimeout`); always wrapped together with `ErrBusy` |
 | `ErrInHandler` | A request method was called from inside the client's `Handler` or state handler, where its answer cannot be delivered |
 | `ErrInvalidOption` | An option value a client or server cannot be constructed with |

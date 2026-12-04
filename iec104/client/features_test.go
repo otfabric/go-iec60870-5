@@ -193,6 +193,7 @@ func TestRetryOfIdempotentRequests(t *testing.T) {
 	}
 	// Neither is a clock synchronization or a counter freeze.
 	unanswered("clock synchronization", func() { _ = c.ClockSync(ctx, 1, time.Now()) })
+	beforeFreeze := starts.Load()
 	_, _ = c.CounterInterrogate(ctx, 1, asdu.CounterGeneral, asdu.FreezeWithReset)
 	if st.count(asdu.C_CS_NA_1) != 1 || st.count(asdu.C_CI_NA_1) != 1 {
 		t.Errorf("clock sync sent %d times, counter freeze %d times, want 1 each",
@@ -206,7 +207,11 @@ func TestRetryOfIdempotentRequests(t *testing.T) {
 	if !errors.Is(err, iec104.ErrBusy) || !errors.Is(err, iec104.ErrPending) || st.count(asdu.C_CI_NA_1) != 1 {
 		t.Errorf("counter read while the freeze waits: %v, want ErrBusy and ErrPending", err)
 	}
-	testutil.Eventually(t, "the unanswered requests released", func() bool { return c.StaleTimeouts() == released+3 })
+	// StaleTimeouts counts the expiry; the end of the connection, which
+	// releases the freeze, follows: wait for the next connection.
+	testutil.Eventually(t, "the unanswered requests released", func() bool {
+		return c.StaleTimeouts() == released+3 && starts.Load() > beforeFreeze && c.State() == iec104.StateStarted
+	})
 	// The station confirms a counter read and sends nothing more: bounded
 	// by the caller's context, every attempt fails.
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)

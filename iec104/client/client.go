@@ -312,9 +312,10 @@ func (c *Client) connect(ctx context.Context) error {
 		},
 		OnStopped: func(epoch uint64) {
 			<-ready
-			// Nothing more arrives for a started period that has ended, and
-			// this runs after everything that arrived in it: a request of
-			// that period that is still waiting will not be answered.
+			// This runs after everything that arrived in the started period
+			// that has ended: a request of that period that is still
+			// waiting fails, and its exchange is held for the answer the
+			// station may send in a later period.
 			c.failPending(l, epoch, iec104.ErrNotStarted)
 		},
 		// The Handler's goroutine may still be handling what was received:
@@ -565,19 +566,28 @@ func (c *Client) at(name string) {
 	}
 }
 
-// failPending ends the requests sent on l in a started period up to epoch
-// that still wait for an answer.
+// failPending ends the wait of the requests sent on l in a started period
+// up to epoch that have not had the answer that ends them: they fail with
+// err. Their exchanges stay registered, held as those of requests that
+// ended at their deadline ([WithAbandonTimeout]): a station still sends a
+// confirmation it owes once data transfer is started again, and a later
+// request must not take it for its own.
 func (c *Client) failPending(l *link.Link, epoch uint64, err error) {
 	c.mu.Lock()
 	var pending []*exchange
 	if c.link == l {
-		pending = c.takeExchanges(func(x *exchange) bool { return x.epoch.Load() <= epoch }, err)
+		for _, x := range c.exchanges {
+			if x.abandoned || x.answered || x.epoch.Load() > epoch {
+				continue
+			}
+			c.hold(x)
+			pending = append(pending, x)
+		}
 	}
 	c.mu.Unlock()
 	for _, x := range pending {
 		x.fail(err)
 	}
-	c.tellEnded()
 }
 
 // detach forgets l so that its OnClose callback is ignored.
@@ -797,7 +807,7 @@ func (c *Client) finish() {
 	c.mu.Lock()
 	// The link's close has normally cleared these already (onLinkClose).
 	c.link = nil
-	pending := c.takeExchanges(func(*exchange) bool { return true }, iec104.ErrClosed)
+	pending := c.takeExchanges(iec104.ErrClosed)
 	c.phase = PhaseIdle
 	c.mu.Unlock()
 	for _, x := range pending {
@@ -1056,7 +1066,10 @@ func (c *Client) drop() {
 }
 
 // StopDT stops data transfer (STOPDT act) and waits for the confirmation.
-// The connection stays open and is supervised with test frames.
+// The connection stays open and is supervised with test frames. A request
+// still waiting for its answer then returns [iec104.ErrNotStarted]; its
+// answer, which the station may send once data transfer is started again,
+// is taken by no later request ([WithAbandonTimeout]).
 func (c *Client) StopDT(ctx context.Context) error {
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
@@ -1341,7 +1354,7 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 		return
 	}
 	c.link = nil
-	pending := c.takeExchanges(func(*exchange) bool { return true }, err)
+	pending := c.takeExchanges(err)
 	dialing := c.dialing
 	reconnect := c.opts.reconnect != nil && !c.closed && !local && !dialing
 	if reconnect {

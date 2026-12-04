@@ -175,7 +175,10 @@ func TestReentrantCloseFromHandlerStopsReconnecting(t *testing.T) {
 
 // Requests issued while another goroutine stops and starts data transfer
 // are answered or fail at once with the reason; none is left to time out,
-// and none issued after a restart is failed by the stop before it.
+// and none issued after a restart is failed by the stop before it. A
+// command that the stop failed is held until the station's confirmation
+// in the next started period: the same command meanwhile is refused at
+// once with ErrPending.
 func TestReentrantRequestsAcrossStops(t *testing.T) {
 	addr := orderingServe(t, server.HandlerFunc(confirming))
 	c := dial(t, addr, client.WithRequestTimeout(4*time.Second))
@@ -196,7 +199,7 @@ func TestReentrantRequestsAcrossStops(t *testing.T) {
 				switch {
 				case err == nil:
 					ok.Add(1)
-				case errors.Is(err, iec104.ErrNotStarted):
+				case errors.Is(err, iec104.ErrNotStarted), errors.Is(err, iec104.ErrPending):
 					refused.Add(1)
 					if d := time.Since(begin); d > time.Second {
 						t.Errorf("a command failed with %v only after %v", err, d)

@@ -41,11 +41,12 @@ import (
 // A request belongs to the connection it was sent on, and so does a
 // request that ended without its answer ([WithAbandonTimeout]): only an
 // answer on that connection releases it. When its abandon timeout passes
-// the connection ends, as a lost one, and the group switches to a
-// standby; a switchover releases it when the station has confirmed STOPDT
-// on the connection it leaves. Either way the ended handler
-// ([WithEndedHandler]) is told its outcome is unknown, and no request on
-// another connection takes its answer.
+// the connection ends, as a lost one; when it was the active one, the
+// group switches to a standby. A switchover does not release it: it stays
+// held on the connection the switchover leaves, and its abandon timeout
+// ends that connection, a standby by then, unless the answer arrives
+// first. Either way the ended handler ([WithEndedHandler]) is told, and
+// no request on another connection takes its answer.
 type Group struct {
 	// running counts the switch handler in progress, for Shutdown.
 	running        callback.Running
