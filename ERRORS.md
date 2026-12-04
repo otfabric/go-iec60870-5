@@ -430,6 +430,7 @@ type.
 | `iec102.ErrLinkDown` | the link could not be initialized, or the station stopped answering during a request (wraps `link.ErrTimeout` or `link.ErrClosed`) |
 | `iec102.ErrClosed` | an operation on a closed client or server, or a request in progress when the client was closed; `Err` wraps it when a callback did not return normally |
 | `iec102.ErrResultLimit` | a request whose answer has more ASDUs than the client's `Config.MaxResult`; the ASDUs so far are returned with it |
+| `iec102.ErrUnfinishedAnswer` | the answer of an earlier request that ended before it was complete did not end within `Config.RequestTimeout`: the request was not sent, and the next one no longer waits for that answer (`Client.StaleTimeouts` counts it) |
 | `iec102.ErrInvalidConfig` | invalid configuration: a link address size other than 1, 2 or `iec102.NoLinkAddr`, a link address that does not fit it, invalid codec parameters or `link.Config` |
 | `iec102.ErrNegative` | the station refused the request: it mirrored it with the P/N bit or a cause 13..18; the error is an `*iec102.RefusedError` with the refusal ASDU and its cause |
 | `server.ErrQueueFull` (`iec102/server`) | the class 2 queue is full |

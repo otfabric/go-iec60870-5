@@ -29,7 +29,6 @@ type scripted struct {
 	mu    sync.Mutex
 	reads int
 	queue [][]byte
-	held  bool // the queue holds at least one entry, gaps included
 }
 
 func (s *scripted) UserData(data []byte, _ bool) bool {
