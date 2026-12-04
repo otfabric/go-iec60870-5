@@ -104,8 +104,11 @@ func start(t testing.TB, srvOpts []server.Option, cliOpts ...client.Option) *lin
 // transports runs f over every way the two sides can be connected.
 func transports(t *testing.T, f func(t *testing.T, l *link)) {
 	t.Run("tcp", func(t *testing.T) { f(t, start(t, nil)) })
+	// TLS with client certificates: a connection without a verified one
+	// never becomes the active connection of a redundancy group, and so
+	// receives no queued events.
 	t.Run("tls", func(t *testing.T) {
-		srvTLS, cliTLS := testutil.TLSConfigs(t)
+		srvTLS, cliTLS := testutil.MutualTLSConfigs(t)
 		fx := station.Baseline(t)
 		f(t, &link{st: station.StartTLS(t, fx, srvTLS), fx: fx, ca: fx.Station.CommonAddr,
 			opts: []client.Option{client.WithTLS(cliTLS)}})
@@ -124,7 +127,7 @@ func transports(t *testing.T, f func(t *testing.T, l *link)) {
 	t.Run("secure-gcm-tls", func(t *testing.T) {
 		fx := station.Baseline(t)
 		srv, cli, ep := secureOptions(t, fx.Station.CommonAddr, sec.AES256GCM)
-		srvTLS, cliTLS := testutil.TLSConfigs(t)
+		srvTLS, cliTLS := testutil.MutualTLSConfigs(t)
 		f(t, &link{st: station.StartTLS(t, fx, srvTLS, srv...), fx: fx, ca: fx.Station.CommonAddr,
 			opts: append(cli, client.WithTLS(cliTLS)), secure: ep})
 	})

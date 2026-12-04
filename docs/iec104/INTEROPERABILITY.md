@@ -384,6 +384,22 @@ is how this library keeps it at one; it is not taken from the text of clause 10.
   connection that has not authenticated takes the queue from none, and
   the connection gets it once it is bound while started. A declared group
   switches on STARTDT as described above, with or without security.
+- **Server, with TLS or IEC 62351-5**: over TLS (IEC 62351-3, the
+  T-Profile) a connection becomes the active one of its group, declared or
+  `default`, only when the station's `tls.Config` verified a client
+  certificate on it. One without gets its STARTDT con and takes nothing
+  over: the active connection is not closed and keeps the queue. Under the
+  A-Profile of IEC 62351-5 a declared group switches on STARTDT without an
+  authentication exchange on that connection first; the group's
+  association is kept, and no data goes out on the connection before it is
+  bound. With both profiles, both apply. IEC TS 60870-5-7:2025 7.3.2
+  treats each TLS connection of a redundancy group as independent, shares
+  the A-Profile security context over the group and has no authentication
+  on stopped connections; it does not require an authentication before
+  the active connection is switched. The TLS rule is this library's
+  (`TestTLSClientWithoutCertificateDoesNotTakeOver`,
+  `TestTLSNoClientCertDoesNotTakeOver`, `TestTLSAndSecurityBothApply`,
+  `TestSecureDeclaredGroupKeepsTheAssociation`).
 - **Client**: `client.Group` manages a redundancy group: every connection
   established, exactly one started, the standbys supervised by test frames,
   automatic failover when the active one is lost and manual `Switchover`.

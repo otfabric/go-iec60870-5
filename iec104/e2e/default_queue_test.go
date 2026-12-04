@@ -4,6 +4,7 @@ package e2e_test
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"sync/atomic"
@@ -35,6 +36,12 @@ func startBare(t *testing.T, addr string) *bareStation {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startBareOn(t, c)
+}
+
+// startBareOn is startBare on an established connection, TLS for one.
+func startBareOn(t *testing.T, c net.Conn) *bareStation {
+	t.Helper()
 	t.Cleanup(func() { _ = c.Close() })
 	if _, err := c.Write([]byte{0x68, 0x04, 0x07, 0x00, 0x00, 0x00}); err != nil {
 		t.Fatal(err)
@@ -82,6 +89,12 @@ type queueRig struct {
 
 func newQueueRig(t *testing.T, secure bool, opts ...server.Option) *queueRig {
 	t.Helper()
+	return newQueueRigTLS(t, nil, secure, opts...)
+}
+
+// newQueueRigTLS is newQueueRig with TLS by cfg; nil is without TLS.
+func newQueueRigTLS(t *testing.T, cfg *tls.Config, secure bool, opts ...server.Option) *queueRig {
+	t.Helper()
 	fx := station.Baseline(t)
 	l := &link{fx: fx, ca: fx.Station.CommonAddr}
 	if secure {
@@ -92,7 +105,7 @@ func newQueueRig(t *testing.T, secure bool, opts ...server.Option) *queueRig {
 		opts = append([]server.Option{server.WithParams(testutil.Params())}, opts...)
 		l.opts = []client.Option{client.WithParams(testutil.Params())}
 	}
-	l.st = station.Start(t, fx, opts...)
+	l.st = station.StartTLS(t, fx, cfg, opts...)
 	return &queueRig{l: l, srv: l.st.Server, group: "default"}
 }
 

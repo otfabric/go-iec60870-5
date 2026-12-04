@@ -9,6 +9,7 @@ What the IEC 60870-5-104 packages (`iec104/...`, with `asdu` and `sec`) do not d
 - **File deletion and the query log**: their types are in the codec, with no procedure.
 - **IEC 62351-5 / IEC TS 60870-5-7**: no broadcast key, no IEC 62351-8 tokens, no secp256k1 or X448 (mandatory in the TS PICS), no brainpool, no certificate revocation (the four revocation statistics stay 0). See [SECURITY.md](../../SECURITY.md#checked-against-iec-ts-60870-5-72025).
 - **Event queue**: in memory. It survives an absent control centre, not a restart of the station.
+- **Redundancy groups over TLS without client certificates**: a TLS connection becomes the active connection of a redundancy group only with a client certificate the `tls.Config` verified. With TLS that authenticates the station only, no connection takes a group over or receives the events of `Server.Enqueue`, and there is no option to allow it. See [SECURITY.md](../../SECURITY.md#tls-iec-62351-3).
 
 ## Verification
 

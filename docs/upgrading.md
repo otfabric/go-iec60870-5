@@ -3,6 +3,32 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.15.0
+
+IEC 104 controlled station (`iec104/server`).
+
+- **Over TLS, only a connection with a verified client certificate
+  becomes the active connection of a redundancy group.** This holds for
+  declared groups (`WithRedundancyGroups`) and for the `default` group,
+  with `WithTLS` and with a TLS listener given to `Serve`. A connection on
+  which the `tls.Config` verified no client certificate (`ClientAuth`
+  `NoClientCert`, `RequestClientCert` or `RequireAnyClientCert`, or
+  `VerifyClientCertIfGiven` with a client that sends none) gets its
+  STARTDT con, closes no other connection and receives no event of
+  `Server.Enqueue`. A station whose controlling stations connect over TLS
+  without client certificates and that relies on the event queue or on a
+  takeover gives them client certificates and sets `ClientAuth:
+  tls.RequireAndVerifyClientCert` with `ClientCAs` (or
+  `VerifyClientCertIfGiven`, with every controlling station sending one).
+  Until then its queued events wait, and the oldest are dropped when the
+  queue is full. `Server.Broadcast`, `Session.Send` and the answers to
+  requests are unchanged. `server.New` logs a warning once (`redundancy
+  groups switch only to connections with a verified TLS client
+  certificate`) when `WithTLS` and `WithRedundancyGroups` are set and
+  `ClientAuth` is not `RequireAndVerifyClientCert`, unless the `tls.Config`
+  has `GetConfigForClient`. There is no option to restore the earlier
+  behaviour.
+
 ## v0.14.0
 
 IEC 104 controlled station (`iec104/server`).

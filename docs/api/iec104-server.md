@@ -519,6 +519,8 @@ WithRedundancyGroups declares the redundancy groups of the station. A connection
 
 Without this option there is one group, "default", for every client. It is only a queue: its connections are independent sessions, each with its own STARTDT and STOPDT, and none is closed because another one started. Its queue ([Server.Enqueue](#func-server-enqueue)) goes to the connection that started data transfer last. With [WithSecurity](#func-withsecurity) that is the last one to start among those whose association is bound (a message of the controlling station authenticated on it): a connection that has not authenticated takes the queue from no other, and is given it once it is bound while started. Without WithSecurity any admitted connection's STARTDT takes the queue; one declared group per controlling station, with Allow lists, gives each its own (see SECURITY.md).
 
+With [WithTLS](#func-withtls), in a declared group and in the default one, only a connection on which the tls.Config verified a client certificate becomes the active one: another gets its STARTDT con, closes no connection and takes no event. With WithSecurity a declared group switches on STARTDT without a new authentication on that connection: the group's association is kept, and the events wait until the connection is bound to it. With both, a connection needs the verified certificate to take the group over and the binding before it is sent any event.
+
 #### func WithSecurity
 
 ```go
@@ -558,6 +560,8 @@ WithTLS makes the server accept TLS connections only, as profiled by IEC 62351-3
 The tls.Config is how an application admits controlling stations by their certificate: VerifyConnection (or VerifyPeerCertificate) sees the verified chains and refuses with an error, which closes the connection before a session exists, reported as RejectTLSHandshake. It is a decision point of the transport, asked once per connection; the session it admits lasts until it ends or [Session.Close](#func-session-close) ends it, and a certificate that expires meanwhile is not asked about again, unless [WithTLSCertPolicy](#func-withtlscertpolicy) is set.
 
 The server completes the handshake of each connection, within t0, on the goroutine that accepted it, and the callbacks of the tls.Config (GetCertificate, GetConfigForClient, VerifyPeerCertificate, VerifyConnection and the others) run there: of cfg, or of the TLS listener given to Serve. One that does not return normally is logged with its stack and rejects only that connection, logged as "connection rejected" with the reason "tls.Config callback did not return normally", as for [WithAccept](#func-withaccept); the server goes on serving the others.
+
+A TLS connection becomes the active connection of its redundancy group, declared ([WithRedundancyGroups](#func-withredundancygroups)) or "default", only when the tls.Config verified a client certificate on it (ConnectionState().VerifiedChains not empty): with tls.RequireAndVerifyClientCert, or with tls.VerifyClientCertIfGiven when the client sent one. A connection without one gets its STARTDT con and takes nothing over: the active connection is not closed, and the events of [Server.Enqueue](#func-server-enqueue) stay with it. TLS that authenticates the server only stays allowed; its connections never become active, and [New](#func-new) logs a warning once when WithRedundancyGroups is set and cfg.ClientAuth is not tls.RequireAndVerifyClientCert (and cfg has no GetConfigForClient). The same holds for the connections of a TLS listener given to Serve. It is this package's rule: IEC TS 60870-5-7:2025 7.3.2 makes the TLS connections of a redundancy group independent of each other and does not set it. [Server.Broadcast](#func-server-broadcast), [Session.Send](#func-session-send) and the answers to requests do not depend on it.
 
 #### func WithTLSCertPolicy
 
@@ -635,6 +639,8 @@ RedundancyGroup declares a redundancy group of a controlled station: the connect
 A client that is taken over and reconnects with STARTDT takes over in turn. The standbys of a group reconnect without it, as [github.com/otfabric/go-iec60870-5/iec104/client.Group](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104/client#Group) does, or a client with WithAutoStart(false).
 
 Each group has its own event queue, see [Server.Enqueue](#func-server-enqueue).
+
+Over TLS only a connection with a client certificate the tls.Config verified takes a group over; with security ([WithSecurity](#func-withsecurity)) a connection takes a declared group over with its STARTDT before it is bound to its association, and no event goes out on it until it is (see [WithRedundancyGroups](#func-withredundancygroups)).
 
 ### type Refusal
 
@@ -879,7 +885,7 @@ Enqueue queues an event (spontaneous or periodic data) for every redundancy grou
   - when the active connection is lost or stopped before it acknowledged an event, the event is sent again on the next active connection, so a controlling station may see an event twice across a switchover but does not miss one;
   - when the queue is full ([WithEventQueue](#func-witheventqueue)) the oldest event is dropped.
 
-In the "default" group with [WithSecurity](#func-withsecurity), only a connection bound to its association is given the queue (see [WithRedundancyGroups](#func-withredundancygroups)).
+In the "default" group with [WithSecurity](#func-withsecurity), only a connection bound to its association is given the queue, and with [WithTLS](#func-withtls), in every group, only a connection with a verified client certificate (see [WithRedundancyGroups](#func-withredundancygroups)).
 
 Enqueue never blocks. Compare [Server.Broadcast](#func-server-broadcast), which sends immediately to every started session and buffers nothing.
 
@@ -928,6 +934,10 @@ type Session struct {
 	// the session, before its connection is closed.
 
 	// sec is the security of the session, nil without security.
+
+	// unverified is set for a TLS connection on which the tls.Config
+	// verified no client certificate: it never becomes the active
+	// connection of its redundancy group.
 
 	// metrics are the metrics of the server as the session calls them,
 	// nil without metrics.

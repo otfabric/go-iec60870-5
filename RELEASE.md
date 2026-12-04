@@ -1,5 +1,125 @@
 # Release notes
 
+## v0.15.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.14.0
+
+A minor release of the IEC 104 controlled station: over TLS, a redundancy
+group switches only to a connection with a client certificate that the
+station's `tls.Config` verified. No exported identifier changes; one
+behaviour changes, below. See [docs/upgrading.md](docs/upgrading.md).
+
+IEC 104 controlled station (`iec104/server`): a TLS connection (the
+T-Profile, IEC 62351-3) becomes the active connection of its redundancy
+group, declared or `default`, only when `ConnectionState().VerifiedChains`
+is not empty. A connection without a verified client certificate still
+gets its STARTDT con; it takes nothing over: the active connection is not
+closed and keeps the event queue, and the connection receives no queued
+event. It is logged at Debug, as a connection not yet bound to its
+association is. Under the A-Profile of IEC 62351-5 nothing changes: a
+declared group switches on STARTDT without an authentication exchange on
+that connection first, the group's association is kept, and no data goes
+out on the connection before it is bound; the `default` group gives the
+queue only to a bound connection. With both profiles on, a connection
+needs the verified certificate to take a group over and the binding
+before it is sent any data. TLS that authenticates the station only stays
+allowed; `server.New` warns once when it is combined with
+`WithRedundancyGroups`.
+
+The rule for TLS is this library's. IEC TS 60870-5-7:2025 7.3.2 treats
+each TLS connection of a redundancy group as independent of the others,
+shares the A-Profile security context over the group and has no
+authentication on stopped connections; it does not require an
+authentication before the active connection is switched.
+
+### Breaking
+
+Behaviour only; no exported identifier changes or disappears. See
+[docs/upgrading.md](docs/upgrading.md).
+
+- **Over TLS, a connection without a verified client certificate never
+  becomes the active connection of a redundancy group.** Before, its
+  STARTDT took a declared group over (the active connection was closed)
+  and the event queue of `Server.Enqueue` with it, and in the `default`
+  group its STARTDT took the queue (with `WithSecurity`, once it was
+  bound). Now it gets its STARTDT con and takes nothing over:
+  no connection is closed, and the queue stays with the active
+  connection, or waits for a verified one.
+
+  Who is affected: deployments of `iec104/server` that use TLS
+  (`WithTLS`, or a TLS listener given to `Serve`) whose controlling
+  stations present no client certificate the `tls.Config` verifies
+  (`ClientAuth` `NoClientCert`, `RequestClientCert`,
+  `RequireAnyClientCert`, or `VerifyClientCertIfGiven` with a client that
+  sends none), together with redundancy groups or the event queue. Their
+  declared groups no longer switch the active connection, and their
+  queued events are not delivered to those connections: they wait, and
+  when the queue is full the oldest are dropped. This includes a station
+  without `WithRedundancyGroups` that uses `Server.Enqueue` over such TLS.
+  Not affected: TLS with `RequireAndVerifyClientCert`, connections without
+  TLS, `Server.Broadcast`, `Session.Send` and the answers to requests.
+  What to do: give the controlling stations client certificates and set
+  `ClientAuth: tls.RequireAndVerifyClientCert` and `ClientCAs`.
+
+  There is no option to restore the earlier behaviour. This is the
+  maintainer's rule: a connection whose TLS peer has no verified identity
+  must not take a redundancy group over or receive its events.
+
+### Changed
+
+- `server.New` logs the warning `redundancy groups switch only to
+  connections with a verified TLS client certificate` (field
+  `client_auth`) once when `WithTLS` and `WithRedundancyGroups` are set,
+  `ClientAuth` is not `RequireAndVerifyClientCert` and the `tls.Config`
+  has no `GetConfigForClient`. The configuration is not refused.
+- A STARTDT that takes nothing over because the connection has no
+  verified client certificate is logged at Debug: `session not made the
+  active connection: no verified TLS client certificate`.
+
+### Tests
+
+- `iec104/e2e.TestTLSClientWithoutCertificateDoesNotTakeOver`
+  (`VerifyClientCertIfGiven`, a client that sends no certificate): it gets
+  its STARTDT con, the active connection stays started and receives the
+  events, and the new connection receives 0 I frames. Fails at v0.14.0
+  (the active connection is closed and the events go to the new one).
+- `iec104/e2e.TestTLSNoClientCertDoesNotTakeOver` (`NoClientCert`, a
+  client that has a certificate and is not asked for it): the same, in a
+  declared group and in the `default` group; with no verified connection
+  at all, nothing becomes active and the events wait. Fails at v0.14.0 in
+  all four subtests.
+- `iec104/e2e.TestTLSAndSecurityBothApply`: with TLS and IEC 62351-5, a
+  connection without a verified certificate takes a declared group from
+  no one; a verified connection that is not bound takes it over and gets
+  no I frame until a bound connection takes the pending events; in the
+  `default` group a bound connection without a verified certificate does
+  not take the queue. Fails at v0.14.0 (the first and the third subtest).
+- `iec104/e2e.TestTLSVerifiedClientTakesOverDeclaredGroup`
+  (`RequireAndVerifyClientCert`: a verified client's STARTDT takes the
+  group over and the queue) and
+  `TestSecureDeclaredGroupKeepsTheAssociation` (IEC 62351-5 alone: an
+  unbound STARTDT takes a declared group over and gets 0 I frames, an
+  ordinary ASDU from it is refused with `sec.ErrUnsecured`, and the
+  controlling station's next connection is bound to the same association
+  with no new Station Association and gets the pending events): unchanged
+  behaviour, pinned.
+- `iec104/server.TestNewWarnsOfGroupsWithoutVerifiedClientCertificates`.
+- The `tls` and `secure-gcm-tls` variants of the e2e station scenarios
+  use client certificates (`RequireAndVerifyClientCert`), so that their
+  event queue has a connection to go to.
+
+### Documentation
+
+- SECURITY.md (TLS, the associations of IEC 62351-5, hardening, decision
+  points), docs/iec104/INTEROPERABILITY.md (redundancy),
+  docs/iec104/API.md, docs/iec104/LIMITATIONS.md,
+  docs/iec104/FEATURE-STATUS.md, OBSERVABILITY.md (the two Debug entries
+  and the warning), docs/upgrading.md and the godoc of `WithTLS`,
+  `WithRedundancyGroups`, `RedundancyGroup` and `Server.Enqueue`.
+
+---
+
 ## v0.14.0
 
 **Date:** 2026-12-04

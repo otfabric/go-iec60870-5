@@ -135,6 +135,17 @@ func TLSConfigs(t testing.TB) (server, client *tls.Config) {
 	return server, client
 }
 
+// MutualTLSConfigs is [TLSConfigs] with client authentication: the server
+// requires and verifies a client certificate, and the client presents the
+// same self-signed certificate, which is valid for client authentication.
+func MutualTLSConfigs(t testing.TB) (server, client *tls.Config) {
+	t.Helper()
+	server, client = TLSConfigs(t)
+	server.ClientAuth, server.ClientCAs = tls.RequireAndVerifyClientCert, client.RootCAs
+	client.Certificates = server.Certificates
+	return server, client
+}
+
 // PKI is a certificate authority for tests whose certificates have the
 // validity periods a test chooses.
 type PKI struct {

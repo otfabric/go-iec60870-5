@@ -417,7 +417,7 @@ var ErrServerClosed error
 | `WithAuthorizer(func(ctx, server.Request) error)` | none | Decision point for every ASDU before the `Handler` (after the IEC 62351-5 roles and `WithCommonAddrs`). nil allows; an error refuses with a negative confirmation, or as `*server.Refusal{Cause, Silent}` selects; a panic refuses that ASDU; a nil returned after the session ended refuses (`iec104.ErrDecisionEnded`). `Request{Session, Seq, ASDU}`, `ASDU` a copy. See [SECURITY.md](../../SECURITY.md#decision-points-sec-r02) |
 | `WithObserver(server.Observer{Connection, Request})` | none | Typed facts: `ConnectionEvent` (rejected with a `RejectReason`, opened, closed; keyed by `SessionID`) and `RequestEvent` (the `Outcome` of every ASDU, keyed by `SessionID` and `Seq`), on the goroutine named in [OBSERVABILITY.md](../../OBSERVABILITY.md#security-relevant-facts); a panic changes nothing |
 | `WithStateHandler(func(*Session, iec104.State, error))` | none | Session accepted / started / stopped / ended |
-| `WithTLS(*tls.Config)` | none | TLS only: `ListenAndServe` listens with it and `Serve` runs the handshake with it on every connection that is not already a `*tls.Conn`; `VerifyConnection` admits by certificate |
+| `WithTLS(*tls.Config)` | none | TLS only: `ListenAndServe` listens with it and `Serve` runs the handshake with it on every connection that is not already a `*tls.Conn`; `VerifyConnection` admits by certificate. Only a connection with a client certificate it verified becomes the active connection of a redundancy group; `New` warns once when `WithRedundancyGroups` is set and `ClientAuth` is not `RequireAndVerifyClientCert` |
 | `WithTLSCertPolicy(iec104.TLSCertPolicy)` | none | Opt-in lifecycle policy of the client certificate: Revalidate after the handshake (a refusal rejects with `RejectTLSCertificate`), expiry facts keyed by `Session.ID`, revalidation at the warning, the expiry and every `Interval`; a refusal ends the session with `iec104.ErrTLSCertificateRefused`. A plain connection is refused |
 | `WithSecurity(func(group string, aim uint16) (*sec.Endpoint, error))` | none | IEC 62351-5 application-layer security: one endpoint, role `sec.Controlled`, per controlling station (AIM) and redundancy group, made when that station is first heard; an error refuses the AIM. A connection is bound to the association its first security message names once a message on it is authenticated (a Station Association or Session Key Change that completes, or Secure Data under the current keys); until then its key management runs apart and changes nothing of the association, and an association no message authenticated is not kept. Unprotected ASDUs are discarded; requests the endpoint's `Roles` do not permit are refused with `asdu.CauseNotAuthorized` before the handler; without MONITOR DATA no monitor-direction data goes to the association (`Session.Send` fails with `sec.ErrNotPermitted`, `Broadcast` skips it, `Enqueue` drops the event); statistic reports of `sec.Config.Reports` go out with the endpoint's output |
 | `WithLogger(iec60870.Logger)` | silent | Logging |
@@ -558,6 +558,13 @@ a time: the one that started data transfer last.
   STOPDT stays up. In the `default` group its connections are independent
   sessions: the other one keeps its link and its answers, and only the queue
   moves. When the active one stops, the queue moves to another started one;
+- over TLS (`WithTLS`), in every group, only a connection on which the
+  `tls.Config` verified a client certificate becomes the active one. Any
+  other gets its STARTDT con and takes nothing over: no connection is
+  closed and the queue stays where it is. With `WithSecurity` a declared
+  group switches on STARTDT before the connection is bound to its
+  association, and the events wait until it is; in the `default` group
+  only a bound connection takes the queue. With both, both apply;
 - a full queue drops its oldest event; `Dropped` counts them.
 
 `Pending(group)` is the number of events queued or awaiting acknowledgement.

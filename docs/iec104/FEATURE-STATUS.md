@@ -77,6 +77,7 @@ The library is pure Go with no dependencies outside the standard library.
 | Client redundancy group, failover, switchover | ✅ | `TestRedundancyGroup`, `TestSwitchoverStaysInStep` | one group across two reference stacks |
 | Recovery status of a client group (`Group.Status`, `Client.Phase`: takeover, TLS handshake, dialing, waiting) | ✅ | `TestGroupStatus*`, `TestClientPhase*` (client package) | none |
 | Server redundancy groups | ✅ | `TestServerRedundancyGroups`, `TestReconnectingStandbyDoesNotEvictActive`, `TestFailoverThenRejoinDoesNotEvict` | none |
+| Server redundancy groups over TLS (only a verified client certificate takes a group over) and with IEC 62351-5 | ✅ | `TestTLSVerifiedClientTakesOverDeclaredGroup`, `TestTLSClientWithoutCertificateDoesNotTakeOver`, `TestTLSNoClientCertDoesNotTakeOver`, `TestTLSAndSecurityBothApply`, `TestSecureDeclaredGroupKeepsTheAssociation` | none |
 | Event queue with acknowledged delivery, in memory | ✅ | `TestEventQueue`, `TestEventQueueOverflow` | reference clients (`TestServerEventQueue`) |
 | Clearing the event queue (`Server.ClearEvents`; reset of pending information with time tag, QRP 2) | ✅ | `TestClearEvents`, `TestClearEventsKeepsWhatIsInFlight`, `TestChaos` (e2e) | none |
 | Combined station on one connection | — | | |

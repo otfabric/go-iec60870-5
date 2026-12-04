@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -38,6 +39,10 @@ type Session struct {
 	takenOver atomic.Bool
 	// sec is the security of the session, nil without security.
 	sec *route
+	// unverified is set for a TLS connection on which the tls.Config
+	// verified no client certificate: it never becomes the active
+	// connection of its redundancy group.
+	unverified bool
 	// metrics are the metrics of the server as the session calls them,
 	// nil without metrics.
 	metrics iec104.Metrics
@@ -60,6 +65,10 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 		ready:  make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
+	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		// The handshake is complete: accept ran it before the session.
+		s.unverified = len(tc.ConnectionState().VerifiedChains) == 0
 	}
 	o := &srv.opts
 	s.log = srv.log.With("session", s.id, "remote", conn.RemoteAddr().String(), "group", grp.name)

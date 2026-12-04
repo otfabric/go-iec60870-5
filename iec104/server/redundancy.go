@@ -35,6 +35,12 @@ const DefaultEventQueue = 1024
 // WithAutoStart(false).
 //
 // Each group has its own event queue, see [Server.Enqueue].
+//
+// Over TLS only a connection with a client certificate the tls.Config
+// verified takes a group over; with security ([WithSecurity]) a connection
+// takes a declared group over with its STARTDT before it is bound to its
+// association, and no event goes out on it until it is (see
+// [WithRedundancyGroups]).
 type RedundancyGroup struct {
 	// Name identifies the group in [Session.Group], logs and
 	// [Server.Pending].
@@ -61,6 +67,15 @@ type RedundancyGroup struct {
 // Without WithSecurity any admitted connection's STARTDT takes the queue;
 // one declared group per controlling station, with Allow lists, gives each
 // its own (see SECURITY.md).
+//
+// With [WithTLS], in a declared group and in the default one, only a
+// connection on which the tls.Config verified a client certificate becomes
+// the active one: another gets its STARTDT con, closes no connection and
+// takes no event. With WithSecurity a declared group switches on STARTDT
+// without a new authentication on that connection: the group's
+// association is kept, and the events wait until the connection is bound
+// to it. With both, a connection needs the verified certificate to take
+// the group over and the binding before it is sent any event.
 func WithRedundancyGroups(groups ...RedundancyGroup) Option {
 	return func(o *options) { o.groups = groups }
 }
@@ -264,11 +279,20 @@ func (g *group) releaseAll(s *Session) {
 // acknowledged is sent again on s. In a declared group it is also closed, here
 // and so before the STARTDT con of s is written: nothing goes out on it after
 // that. A connection that is stopping sends nothing new and may finish that.
+//
+// A connection that is not eligible takes nothing over: the active
+// connection stays, keeps the queue and is not closed. Its STARTDT is
+// confirmed all the same (IEC 60870-5-104 5.3): the link does that.
 func (g *group) started(s *Session) {
 	if !g.eligible(s) {
-		// Not before its association is bound: see bound.
-		g.srv.log.Debug("event queue not handed to a session that is not bound to its association",
-			"group", g.name, "session", s.id)
+		if s.unverified {
+			g.srv.log.Debug("session not made the active connection: no verified TLS client certificate",
+				"group", g.name, "session", s.id)
+		} else {
+			// Not before its association is bound: see bound.
+			g.srv.log.Debug("event queue not handed to a session that is not bound to its association",
+				"group", g.name, "session", s.id)
+		}
 		return
 	}
 	g.mu.Lock()
@@ -292,11 +316,25 @@ func (g *group) started(s *Session) {
 	}
 }
 
-// eligible reports whether s may be the active connection: in the default
-// group with security, only once its session is bound to its association.
-// A declared group switches on STARTDT (clause 10 of IEC 60870-5-104),
-// whatever the state of the session's security.
+// eligible reports whether s may be the active connection of the group.
+//
+// Over TLS (the T-Profile, IEC 62351-3), in every group, only a connection
+// on which the tls.Config verified a client certificate
+// (ConnectionState().VerifiedChains not empty): one without a client
+// identity never takes the group over. This is the library's rule; IEC TS
+// 60870-5-7:2025 7.3.2 makes the TLS connections of a redundancy group
+// independent of each other and does not set it.
+//
+// With security (the A-Profile, IEC 62351-5), in the default group, only
+// once its session is bound to its association. A declared group switches
+// on STARTDT (clause 10 of IEC 60870-5-104) whatever the state of the
+// session's association: the group's association is kept, and no data
+// goes out on the connection before it is bound, since the link holds
+// what the security cannot protect yet. With both, both apply.
 func (g *group) eligible(s *Session) bool {
+	if s.unverified {
+		return false
+	}
 	return g.declared || s.sec == nil || s.sec.endpoint() != nil
 }
 
@@ -428,7 +466,9 @@ func (g *group) pending() int {
 //   - when the queue is full ([WithEventQueue]) the oldest event is dropped.
 //
 // In the "default" group with [WithSecurity], only a connection bound to
-// its association is given the queue (see [WithRedundancyGroups]).
+// its association is given the queue, and with [WithTLS], in every group,
+// only a connection with a verified client certificate (see
+// [WithRedundancyGroups]).
 //
 // Enqueue never blocks. Compare [Server.Broadcast], which sends immediately
 // to every started session and buffers nothing.

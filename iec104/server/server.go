@@ -155,6 +155,12 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		}
 	}
 	srv.groups = groups
+	if c := o.tls; c != nil && len(o.groups) > 0 && c.GetConfigForClient == nil && c.ClientAuth != tls.RequireAndVerifyClientCert {
+		// Allowed, and said once: a connection without a verified client
+		// certificate never becomes the active connection of a group.
+		srv.log.Warn("redundancy groups switch only to connections with a verified TLS client certificate",
+			"client_auth", c.ClientAuth.String())
+	}
 	if o.metrics != nil {
 		// The optional interfaces are found by type assertion: say which.
 		_, hm := o.metrics.(iec104.HandlerMetrics)

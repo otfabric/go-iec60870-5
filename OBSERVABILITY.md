@@ -112,6 +112,9 @@ identifiers. `NewSlogLogger` implements it through
 | Warn | `event queue full, dropping the oldest events` (server; once per overflow) | `group`, `size` |
 | Warn | `file transfer refused: the session has the most transfers open` (server, `FileServer.MaxTransfers`) | `open`, `max` |
 | Info | `redundancy group switched over` (server) | `group`, `session`, `previous` |
+| Debug | `session not made the active connection: no verified TLS client certificate` (server; its STARTDT took nothing over) | `group`, `session` |
+| Debug | `event queue not handed to a session that is not bound to its association` (server, `WithSecurity`, `default` group) | `group`, `session` |
+| Warn | `redundancy groups switch only to connections with a verified TLS client certificate` (server, once at construction: `WithTLS` and `WithRedundancyGroups` with a `ClientAuth` other than `RequireAndVerifyClientCert`) | `client_auth` |
 | Debug | `ignoring unsolicited confirmation`, `ignoring U frame from controlled station` | `function` |
 | Error | `handler panic` (server; the session is closed) | `asdu`, `panic`, `stack` |
 | Error | `logger did not return normally` (written through `Errorf`; the entry is lost) | `method`, `value`, `stack` |

@@ -85,6 +85,23 @@ func WithASDUParams(p asdu.Params) Option {
 // with its stack and rejects only that connection, logged as "connection
 // rejected" with the reason "tls.Config callback did not return
 // normally", as for [WithAccept]; the server goes on serving the others.
+//
+// A TLS connection becomes the active connection of its redundancy group,
+// declared ([WithRedundancyGroups]) or "default", only when the tls.Config
+// verified a client certificate on it (ConnectionState().VerifiedChains
+// not empty): with tls.RequireAndVerifyClientCert, or with
+// tls.VerifyClientCertIfGiven when the client sent one. A connection
+// without one gets its STARTDT con and takes nothing over: the active
+// connection is not closed, and the events of [Server.Enqueue] stay with
+// it. TLS that authenticates the server only stays allowed; its
+// connections never become active, and [New] logs a warning once when
+// WithRedundancyGroups is set and cfg.ClientAuth is not
+// tls.RequireAndVerifyClientCert (and cfg has no GetConfigForClient). The
+// same holds for the connections of a TLS listener given to Serve. It is
+// this package's rule: IEC TS 60870-5-7:2025 7.3.2 makes the TLS
+// connections of a redundancy group independent of each other and does
+// not set it. [Server.Broadcast], [Session.Send] and the answers to
+// requests do not depend on it.
 func WithTLS(cfg *tls.Config) Option {
 	return func(o *options) { o.tls = cfg }
 }
