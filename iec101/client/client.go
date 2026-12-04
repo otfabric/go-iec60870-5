@@ -86,7 +86,31 @@ type Config struct {
 	// [telecontrol.ErrBusy] and [telecontrol.ErrPending]. The answer
 	// itself, the loss of the link and Close release it earlier. Zero or
 	// negative means RequestTimeout.
+	//
+	// When it passes the request is released and the link stays up: an
+	// answer that arrives later than RequestTimeout and AbandonTimeout
+	// together can still be taken by a later request it is a mirror of
+	// (telecontrol.Mirrored limits which: a confirmation of ON is not
+	// taken for OFF, nor one of a select for an execute, but one of a set
+	// point is taken for a set point of another value). Set
+	// AbandonTimeout above the longest time the station takes to answer;
+	// OnEnded tells of every request released without its answer.
 	AbandonTimeout time.Duration
+	// OnEnded, when set, is told of every request that returned without
+	// its answer (at its deadline, say), once it is released: its answer
+	// arrived late (the answer is also given to the Handler), or it did
+	// not and the outcome is unknown, released by AbandonTimeout, the loss
+	// of the link or Close ([telecontrol.Ended]). It matters for commands:
+	// after an unknown outcome, read the state of the process before
+	// acting on it.
+	//
+	// It runs on the Handler's goroutine, one call at a time, between the
+	// Handler's calls and not in order with them, and is subject to what
+	// the Handler is: it must not wait for the station, a request method
+	// called from it returns [iec101.ErrInHandler], it may call Close, and
+	// one that does not return normally closes the client. What is
+	// released by Close is told before OnState reports StateClosed.
+	OnEnded func(e telecontrol.Ended)
 
 	// Handler receives every monitor-direction ASDU that is not a mirror of
 	// a waiting request: spontaneous and cyclic data, the data that answers
@@ -144,6 +168,11 @@ type Client struct {
 
 	sends   chan sendReq // user data for the poller or the supervisor
 	handled chan *asdu.ASDU
+	// ended holds the events for OnEnded, which deliver takes when
+	// endedSig is signalled and finish takes at the close.
+	endedMu  sync.Mutex
+	ended    []telecontrol.Ended
+	endedSig chan struct{}
 
 	mu     sync.Mutex
 	state  iec101.State
@@ -202,15 +231,19 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		cfg.MaxResult = 0 // no bound
 	}
 	c := &Client{
-		cfg:     cfg,
-		log:     logx.New(cfg.Logger, "iec101.client", "link", cfg.LinkAddr),
-		sends:   make(chan sendReq),
-		handled: make(chan *asdu.ASDU, 256),
-		upCh:    make(chan struct{}),
-		kick:    make(chan struct{}, 1),
+		cfg:      cfg,
+		log:      logx.New(cfg.Logger, "iec101.client", "link", cfg.LinkAddr),
+		sends:    make(chan sendReq),
+		handled:  make(chan *asdu.ASDU, 256),
+		upCh:     make(chan struct{}),
+		kick:     make(chan struct{}, 1),
+		endedSig: make(chan struct{}, 1),
 	}
 	c.req = telecontrol.Requester{Params: p.ASDU, Send: c.send, Timeout: cfg.RequestTimeout, MaxResult: cfg.MaxResult,
 		AbandonTimeout: cfg.AbandonTimeout}
+	if cfg.OnEnded != nil {
+		c.req.OnEnded = c.queueEnded
+	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	lc := p.Link
 	if lc.Logger == nil {
@@ -354,10 +387,41 @@ func (c *Client) stopParts() error {
 	return c.pri.Shutdown()
 }
 
-// finish completes the close on the client's goroutine that ends last.
+// finish completes the close on the client's goroutine that ends last:
+// OnEnded is told of what the close released, then OnState of the close.
 func (c *Client) finish() {
-	c.setState(iec101.StateClosed, nil)
 	c.req.FailAll(iec101.ErrClosed)
+	c.tellEnded()
+	c.setState(iec101.StateClosed, nil)
+}
+
+// queueEnded queues e for OnEnded; the Requester calls it without locks
+// held.
+func (c *Client) queueEnded(e telecontrol.Ended) {
+	c.endedMu.Lock()
+	c.ended = append(c.ended, e)
+	c.endedMu.Unlock()
+	select {
+	case c.endedSig <- struct{}{}:
+	default:
+	}
+}
+
+// tellEnded tells OnEnded of the queued events, on the Handler's goroutine
+// or at the end of the close. It reports false when a call did not return
+// normally: the client is closing then.
+func (c *Client) tellEnded() bool {
+	c.endedMu.Lock()
+	events := c.ended
+	c.ended = nil
+	c.endedMu.Unlock()
+	for _, e := range events {
+		if err := c.running.Call(c.log, "OnEnded", func() { c.cfg.OnEnded(e) }); err != nil {
+			c.stop(err)
+			return false
+		}
+	}
+	return true
 }
 
 // own reports whether the caller runs on one of the client's goroutines
@@ -535,6 +599,10 @@ func (c *Client) deliverLoop() {
 					c.stop(err)
 					return
 				}
+			}
+		case <-c.endedSig:
+			if !c.tellEnded() {
+				return
 			}
 		case <-c.ctx.Done():
 			return

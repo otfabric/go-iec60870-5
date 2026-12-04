@@ -37,6 +37,104 @@ func sameObjects(p asdu.Params, req, a *asdu.ASDU) bool {
 	return true
 }
 
+// difference names how the single information object of a mirror differs
+// from its request's: "qualifier of command" when only the QU of a single,
+// double or regulating step command differs, "set point value" when only
+// the value of a set point command differs, "other" otherwise.
+func difference(req, a *asdu.ASDU) string {
+	if len(req.Objects) != 1 || len(a.Objects) != 1 {
+		return "other"
+	}
+	r, m := req.Objects[0], a.Objects[0]
+	switch r := r.(type) {
+	case asdu.SingleCommand:
+		if m, ok := m.(asdu.SingleCommand); ok && m.Qualifier != r.Qualifier {
+			m.Qualifier = r.Qualifier
+			if m == r {
+				return "qualifier of command"
+			}
+		}
+	case asdu.DoubleCommand:
+		if m, ok := m.(asdu.DoubleCommand); ok && m.Qualifier != r.Qualifier {
+			m.Qualifier = r.Qualifier
+			if m == r {
+				return "qualifier of command"
+			}
+		}
+	case asdu.StepCommand:
+		if m, ok := m.(asdu.StepCommand); ok && m.Qualifier != r.Qualifier {
+			m.Qualifier = r.Qualifier
+			if m == r {
+				return "qualifier of command"
+			}
+		}
+	case asdu.SetpointNormalized:
+		if m, ok := m.(asdu.SetpointNormalized); ok && m.Value != r.Value {
+			m.Value = r.Value
+			if m == r {
+				return "set point value"
+			}
+		}
+	case asdu.SetpointScaled:
+		if m, ok := m.(asdu.SetpointScaled); ok && m.Value != r.Value {
+			m.Value = r.Value
+			if m == r {
+				return "set point value"
+			}
+		}
+	case asdu.SetpointFloat:
+		if m, ok := m.(asdu.SetpointFloat); ok && m.Value != r.Value {
+			m.Value = r.Value
+			if m == r {
+				return "set point value"
+			}
+		}
+	}
+	return "other"
+}
+
+// otherCommands returns the commands for the object of req that differ
+// from it in what tells one command from another: the command state and
+// the S/E bit of a single, double or regulating step command, the S/E bit
+// of a set point command, the bits of a bitstring. A mirror of req must
+// not be taken as a mirror of any of them.
+func otherCommands(req *asdu.ASDU) []*asdu.ASDU {
+	var objs []asdu.InformationObject
+	switch o := req.First().(type) {
+	case asdu.SingleCommand:
+		state, sel := o, o
+		state.Value, sel.Select = !o.Value, !o.Select
+		objs = append(objs, state, sel)
+	case asdu.DoubleCommand:
+		state, sel := o, o
+		state.Value, sel.Select = asdu.DoubleOn+asdu.DoubleOff-o.Value, !o.Select
+		objs = append(objs, state, sel)
+	case asdu.StepCommand:
+		state, sel := o, o
+		state.Value, sel.Select = asdu.StepHigher+asdu.StepLower-o.Value, !o.Select
+		objs = append(objs, state, sel)
+	case asdu.SetpointNormalized:
+		o.Select = !o.Select
+		objs = append(objs, o)
+	case asdu.SetpointScaled:
+		o.Select = !o.Select
+		objs = append(objs, o)
+	case asdu.SetpointFloat:
+		o.Select = !o.Select
+		objs = append(objs, o)
+	case asdu.BitstringCommand:
+		o.Value = ^o.Value
+		objs = append(objs, o)
+	}
+	out := make([]*asdu.ASDU, 0, len(objs))
+	for _, o := range objs {
+		other := *req
+		other.Objects = []asdu.InformationObject{o}
+		out = append(out, &other)
+	}
+	return out
+}
+
 // TestRecordedMirrors pairs every recorded mirror of a station (a
 // confirmation, termination or refusal of a control-direction type) with
 // the latest request of the controlling station whose answers it could
@@ -45,7 +143,12 @@ func sameObjects(p asdu.Params, req, a *asdu.ASDU) bool {
 // out. It also counts the mirrors whose information objects differ from
 // their request's, other than those of clock synchronization, delay
 // acquisition and read and the refusals: recorded stations that confirm
-// and terminate a command with other elements than it carried.
+// and terminate a command with other elements than it carried. Every one
+// of them differs in the qualifier of command or the set point value
+// only, which telecontrol.Mirrored does not compare, and is still taken.
+// No recorded mirror of a command is taken as the mirror of a command
+// for the same object with the other command state (ON for OFF), the
+// other S/E bit (select for execute) or other bits.
 func TestRecordedMirrors(t *testing.T) {
 	// The files, by the end of their name, with the number of such
 	// mirrors. The IEC TestServer of the UOWM dataset confirms and
@@ -57,7 +160,7 @@ func TestRecordedMirrors(t *testing.T) {
 		"unknown_unknown_c-se-tc-1-2.pcap": 2,
 	}
 	p := asdu.IEC104
-	checked, other := 0, map[string]int{}
+	checked, other, kinds, refused := 0, map[string]int{}, map[string]int{}, 0
 	for _, f := range committed(t) {
 		name := strings.TrimPrefix(filepath.ToSlash(f), "../../testdata/captures/")
 		convs, err := ReadFile(f)
@@ -93,6 +196,12 @@ func TestRecordedMirrors(t *testing.T) {
 				if !telecontrol.Mirrored(p, req, a) {
 					t.Errorf("%s frame %d: %s is not taken as the mirror of %s", name, d.APDU.Frame, a, req)
 				}
+				for _, o := range otherCommands(req) {
+					refused++
+					if telecontrol.Mirrored(p, o, a) {
+						t.Errorf("%s frame %d: %s is taken as the mirror of %s", name, d.APDU.Frame, a, o)
+					}
+				}
 				identity := req.Type != asdu.C_CS_NA_1 && req.Type != asdu.C_CD_NA_1 && req.Type != asdu.C_RD_NA_1 &&
 					!a.Cause.IsUnknown() && a.Cause != asdu.CauseNotAuthorized
 				if identity && !sameObjects(p, req, a) {
@@ -103,6 +212,7 @@ func TestRecordedMirrors(t *testing.T) {
 						}
 					}
 					other[key]++
+					kinds[difference(req, a)]++
 				}
 			}
 		}
@@ -117,5 +227,12 @@ func TestRecordedMirrors(t *testing.T) {
 			t.Errorf("%s: %d mirrors with other objects than their request's, want %d", suffix, other[suffix], n)
 		}
 	}
-	t.Logf("%d recorded mirrors checked; %v with other objects than their request's", checked, other)
+	if want := map[string]int{"qualifier of command": 160, "set point value": 2}; !maps.Equal(kinds, want) {
+		t.Errorf("mirrors with other objects than their request's differ in %v, want %v", kinds, want)
+	}
+	if refused == 0 {
+		t.Error("no recorded mirror of a command checked against other commands")
+	}
+	t.Logf("%d recorded mirrors checked, against their requests and %d other commands; %v with other objects than their request's (%v)",
+		checked, refused, other, kinds)
 }

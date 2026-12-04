@@ -37,6 +37,15 @@ import (
 // The request methods act on the active connection and fail with
 // [iec104.ErrNotConnected] when there is none. A Group is safe for
 // concurrent use.
+//
+// A request belongs to the connection it was sent on, and so does a
+// request that ended without its answer ([WithAbandonTimeout]): only an
+// answer on that connection releases it. When its abandon timeout passes
+// the connection ends, as a lost one, and the group switches to a
+// standby; a switchover releases it when the station has confirmed STOPDT
+// on the connection it leaves. Either way the ended handler
+// ([WithEndedHandler]) is told its outcome is unknown, and no request on
+// another connection takes its answer.
 type Group struct {
 	// running counts the switch handler in progress, for Shutdown.
 	running        callback.Running

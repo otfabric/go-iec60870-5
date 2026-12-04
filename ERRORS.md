@@ -46,6 +46,7 @@ companion standards add their own layers, described in
 | `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `tls.Config` callback, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
 | `WithTLSCertPolicy`: Revalidate refused the TLS certificate (or panicked), or the connection is not TLS | `iec104.ErrTLSCertificateRefused`, wrapping Revalidate's error; at establishment also `ErrConnectFailed` | closed; reconnected with `WithReconnect` |
 | Peer closed, write or read failed | `iec104.ErrConnectionLost` | closed |
+| The answer of a request that ended without it did not arrive within the abandon timeout (`client.WithAbandonTimeout`) | wraps `iec104.ErrConnectionLost` and `iec104.ErrAnswerOverdue` | closed; reconnected with `WithReconnect` |
 | I frame not acknowledged or U frame not confirmed within `t1` | `iec104.ErrTimeout` | closed |
 | Malformed APDU, sequence error, I frame in STOPDT | `iec104.ErrProtocol` | closed |
 | With IEC 62351-5: more than 1 MiB of security output waits for the peer's acknowledgements | `iec104.ErrProtocol` | closed |
@@ -70,6 +71,7 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 | `ErrTimeout` | `t1` expired; the connection was closed |
 | `ErrProtocol` | The peer violated the protocol; the connection was closed |
 | `ErrBusy` | An identical request, or a conflicting STARTDT/STOPDT, is in progress |
+| `ErrAnswerOverdue` | The client ended the connection because the answer of a request that ended without it did not arrive within the abandon timeout (`client.WithAbandonTimeout`): what is sent on that connection later could be taken for a later request. Wrapped together with `ErrConnectionLost`; the ended handler (`client.WithEndedHandler`) is told the request's outcome is unknown |
 | `ErrPending` | An identical request ended without its answer and still waits for it, so that a later request does not take that answer (`client.WithAbandonTimeout`); always wrapped together with `ErrBusy` |
 | `ErrInHandler` | A request method was called from inside the client's `Handler` or state handler, where its answer cannot be delivered |
 | `ErrInvalidOption` | An option value a client or server cannot be constructed with |
@@ -354,7 +356,9 @@ negative confirmation or an "unknown ..." cause, `telecontrol.ErrBusy` for a
 request whose answers could not be told apart from a pending identical one,
 an error wrapping both `telecontrol.ErrBusy` and `telecontrol.ErrPending`
 while such a request ended without its answer and still waits for it
-(`Config.AbandonTimeout`), an error wrapping `telecontrol.ErrResultLimit` for an interrogation whose
+(`Config.AbandonTimeout`; `Config.OnEnded` is told of the request when it is
+released, with `telecontrol.ErrAnswerOverdue` when the abandon timeout released
+it), an error wrapping `telecontrol.ErrResultLimit` for an interrogation whose
 answer has more ASDUs than `Config.MaxResult` (with the ASDUs so far), and wrap `context.DeadlineExceeded` when no answer arrives within
 `Config.RequestTimeout`. A request ends at its deadline also while the link
 layer is still repeating its user data; the exchange itself runs to its

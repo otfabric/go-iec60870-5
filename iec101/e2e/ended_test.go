@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,8 +24,8 @@ type held struct{ reqs chan *asdu.ASDU }
 func (st *held) HandleASDU(_ *server.Server, a *asdu.ASDU) { st.reqs <- a }
 
 // startHeld connects a client to a held station; the client's Handler
-// passes on what it receives.
-func startHeld(t *testing.T, mode iec101.Mode) (*client.Client, *server.Server, *held, chan *asdu.ASDU) {
+// passes on what it receives. mods change the client's configuration.
+func startHeld(t *testing.T, mode iec101.Mode, mods ...func(*client.Config)) (*client.Client, *server.Server, *held, chan *asdu.ASDU) {
 	t.Helper()
 	a, b := net.Pipe()
 	p := params(mode)
@@ -35,9 +36,13 @@ func startHeld(t *testing.T, mode iec101.Mode) (*client.Client, *server.Server, 
 		t.Fatal(err)
 	}
 	got := make(chan *asdu.ASDU, 64)
-	c, err := client.New(a, client.Config{Params: p, LinkAddr: 3, OwnAddr: 1,
+	cfg := client.Config{Params: p, LinkAddr: 3, OwnAddr: 1,
 		PollInterval: 10 * time.Millisecond, RetryInterval: 50 * time.Millisecond, TestInterval: -1,
-		Handler: func(a *asdu.ASDU) { got <- a }})
+		Handler: func(a *asdu.ASDU) { got <- a }}
+	for _, mod := range mods {
+		mod(&cfg)
+	}
+	c, err := client.New(a, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,4 +222,119 @@ func TestConfirmationAcceptedOnlyForItsCommand(t *testing.T) {
 			}
 		})
 	}
+}
+
+// endedEvent waits for the next event of OnEnded.
+func endedEvent(t *testing.T, events chan telecontrol.Ended) telecontrol.Ended {
+	t.Helper()
+	select {
+	case e := <-events:
+		return e
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnEnded was not called")
+		return telecontrol.Ended{}
+	}
+}
+
+// A command released by its abandon timeout is reported with its outcome
+// unknown. Its confirmation, arriving later still, is not taken for a
+// command with the other command state or S/E bit: the station's refusal
+// of that one is its answer. A command whose confirmation arrives within
+// the abandon timeout is reported late, with that confirmation; Close
+// reports what is still waiting, before StateClosed.
+func TestEndedCommandsReported(t *testing.T) {
+	for _, mode := range []iec101.Mode{iec101.ModeUnbalanced, iec101.ModeBalanced} {
+		t.Run(mode.String(), func(t *testing.T) {
+			events := make(chan telecontrol.Ended, 16)
+			var mu sync.Mutex
+			var order []string // the calls of OnEnded and OnState(StateClosed)
+			c, s, st, got := startHeld(t, mode, func(cfg *client.Config) {
+				cfg.AbandonTimeout = 100 * time.Millisecond
+				cfg.OnEnded = func(e telecontrol.Ended) {
+					mu.Lock()
+					order = append(order, e.Request.Type.String())
+					mu.Unlock()
+					events <- e
+				}
+				cfg.OnState = func(st iec101.State, _ error) {
+					if st == iec101.StateClosed {
+						mu.Lock()
+						order = append(order, st.String())
+						mu.Unlock()
+					}
+				}
+			})
+			short := func(obj asdu.InformationObject) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				defer cancel()
+				return c.Command(ctx, ca, obj)
+			}
+			for _, tc := range []struct {
+				name      string
+				sent, now asdu.InformationObject
+			}{
+				{"on, then off", asdu.SingleCommand{IOA: 501, Value: true}, asdu.SingleCommand{IOA: 501}},
+				{"select, then execute", asdu.SingleCommand{IOA: 502, Select: true}, asdu.SingleCommand{IOA: 502}},
+			} {
+				if err := short(tc.sent); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("%s: first command: %v", tc.name, err)
+				}
+				first := heldRequest(t, st)
+				e := endedEvent(t, events)
+				if e.Request == nil || e.Request.Type != asdu.C_SC_NA_1 || e.Request.First().Address() != tc.sent.Address() ||
+					e.Late != nil || !errors.Is(e.Err, telecontrol.ErrAnswerOverdue) {
+					t.Errorf("%s: OnEnded %+v, want the first command with its outcome unknown", tc.name, e)
+				}
+				done := make(chan error, 1)
+				go func() { done <- c.Command(context.Background(), ca, tc.now) }()
+				second := heldRequest(t, st)
+				_ = s.Confirm(first)
+				a := awaitHandler(t, got, asdu.C_SC_NA_1, asdu.CauseActivationCon)
+				if o, ok := a.First().(asdu.SingleCommand); !ok || o != tc.sent {
+					t.Errorf("%s: Handler received %v, want the late confirmation", tc.name, a.Objects)
+				}
+				_ = s.Negative(second)
+				var neg *telecontrol.NegativeError
+				if err := <-done; !errors.As(err, &neg) {
+					t.Errorf("%s: second command: %v, want the station's refusal", tc.name, err)
+				}
+			}
+
+			// Late within the abandon timeout.
+			if err := short(asdu.DoubleCommand{IOA: 503, Value: asdu.DoubleOn}); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("double command: %v", err)
+			}
+			dc := heldRequest(t, st)
+			_ = s.Confirm(dc)
+			if e := endedEvent(t, events); e.Request == nil || e.Request.Type != asdu.C_DC_NA_1 || e.Late == nil ||
+				e.Late.Cause != asdu.CauseActivationCon || e.Err != nil {
+				t.Errorf("OnEnded %+v, want the double command with its late confirmation", e)
+			}
+
+			// Close releases what waits.
+			if err := c.Command(expired(), ca, asdu.StepCommand{IOA: 504, Value: asdu.StepHigher}); err == nil {
+				t.Fatal("step command with an ended context succeeded")
+			}
+			_ = c.Close()
+			if e := endedEvent(t, events); e.Request == nil || e.Request.Type != asdu.C_RC_NA_1 || e.Late != nil ||
+				!errors.Is(e.Err, iec101.ErrClosed) {
+				t.Errorf("OnEnded %+v, want the step command released by Close", e)
+			}
+			mu.Lock()
+			if n := len(order); n < 2 || order[n-2] != asdu.C_RC_NA_1.String() || order[n-1] != iec101.StateClosed.String() {
+				t.Errorf("calls %v, want OnEnded for the step command, then OnState(StateClosed)", order)
+			}
+			mu.Unlock()
+			if n := c.StaleTimeouts(); n != 2 {
+				t.Errorf("StaleTimeouts = %d, want 2", n)
+			}
+		})
+	}
+}
+
+// expired returns a context that has ended.
+func expired() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
 }

@@ -40,6 +40,9 @@ type Client struct {
 
 	// user data for the poller or the supervisor
 
+	// ended holds the events for OnEnded, which deliver takes when
+	// endedSig is signalled and finish takes at the close.
+
 	// closed while the link is up and OnState was told
 	// OnState(StateUp) returned for the current up period
 	// the link went down: re-initialize now
@@ -277,7 +280,31 @@ type Config struct {
 	// [telecontrol.ErrBusy] and [telecontrol.ErrPending]. The answer
 	// itself, the loss of the link and Close release it earlier. Zero or
 	// negative means RequestTimeout.
+	//
+	// When it passes the request is released and the link stays up: an
+	// answer that arrives later than RequestTimeout and AbandonTimeout
+	// together can still be taken by a later request it is a mirror of
+	// (telecontrol.Mirrored limits which: a confirmation of ON is not
+	// taken for OFF, nor one of a select for an execute, but one of a set
+	// point is taken for a set point of another value). Set
+	// AbandonTimeout above the longest time the station takes to answer;
+	// OnEnded tells of every request released without its answer.
 	AbandonTimeout time.Duration
+	// OnEnded, when set, is told of every request that returned without
+	// its answer (at its deadline, say), once it is released: its answer
+	// arrived late (the answer is also given to the Handler), or it did
+	// not and the outcome is unknown, released by AbandonTimeout, the loss
+	// of the link or Close ([telecontrol.Ended]). It matters for commands:
+	// after an unknown outcome, read the state of the process before
+	// acting on it.
+	//
+	// It runs on the Handler's goroutine, one call at a time, between the
+	// Handler's calls and not in order with them, and is subject to what
+	// the Handler is: it must not wait for the station, a request method
+	// called from it returns [iec101.ErrInHandler], it may call Close, and
+	// one that does not return normally closes the client. What is
+	// released by Close is told before OnState reports StateClosed.
+	OnEnded func(e telecontrol.Ended)
 
 	// Handler receives every monitor-direction ASDU that is not a mirror of
 	// a waiting request: spontaneous and cyclic data, the data that answers

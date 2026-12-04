@@ -258,3 +258,167 @@ func TestSendErrors(t *testing.T) {
 		t.Errorf("%d exchanges, %d waiting after a failed Send", n, waiting(r))
 	}
 }
+
+// A mirror carries what tells its command from another one for the same
+// object: the command state and S/E bit of a single, double or regulating
+// step command, the S/E bit of a set point, the bits of a bitstring. The
+// qualifier of command, the value of a set point and the time tag are not
+// compared.
+func TestMirroredCommands(t *testing.T) {
+	at := asdu.At(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	for _, tc := range []struct {
+		name     string
+		req, got asdu.InformationObject
+		want     bool
+	}{
+		{"single: same", asdu.SingleCommand{IOA: 5, Value: true}, asdu.SingleCommand{IOA: 5, Value: true}, true},
+		{"single: other state", asdu.SingleCommand{IOA: 5, Value: true}, asdu.SingleCommand{IOA: 5}, false},
+		{"single: select for execute", asdu.SingleCommand{IOA: 5}, asdu.SingleCommand{IOA: 5, Select: true}, false},
+		{"single: other qualifier", asdu.SingleCommand{IOA: 5, Qualifier: 10}, asdu.SingleCommand{IOA: 5, Qualifier: 2}, true},
+		{"single: other time", asdu.SingleCommand{IOA: 5, Time: at}, asdu.SingleCommand{IOA: 5, Time: asdu.At(time.Unix(0, 0))}, true},
+		{"double: same", asdu.DoubleCommand{IOA: 5, Value: asdu.DoubleOn}, asdu.DoubleCommand{IOA: 5, Value: asdu.DoubleOn}, true},
+		{"double: other state", asdu.DoubleCommand{IOA: 5, Value: asdu.DoubleOn}, asdu.DoubleCommand{IOA: 5, Value: asdu.DoubleOff}, false},
+		{"double: select for execute", asdu.DoubleCommand{IOA: 5, Value: asdu.DoubleOn},
+			asdu.DoubleCommand{IOA: 5, Value: asdu.DoubleOn, Select: true}, false},
+		{"step: same", asdu.StepCommand{IOA: 5, Value: asdu.StepLower, Qualifier: 1}, asdu.StepCommand{IOA: 5, Value: asdu.StepLower}, true},
+		{"step: other state", asdu.StepCommand{IOA: 5, Value: asdu.StepLower}, asdu.StepCommand{IOA: 5, Value: asdu.StepHigher}, false},
+		{"step: select for execute", asdu.StepCommand{IOA: 5, Select: true}, asdu.StepCommand{IOA: 5}, false},
+		{"normalized: other value", asdu.SetpointNormalized{IOA: 5, Value: 1}, asdu.SetpointNormalized{IOA: 5, Value: 2}, true},
+		{"normalized: select for execute", asdu.SetpointNormalized{IOA: 5}, asdu.SetpointNormalized{IOA: 5, Select: true}, false},
+		{"scaled: other value", asdu.SetpointScaled{IOA: 5, Value: 1}, asdu.SetpointScaled{IOA: 5, Value: 2}, true},
+		{"scaled: select for execute", asdu.SetpointScaled{IOA: 5}, asdu.SetpointScaled{IOA: 5, Select: true}, false},
+		{"float: other value", asdu.SetpointFloat{IOA: 5, Value: 1}, asdu.SetpointFloat{IOA: 5, Value: 2}, true},
+		{"float: select for execute", asdu.SetpointFloat{IOA: 5}, asdu.SetpointFloat{IOA: 5, Select: true}, false},
+		{"bitstring: same", asdu.BitstringCommand{IOA: 5, Value: 0xA5}, asdu.BitstringCommand{IOA: 5, Value: 0xA5}, true},
+		{"bitstring: other bits", asdu.BitstringCommand{IOA: 5, Value: 0xA5}, asdu.BitstringCommand{IOA: 5, Value: 0x5A}, false},
+		{"clock synchronization: other time", asdu.ClockSync{Time: at}, asdu.ClockSync{}, true},
+	} {
+		req := asdu.New(asdu.CauseActivation, 1, tc.req)
+		a := asdu.New(asdu.CauseActivationCon, 1, tc.got)
+		if got := Mirrored(p, req, a); got != tc.want {
+			t.Errorf("%s: Mirrored = %v", tc.name, got)
+		}
+	}
+	// A mirror whose object has another type than the request's.
+	a := asdu.New(asdu.CauseActivationCon, 1, asdu.SingleCommand{IOA: 5})
+	for _, o := range []asdu.InformationObject{
+		asdu.DoubleCommand{IOA: 5}, asdu.StepCommand{IOA: 5}, asdu.SetpointNormalized{IOA: 5},
+		asdu.SetpointScaled{IOA: 5}, asdu.SetpointFloat{IOA: 5}, asdu.BitstringCommand{IOA: 5},
+	} {
+		req := asdu.New(asdu.CauseActivation, 1, o)
+		a.Type = req.Type
+		if Mirrored(p, req, a) {
+			t.Errorf("%T taken for a mirror of %T", a.First(), o)
+		}
+	}
+}
+
+// A late confirmation that arrives after the abandon timeout released its
+// command is not taken by a later command for the same object with the
+// other command state or S/E bit: that command takes its own answer, the
+// station's refusal.
+func TestLateConfirmationAfterRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, then asdu.SingleCommand
+	}{
+		{"on, then off", asdu.SingleCommand{IOA: 5, Value: true}, asdu.SingleCommand{IOA: 5}},
+		{"select, then execute", asdu.SingleCommand{IOA: 6, Value: true, Select: true}, asdu.SingleCommand{IOA: 6, Value: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, sent := held()
+			r.AbandonTimeout = 10 * time.Millisecond
+			if err := r.Command(expired(), 1, tc.first, false); !errors.Is(err, context.Canceled) {
+				t.Fatalf("first command: %v", err)
+			}
+			first := <-sent
+			deadline := time.Now().Add(5 * time.Second)
+			for r.StaleTimeouts() != 1 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if waiting(r) != 0 {
+				t.Fatal("the first command was not released")
+			}
+			done := make(chan error, 1)
+			go func() { done <- r.Command(context.Background(), 1, tc.then, false) }()
+			then := <-sent
+			if r.Dispatch(first.Reply(asdu.CauseActivationCon, false)) {
+				t.Error("the late confirmation was consumed")
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("the second command returned %v with the first one's confirmation", err)
+			default:
+			}
+			if !r.Dispatch(then.Reply(asdu.CauseActivationCon, true)) {
+				t.Error("the refusal of the second command was not consumed")
+			}
+			var neg *NegativeError
+			if err := <-done; !errors.As(err, &neg) {
+				t.Errorf("second command: %v, want the station's refusal", err)
+			}
+		})
+	}
+}
+
+// OnEnded is told of every request that ended without its answer, once,
+// when it is released: by its late answer, by the abandon timeout or by
+// FailAll. It is not told of a request answered in time.
+func TestOnEnded(t *testing.T) {
+	r, sent := held()
+	events := make(chan Ended, 8)
+	r.OnEnded = func(e Ended) { events <- e }
+	next := func() Ended {
+		t.Helper()
+		select {
+		case e := <-events:
+			return e
+		case <-time.After(5 * time.Second):
+			t.Fatal("OnEnded was not called")
+			return Ended{}
+		}
+	}
+
+	// Late.
+	if err := r.Command(expired(), 1, asdu.SingleCommand{IOA: 1}, false); err == nil {
+		t.Fatal("command with an ended context succeeded")
+	}
+	req := <-sent
+	con := req.Reply(asdu.CauseActivationCon, false)
+	r.Dispatch(con)
+	if e := next(); e.Request != req || e.Late != con || e.Err != nil {
+		t.Errorf("late: %+v", e)
+	}
+	// Released by FailAll.
+	if _, err := r.Interrogate(expired(), 1, asdu.QOIStation); err == nil {
+		t.Fatal("interrogation with an ended context succeeded")
+	}
+	gi := <-sent
+	lost := errors.New("link lost")
+	r.FailAll(lost)
+	if e := next(); e.Request != gi || e.Late != nil || !errors.Is(e.Err, lost) {
+		t.Errorf("FailAll: %+v", e)
+	}
+	// Released by the abandon timeout.
+	r.AbandonTimeout = 10 * time.Millisecond
+	if _, err := r.Read(expired(), 1, 9); err == nil {
+		t.Fatal("read with an ended context succeeded")
+	}
+	rd := <-sent
+	if e := next(); e.Request != rd || e.Late != nil || !errors.Is(e.Err, ErrAnswerOverdue) {
+		t.Errorf("abandon timeout: %+v", e)
+	}
+	// Answered in time.
+	done := make(chan error, 1)
+	go func() { done <- r.Command(context.Background(), 1, asdu.SingleCommand{IOA: 2}, false) }()
+	req = <-sent
+	r.Dispatch(req.Reply(asdu.CauseActivationCon, false))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-events:
+		t.Errorf("OnEnded told of %+v", e)
+	default:
+	}
+}

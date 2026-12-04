@@ -24,6 +24,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
+	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
 // Client is the controlling station end of one IEC 60870-5-104 connection.
@@ -48,7 +49,14 @@ type Client struct {
 	phase     Phase // what the connection is doing, see Phase
 	exchanges []*exchange
 	abandoned int // exchanges in exchanges that are abandoned
-	testSeq   uint16
+	// ended are the events of released abandoned exchanges that are not
+	// queued for the ended handler yet (queueEnded).
+	ended []telecontrol.Ended
+	// back is closed when the connection the client is re-establishing
+	// after a loss is back, or the reconnection ends; nil when none is
+	// being re-established (awaitReconnect).
+	back    chan struct{}
+	testSeq uint16
 	// staleDropped and staleTimeouts count the ASDUs that answered an
 	// abandoned exchange and the abandoned exchanges released by their
 	// timeout (StaleDropped, StaleTimeouts).
@@ -113,9 +121,12 @@ type Client struct {
 	failed error // why a callback closed the client
 }
 
+// notice is a state change for the state handler or, when ended is set,
+// an event for the ended handler.
 type notice struct {
 	state iec104.State
 	err   error
+	ended *telecontrol.Ended
 }
 
 // startCall is a call of the start handler for the connection of link,
@@ -341,7 +352,7 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	close(ready)
-	c.notify(ctx, stopped, notice{iec104.StateStopped, nil})
+	c.notify(ctx, stopped, notice{state: iec104.StateStopped})
 	c.at("link-published")
 
 	if c.opts.autoStart {
@@ -370,6 +381,7 @@ func (c *Client) connect(ctx context.Context) error {
 	if alive {
 		c.dialing = false
 		c.phase = PhaseEstablished
+		c.reconnected()
 	}
 	c.mu.Unlock()
 	if closed {
@@ -559,12 +571,13 @@ func (c *Client) failPending(l *link.Link, epoch uint64, err error) {
 	c.mu.Lock()
 	var pending []*exchange
 	if c.link == l {
-		pending = c.takeExchanges(func(x *exchange) bool { return x.epoch.Load() <= epoch })
+		pending = c.takeExchanges(func(x *exchange) bool { return x.epoch.Load() <= epoch }, err)
 	}
 	c.mu.Unlock()
 	for _, x := range pending {
 		x.fail(err)
 	}
+	c.tellEnded()
 }
 
 // detach forgets l so that its OnClose callback is ignored.
@@ -784,7 +797,7 @@ func (c *Client) finish() {
 	c.mu.Lock()
 	// The link's close has normally cleared these already (onLinkClose).
 	c.link = nil
-	pending := c.takeExchanges(func(*exchange) bool { return true })
+	pending := c.takeExchanges(func(*exchange) bool { return true }, iec104.ErrClosed)
 	c.phase = PhaseIdle
 	c.mu.Unlock()
 	for _, x := range pending {
@@ -792,11 +805,12 @@ func (c *Client) finish() {
 	}
 	c.notifyMu.Lock()
 	c.mu.Lock()
+	c.queueEnded() // told before "disconnected"
 	same := c.state == iec104.StateDisconnected
 	c.state = iec104.StateDisconnected
 	c.mu.Unlock()
 	if !same {
-		c.notices = append(c.notices, notice{iec104.StateDisconnected, c.failure()})
+		c.notices = append(c.notices, notice{state: iec104.StateDisconnected, err: c.failure()})
 		c.queued++
 	}
 	if c.notifying {
@@ -1135,7 +1149,7 @@ func (c *Client) setState(ctx context.Context, s iec104.State, err error) {
 	same := c.state == s && (err == nil || s == iec104.StateDisconnected)
 	c.state = s
 	c.mu.Unlock()
-	c.notify(ctx, !same, notice{s, err})
+	c.notify(ctx, !same, notice{state: s, err: err})
 }
 
 // syncState sets the state from the data transfer state of l, unless l is
@@ -1171,13 +1185,13 @@ func (c *Client) sync(ctx context.Context, l *link.Link, deliver bool) {
 	c.mu.Unlock()
 	if !deliver {
 		if !same {
-			c.notices = append(c.notices, notice{s, nil})
+			c.notices = append(c.notices, notice{state: s})
 			c.queued++
 		}
 		c.notifyMu.Unlock()
 		return
 	}
-	c.notify(ctx, !same, notice{s, nil})
+	c.notify(ctx, !same, notice{state: s})
 }
 
 // deliverNotices delivers what is queued for the state handler, unless
@@ -1236,7 +1250,7 @@ func (c *Client) notify(ctx context.Context, add bool, n notice) {
 		next := c.notices[0]
 		c.notices = c.notices[1:]
 		c.notifyMu.Unlock()
-		c.emit(next.state, next.err)
+		c.emit(next)
 		c.notifyMu.Lock()
 		c.delivered++
 		c.wakeIdle()
@@ -1270,8 +1284,16 @@ func (c *Client) onDispatcher() bool {
 	return (l != nil && l.InCallback()) || c.handlers.has(goroutineID())
 }
 
-// emit logs and reports a state change. One call at a time: see notify.
-func (c *Client) emit(s iec104.State, err error) {
+// emit logs and reports a state change, or tells the ended handler of an
+// ended request. One call at a time: see notify.
+func (c *Client) emit(n notice) {
+	if e := n.ended; e != nil {
+		if cerr := c.running.Call(c.log, "ended handler", func() { c.opts.onEnded(*e) }); cerr != nil {
+			c.stop(cerr)
+		}
+		return
+	}
+	s, err := n.state, n.err
 	if err != nil {
 		c.log.Info("connection state", "state", s.String(), "error", err)
 	} else {
@@ -1319,12 +1341,13 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 		return
 	}
 	c.link = nil
-	pending := c.takeExchanges(func(*exchange) bool { return true })
+	pending := c.takeExchanges(func(*exchange) bool { return true }, err)
 	dialing := c.dialing
 	reconnect := c.opts.reconnect != nil && !c.closed && !local && !dialing
 	if reconnect {
 		c.dialing = true
 		c.phase = PhaseWaiting
+		c.back = make(chan struct{})
 		// Under the lock that guards closed; the caller (the link's
 		// dispatcher or the Handler's goroutine) holds workers.
 		c.workers.Hold()
@@ -1336,6 +1359,8 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 	for _, x := range pending {
 		x.fail(err)
 	}
+	// What the end of the connection released is told before the end.
+	c.tellEnded()
 	// The link is no longer the current one and its loss is not reported
 	// yet: Close must not take this for "nothing left to wait for".
 	c.at("link-detached")
@@ -1359,16 +1384,14 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 
 // dispatch hands a to the exchanges it answers. An ASDU that answers an
 // abandoned exchange goes to no other: it is counted and, when it is the
-// answer that ends that request, releases the exchange. The caller holds
-// c.mu; every ASDU reaches the Handler as well.
-func (c *Client) dispatch(a *asdu.ASDU) {
+// answer that ends that request, releases the exchange; dispatch reports
+// whether it did. The caller holds c.mu; every ASDU reaches the Handler as
+// well.
+func (c *Client) dispatch(a *asdu.ASDU) (released bool) {
 	for _, x := range c.exchanges {
 		if x.abandoned && x.match(a) {
 			c.staleDropped.Add(1)
-			if x.done(a) {
-				c.remove(x)
-			}
-			return
+			return x.done(a) && c.remove(x, a)
 		}
 	}
 	for _, x := range c.exchanges {
@@ -1379,6 +1402,7 @@ func (c *Client) dispatch(a *asdu.ASDU) {
 			}
 		}
 	}
+	return false
 }
 
 func (c *Client) onASDU(remote net.Addr, raw []byte, q *handlerQueue) {
@@ -1391,9 +1415,39 @@ func (c *Client) onASDU(remote net.Addr, raw []byte, q *handlerQueue) {
 		return
 	}
 	c.mu.Lock()
-	c.dispatch(a)
+	released := c.dispatch(a)
 	c.mu.Unlock()
+	if released {
+		c.tellEnded()
+	}
 	if !c.quiet.Load() {
 		q.put(a)
 	}
+}
+
+// queueEnded moves the events of released exchanges to the notices, behind
+// what is queued for the state handler. The caller holds notifyMu and
+// c.mu.
+func (c *Client) queueEnded() {
+	for i := range c.ended {
+		c.notices = append(c.notices, notice{ended: &c.ended[i]})
+		c.queued++
+	}
+	c.ended = nil
+}
+
+// tellEnded queues the events of released exchanges for the ended handler
+// and delivers them, unless another goroutine is delivering notices: that
+// one delivers them behind its own. It never waits.
+func (c *Client) tellEnded() {
+	c.notifyMu.Lock()
+	c.mu.Lock()
+	n := len(c.ended)
+	c.queueEnded()
+	c.mu.Unlock()
+	if n == 0 || c.notifying {
+		c.notifyMu.Unlock()
+		return
+	}
+	c.notify(context.Background(), false, notice{})
 }

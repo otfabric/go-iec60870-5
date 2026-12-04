@@ -3,12 +3,18 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
@@ -407,4 +413,256 @@ func TestEndedDirectoryCall(t *testing.T) {
 	if c.StaleDropped() != 6 {
 		t.Errorf("StaleDropped %d, want 6", c.StaleDropped())
 	}
+}
+
+// recorder records what the state and ended handlers are told, in order.
+type recorder struct {
+	mu     sync.Mutex
+	calls  []string
+	ended  []telecontrol.Ended
+	states []error // the errors told with a state
+	logs   bytes.Buffer
+}
+
+func (r *recorder) options() []Option {
+	return []Option{
+		WithEndedHandler(func(e telecontrol.Ended) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.calls = append(r.calls, "ended "+e.Request.Type.String())
+			r.ended = append(r.ended, e)
+		}),
+		WithStateHandler(func(s iec104.State, err error) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.calls = append(r.calls, s.String())
+			if err != nil {
+				r.states = append(r.states, err)
+			}
+		}),
+		WithLogger(iec60870.NewStdLogger(log.New(r, "", 0))),
+	}
+}
+
+func (r *recorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.logs.Write(p)
+}
+
+// endedEvents returns the events told so far, once there are n.
+func (r *recorder) endedEvents(t *testing.T, n int) []telecontrol.Ended {
+	t.Helper()
+	testutil.Eventually(t, "ended handler", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.ended) >= n
+	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]telecontrol.Ended(nil), r.ended...)
+}
+
+func (r *recorder) snapshot() (calls []string, states []error, logs string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.calls...), append([]error(nil), r.states...), r.logs.String()
+}
+
+// When the abandon timeout of a command that ended without its
+// confirmation passes, the client ends the connection the command was
+// sent on, as a lost one: the ended handler is told the command's outcome
+// is unknown, then the state handler of the end, and the client connects
+// anew. What the station sends on the old connection afterwards reaches
+// no request on the new one.
+func TestOverdueAnswerEndsTheConnection(t *testing.T) {
+	addr, ch := heldStation(t)
+	r := &recorder{}
+	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(100*time.Millisecond),
+		WithReconnect(Reconnect{MinDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond}))...)
+	old := abandonCommand(t, c, ch, 1, 5)
+	e := r.endedEvents(t, 1)[0]
+	if e.Request.Type != asdu.C_SC_NA_1 || e.Request.CommonAddr != 1 || e.Request.First().Address() != 5 || e.Late != nil ||
+		!errors.Is(e.Err, iec104.ErrAnswerOverdue) || !errors.Is(e.Err, iec104.ErrConnectionLost) {
+		t.Errorf("ended handler told %+v, want the command with its outcome unknown", e)
+	}
+	testutil.Eventually(t, "reconnected", func() bool {
+		calls, _, _ := r.snapshot()
+		started := 0
+		for _, call := range calls {
+			if call == iec104.StateStarted.String() {
+				started++
+			}
+		}
+		return started == 2 && c.State() == iec104.StateStarted
+	})
+	calls, states, logs := r.snapshot()
+	if len(states) == 0 || !errors.Is(states[0], iec104.ErrAnswerOverdue) {
+		t.Errorf("state handler told %v, want the end of the connection with ErrAnswerOverdue", states)
+	}
+	if i := slices.Index(calls, "ended C_SC_NA_1"); i < 0 || i+1 >= len(calls) || calls[i+1] != iec104.StateConnecting.String() {
+		t.Errorf("calls %v, want the ended command told before the end of its connection", calls)
+	}
+	if !strings.Contains(logs, "overdue") {
+		t.Errorf("not logged:\n%s", logs)
+	}
+	if n := c.StaleTimeouts(); n != 1 {
+		t.Errorf("StaleTimeouts %d, want 1", n)
+	}
+
+	// The station confirms the first command, late, on the old connection;
+	// the next command goes out on the new one and takes its own answer.
+	_ = old.s.Confirm(old.req)
+	done := make(chan error, 1)
+	go func() { done <- c.Command(context.Background(), 1, asdu.SingleCommand{IOA: 5}) }()
+	next := takeHeld(t, ch)
+	if next.s == old.s {
+		t.Fatal("the next command went out on the old connection")
+	}
+	_ = next.s.Negative(next.req)
+	var neg *iec104.NegativeError
+	if err := <-done; !errors.As(err, &neg) {
+		t.Errorf("next command: %v, want the station's refusal", err)
+	}
+	if n := c.StaleDropped(); n != 0 {
+		t.Errorf("StaleDropped %d, want 0: nothing arrives on an ended connection", n)
+	}
+}
+
+// A command whose confirmation arrives within the abandon timeout is told
+// late, with its confirmation, and its connection goes on.
+func TestAnsweredInTimeKeepsTheConnection(t *testing.T) {
+	addr, ch := heldStation(t)
+	r := &recorder{}
+	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(200*time.Millisecond))...)
+	h := abandonCommand(t, c, ch, 1, 5)
+	_ = h.s.Confirm(h.req)
+	e := r.endedEvents(t, 1)[0]
+	if e.Request.First().Address() != 5 || e.Late == nil || e.Late.Cause != asdu.CauseActivationCon || e.Err != nil {
+		t.Errorf("ended handler told %+v, want the command with its late confirmation", e)
+	}
+	time.Sleep(300 * time.Millisecond) // past the abandon timeout
+	if n, s := c.StaleTimeouts(), c.State(); n != 0 || s != iec104.StateStarted {
+		t.Errorf("StaleTimeouts %d, state %s; want 0 and the connection started", n, s)
+	}
+	if _, states, _ := r.snapshot(); len(states) != 0 {
+		t.Errorf("the connection ended: %v", states)
+	}
+	go func() { _ = c.Command(context.Background(), 1, asdu.SingleCommand{IOA: 6}) }()
+	if next := takeHeld(t, ch); next.s != h.s {
+		t.Error("the next command went out on another connection")
+	} else {
+		_ = next.s.Confirm(next.req)
+	}
+}
+
+// Close during the abandon timeout releases the command, which the ended
+// handler is told of before "disconnected"; the timer ends nothing.
+func TestCloseDuringAbandonTimeout(t *testing.T) {
+	addr, ch := heldStation(t)
+	r := &recorder{}
+	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(100*time.Millisecond))...)
+	abandonCommand(t, c, ch, 1, 5)
+	_ = c.Close()
+	e := r.endedEvents(t, 1)[0]
+	if e.Late != nil || !errors.Is(e.Err, iec104.ErrClosed) {
+		t.Errorf("ended handler told %+v, want the command released by Close", e)
+	}
+	time.Sleep(200 * time.Millisecond) // past the abandon timeout
+	calls, states, _ := r.snapshot()
+	if n := len(calls); n < 2 || calls[n-2] != "ended C_SC_NA_1" || calls[n-1] != iec104.StateDisconnected.String() {
+		t.Errorf("calls %v, want the ended command, then disconnected", calls)
+	}
+	if len(states) != 0 || c.StaleTimeouts() != 0 {
+		t.Errorf("states %v, StaleTimeouts %d after Close", states, c.StaleTimeouts())
+	}
+}
+
+// The end of the started period and of the connection tell the ended
+// handler of the requests they release, with their reason.
+func TestEndedHandlerToldOfReleases(t *testing.T) {
+	addr, ch := heldStation(t)
+	r := &recorder{}
+	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(time.Minute))...)
+	abandonCommand(t, c, ch, 1, 5)
+	if err := c.StopDT(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e := r.endedEvents(t, 1)[0]; e.Late != nil || !errors.Is(e.Err, iec104.ErrNotStarted) {
+		t.Errorf("at STOPDT: %+v", e)
+	}
+	if err := c.StartDT(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h := abandonCommand(t, c, ch, 1, 6)
+	_ = h.s.Close()
+	if e := r.endedEvents(t, 2)[1]; e.Request.First().Address() != 6 || e.Late != nil || !errors.Is(e.Err, iec104.ErrConnectionLost) {
+		t.Errorf("at the end of the connection: %+v", e)
+	}
+}
+
+// TestOverdueAfterRelease: a timer that fired while the exchange was being
+// released does nothing; the connection stays up and nothing is counted.
+func TestOverdueAfterRelease(t *testing.T) {
+	c := &Client{}
+	c.overdue(&exchange{})
+	if n := c.StaleTimeouts(); n != 0 {
+		t.Errorf("StaleTimeouts = %d, want 0", n)
+	}
+}
+
+// TestAwaitReconnect: the next attempt of a retried request waits for the
+// reconnect after the connection of the previous attempt was ended, bounded
+// by the request timeout and Close.
+func TestAwaitReconnect(t *testing.T) {
+	newClient := func() *Client {
+		o := defaultOptions()
+		o.requestTimeout = 20 * time.Millisecond
+		return &Client{opts: o, closeCh: make(chan struct{}), back: make(chan struct{})}
+	}
+	t.Run("connection not ended", func(t *testing.T) {
+		c := newClient()
+		c.back = nil
+		if !c.awaitReconnect(t.Context()) {
+			t.Error("awaitReconnect = false, want true")
+		}
+	})
+	t.Run("reconnected", func(t *testing.T) {
+		c := newClient()
+		c.reconnected()
+		if !c.awaitReconnect(t.Context()) {
+			t.Error("awaitReconnect = false, want true")
+		}
+	})
+	t.Run("not back within the request timeout", func(t *testing.T) {
+		c := newClient()
+		start := time.Now()
+		if !c.awaitReconnect(t.Context()) {
+			t.Error("awaitReconnect = false, want true: the attempt goes on and fails as not connected")
+		}
+		if d := time.Since(start); d < 20*time.Millisecond {
+			t.Errorf("returned after %s, before the request timeout", d)
+		}
+	})
+	t.Run("closed", func(t *testing.T) {
+		c := newClient()
+		c.opts.requestTimeout = time.Minute
+		go func() {
+			c.mu.Lock()
+			c.closed = true
+			c.mu.Unlock()
+			close(c.closeCh)
+		}()
+		if c.awaitReconnect(t.Context()) {
+			t.Error("awaitReconnect = true after Close, want false")
+		}
+	})
+	t.Run("context ended", func(t *testing.T) {
+		c := newClient()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if c.awaitReconnect(ctx) {
+			t.Error("awaitReconnect = true with an ended context, want false")
+		}
+	})
 }

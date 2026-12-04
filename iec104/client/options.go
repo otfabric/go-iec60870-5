@@ -15,6 +15,7 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/sec"
+	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
 // Handler receives the ASDUs the controlled station sends.
@@ -83,6 +84,7 @@ type options struct {
 	originator uint8
 	handler    Handler
 	onState    func(iec104.State, error)
+	onEnded    func(telecontrol.Ended)
 	logger     iec60870.Logger
 	metrics    iec104.Metrics
 	dialer     Dialer
@@ -205,6 +207,30 @@ func WithHandler(h Handler) Option {
 // that call, and the method returns its own result.
 func WithStateHandler(f func(state iec104.State, err error)) Option {
 	return func(o *options) { o.onState = f }
+}
+
+// WithEndedHandler registers a callback that is told of every request that
+// returned without its answer (at its deadline, say, or when its context
+// was cancelled) once it is released ([telecontrol.Ended]): its answer
+// arrived late (Late, which the [Handler] receives as well), or it did not
+// and the outcome is unknown (Err says why: the abandon timeout ended the
+// connection, [iec104.ErrAnswerOverdue]; the connection or the started
+// period ended; the client was closed). The requests released by the end
+// of a connection are told before the state handler is told of that end.
+//
+// It matters for commands: a command whose outcome is unknown may or may
+// not have operated the process. After such an event, and after a
+// reconnect, read the state of the process ([Client.Interrogate],
+// [Client.Read]) before acting on it.
+//
+// The calls are delivered as the state handler's are ([WithStateHandler]),
+// in one order with them, one at a time; they may run on the goroutine
+// that receives from the connection, so the callback should return soon.
+// It may call [Client.Send], [Client.State] and [Client.Close]; the
+// request methods return [iec104.ErrInHandler]. One that does not return
+// normally closes the client, as for the [Handler].
+func WithEndedHandler(f func(e telecontrol.Ended)) Option {
+	return func(o *options) { o.onEnded = f }
 }
 
 // WithLogger sets the logger. Nil, the default, disables logging. A call of
@@ -358,7 +384,10 @@ type Retry struct {
 // An attempt that ended without its answer stays registered for it
 // ([WithAbandonTimeout]): the next attempt waits until that answer has
 // arrived or the wait has ended, bounded by the caller's context and
-// Close, so that it does not take the answer of the earlier attempt.
+// Close, so that it does not take the answer of the earlier attempt. When
+// that wait ended the connection ([iec104.ErrAnswerOverdue]), the next
+// attempt also waits for the reconnect, bounded by the request timeout,
+// the caller's context and Close.
 //
 // With retries enabled the request timeout bounds each attempt, also when
 // the caller's context has a deadline; that deadline bounds the whole call.
@@ -428,10 +457,33 @@ func WithRequestTimeout(d time.Duration) Option {
 // address) returns an error wrapping [iec104.ErrBusy] and
 // [iec104.ErrPending]; [WithRetry] waits for it instead. The answer that
 // ends the request, the end of the started period or of the connection,
-// and Close release it earlier. At most [telecontrol.MaxAbandoned]
-// requests wait so; while they do every new request returns that error.
-// Zero or negative means the request timeout ([WithRequestTimeout]), or
-// [telecontrol.DefaultAbandonTimeout] without one.
+// and Close release it. At most [telecontrol.MaxAbandoned] requests wait
+// so; while they do every new request returns that error. Zero or
+// negative means the request timeout ([WithRequestTimeout]), or
+// [telecontrol.DefaultAbandonTimeout] without one: the wait is always
+// bounded.
+//
+// When the abandon timeout passes without the answer, the client ends the
+// connection the request was sent on, with an error wrapping
+// [iec104.ErrAnswerOverdue] and [iec104.ErrConnectionLost], logged at Warn
+// and counted by [Client.StaleTimeouts]: an answer the station sends later
+// would arrive on that connection, where a later request could take it
+// for its own (a set point's confirmation does not tell its value). No
+// option turns this off, with or without [WithSecurity]. The end takes
+// the path of any lost connection: the requests still waiting on it fail
+// with that error, the state handler is told, the ended handler
+// ([WithEndedHandler]) is told of the released requests first, and with
+// [WithReconnect] the client connects anew. In a [Group] it is the loss
+// of that connection: when it was the active one, the group starts data
+// transfer on a standby and establishes the lost one again in the
+// background. A switchover ([Group.Switchover]) ends the started period
+// of the connection it leaves, after the station's confirmation of
+// STOPDT and what the station sent before it: the requests that ended on
+// that connection without their answer are released then (their outcome
+// unknown, [WithEndedHandler]), and a request on the new active connection
+// cannot take an answer sent on the old one.
+//
+// Choose it above the longest time the station takes to answer.
 func WithAbandonTimeout(d time.Duration) Option {
 	return func(o *options) { o.abandonTimeout = d }
 }
