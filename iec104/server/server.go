@@ -239,12 +239,11 @@ func (s *Server) admit(conn net.Conn) bool {
 	sessionsFull := !closed && !pendingFull &&
 		s.opts.maxSessions > 0 && len(s.sessions)+len(s.admitting) >= s.opts.maxSessions
 	switch {
-	case closed:
 	case pendingFull:
 		s.refusedPending++
 	case sessionsFull:
 		s.refusedSessions++
-	default:
+	case !closed:
 		s.admitting[conn] = struct{}{}
 	}
 	if (pendingFull || sessionsFull) && !s.reporting {
