@@ -39,9 +39,9 @@ type Station struct {
 // StartGroup listen on: the loopback interface, which the e2e suites dial
 // ([Station.Loopback]), and no other, so that no process listening on a
 // specific address of the same port takes their connections. The interop
-// suites set it to "0.0.0.0:0" before their first test: a client container
-// reaches the station through the Docker host gateway, which on Linux is
-// the bridge address, not loopback.
+// suites set it to dockerhost.ListenAddr before their first test: a client
+// container reaches the station through the Docker host gateway, which on
+// Linux is the bridge address, not loopback.
 var ListenAddr = "127.0.0.1:0"
 
 // FirstUploadIOA is the first address the station takes files at when the

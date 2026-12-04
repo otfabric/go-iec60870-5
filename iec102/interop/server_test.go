@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/otfabric/go-iec60870-5/internal/testutil/dockerhost"
 )
 
 // TestReferenceClientAgainstServer runs every client operation of the client
@@ -33,7 +35,7 @@ func TestReferenceClientAgainstServer(t *testing.T) {
 func clientAgainstServer(t *testing.T, a adapter) {
 	f := loadFixture(t, a)
 	st := newStation(t, f)
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	ln, err := net.Listen("tcp", dockerhost.ListenAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
