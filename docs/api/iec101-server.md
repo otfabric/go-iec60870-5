@@ -261,6 +261,7 @@ type Server struct {
 
 	// unbalanced
 	// balanced
+	// built is closed when New has stored sec or bal (see station).
 
 	// unbalanced queues
 	// balanced queue

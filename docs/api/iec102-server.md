@@ -256,6 +256,7 @@ OnRequest is called synchronously on the goroutine that serves the requests, bef
 type Server struct {
 	// running counts the callbacks in progress, for Shutdown.
 
+	// closed when New has stored sec (see station)
 	// largest ASDU one frame carries
 
 	// tail completes the close on the last of the server's goroutines:

@@ -131,6 +131,8 @@ type Server struct {
 
 	sec *link.Secondary // unbalanced
 	bal *link.Balanced  // balanced
+	// built is closed when New has stored sec or bal (see station).
+	built chan struct{}
 
 	mu       sync.Mutex
 	class    [2][][]byte // unbalanced queues
@@ -192,6 +194,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		in:        make(chan received, 64),
 		up:        make(chan struct{}, 1),
 		notifying: make(chan struct{}, 1),
+		built:     make(chan struct{}),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tail = lifecycle.NewTail(s.finish)
@@ -213,6 +216,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", iec101.ErrInvalidConfig, err)
 	}
+	close(s.built)
 	s.tail.Go(s.handle)
 	if s.bal != nil {
 		s.tail.Go(s.runBalanced)
@@ -262,11 +266,17 @@ func (s *Server) own() bool {
 	return id == s.handlerID.Load() || id == s.superID.Load() || s.running.Inside() || s.tail.Finishing()
 }
 
+// station waits until New has stored the link station. New starts the
+// link before it can store it, and a frame the link reads at once can
+// reach the server's methods on the link's reader before New has stored it.
+func (s *Server) station() { <-s.built }
+
 // stopParts stops the station's parts without waiting for them, for the
 // first close: the handler goroutine and the supervisor end with ctx, the
 // link with its Shutdown.
 func (s *Server) stopParts() error {
 	s.cancel()
+	s.station()
 	if s.bal != nil {
 		return s.bal.Shutdown()
 	}
@@ -295,6 +305,7 @@ func (s *Server) stop(err error) {
 // transport fails (for example the TCP connection to a terminal server
 // closes). Err tells which.
 func (s *Server) Done() <-chan struct{} {
+	s.station()
 	if s.bal != nil {
 		return s.bal.Done()
 	}
@@ -311,6 +322,7 @@ func (s *Server) Err() error {
 	if failed != nil {
 		return failed
 	}
+	s.station()
 	if s.bal != nil {
 		return s.bal.Err()
 	}
@@ -451,6 +463,7 @@ func (s *Server) ended() error {
 // because its queue to the Handler was full: no answer tells the
 // controlling station.
 func (s *Server) NoReplyDropped() uint64 {
+	s.station()
 	if s.bal != nil {
 		return s.bal.NoReplyDropped()
 	}
@@ -460,6 +473,7 @@ func (s *Server) NoReplyDropped() uint64 {
 // Pending returns the number of queued ASDUs of class c (unbalanced) or
 // in the send queue (balanced).
 func (s *Server) Pending(c Class) int {
+	s.station()
 	if s.bal != nil {
 		return len(s.out)
 	}

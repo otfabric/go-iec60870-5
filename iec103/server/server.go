@@ -207,6 +207,7 @@ type Server struct {
 	ca      uint8
 	log     *logx.Logger
 	sec     *link.Secondary
+	built   chan struct{} // closed when New has stored sec (see station)
 
 	mu         sync.Mutex
 	class      [2][]queued
@@ -312,6 +313,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		notifying: make(chan struct{}, 1),
 		up:        make(chan struct{}, 1),
 		room:      make(chan struct{}, 1),
+		built:     make(chan struct{}),
 	}
 	if s.ca == 0 {
 		s.ca = cfg.LinkAddr
@@ -338,6 +340,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", iec103.ErrInvalidConfig, err)
 	}
+	close(s.built)
 	s.tail.Go(s.handle)
 	return s, nil
 }
@@ -371,10 +374,16 @@ func (s *Server) own() bool {
 	return callback.Goroutine() == s.handleID.Load() || s.running.Inside() || s.tail.Finishing()
 }
 
+// station waits until New has stored the link station. New starts the
+// link before it can store it, and a frame the link reads at once can
+// reach the server's methods on the link's reader before New has stored it.
+func (s *Server) station() { <-s.built }
+
 // stopParts stops the server's parts without waiting for them, for the
 // first close.
 func (s *Server) stopParts() error {
 	s.cancel()
+	s.station()
 	return s.sec.Shutdown()
 }
 
@@ -397,7 +406,10 @@ func (s *Server) stop(err error) {
 
 // Done is closed when the station stops: after Close, a transport
 // failure, or a callback that did not return normally. Err tells which.
-func (s *Server) Done() <-chan struct{} { return s.sec.Done() }
+func (s *Server) Done() <-chan struct{} {
+	s.station()
+	return s.sec.Done()
+}
 
 // Err returns the error that stopped the station: the transport's, or that
 // of a callback that did not return normally (wrapping
@@ -409,6 +421,7 @@ func (s *Server) Err() error {
 	if failed != nil {
 		return failed
 	}
+	s.station()
 	return s.sec.Err()
 }
 
@@ -543,7 +556,10 @@ func (s *Server) ended() error {
 // (function 4, addressed or broadcast, a broadcast time synchronization
 // among them) the station lost since it started because its queue to the
 // Handler was full: no answer tells the controlling system.
-func (s *Server) NoReplyDropped() uint64 { return s.sec.NoReplyDropped() }
+func (s *Server) NoReplyDropped() uint64 {
+	s.station()
+	return s.sec.NoReplyDropped()
+}
 
 // Pending returns the number of queued ASDUs of class c.
 func (s *Server) Pending(c Class) int {

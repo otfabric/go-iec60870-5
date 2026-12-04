@@ -324,6 +324,8 @@ OnRequest is called synchronously: for an undecodable ASDU on the link's reader,
 type Server struct {
 	// running counts the callbacks in progress, for Shutdown.
 
+	// closed when New has stored sec (see station)
+
 	// the start identification was sent
 	// a general command waits for its acknowledgement
 

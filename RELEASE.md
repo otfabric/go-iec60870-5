@@ -1,5 +1,30 @@
 # Release notes
 
+## v0.20.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.20.0
+
+A fix of the serial servers. The API is unchanged.
+
+### Fixed
+
+- iec101 server (both modes) and iec103 server: a frame that arrives
+  while `New` runs no longer stops the station. `New` starts the link
+  before it stores the link station in the server, and the link reads a
+  frame that is already waiting at once: a reset of the link or of the
+  user process queues the end of initialization (iec101) or the
+  identification (iec103), which read the link station before it was
+  stored. The station could then stop with an error wrapping
+  `ErrClosed`, and the read was not ordered against the store. Every
+  method that uses the link station now waits until `New` has stored
+  it; the iec102 server, whose link callbacks do not use it, gets the
+  same guard. Regression tests `TestFrameWhileNewRuns` in `iec101/server`
+  (both modes), `iec102/server` and `iec103/server`: the iec101 and
+  iec103 ones fail at v0.20.0 under `-race`.
+
+---
+
 ## v0.20.0
 
 **Date:** 2026-12-04

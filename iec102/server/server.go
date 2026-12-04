@@ -153,7 +153,8 @@ type Server struct {
 	cfg     Config
 	log     *logx.Logger
 	sec     *link.Secondary
-	budget  int // largest ASDU one frame carries
+	built   chan struct{} // closed when New has stored sec (see station)
+	budget  int           // largest ASDU one frame carries
 
 	mu    sync.Mutex
 	queue [][]byte
@@ -217,6 +218,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		notifying: make(chan struct{}, 1),
 		room:      make(chan struct{}, 1),
 		up:        make(chan struct{}, 1),
+		built:     make(chan struct{}),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	lc := cfg.Link
@@ -235,6 +237,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("%w: %w", iec102.ErrInvalidConfig, err)
 	}
 	s.sec = sec
+	close(s.built)
 	s.tail.Go(s.work)
 	return s, nil
 }
@@ -279,10 +282,16 @@ func (s *Server) own() bool {
 	return callback.Goroutine() == s.workID.Load() || s.running.Inside() || s.tail.Finishing()
 }
 
+// station waits until New has stored the link station. New starts the
+// link before it can store it, and a frame the link reads at once can
+// reach the server's methods on the link's reader before New has stored it.
+func (s *Server) station() { <-s.built }
+
 // stopParts stops the server's parts without waiting for them, for the
 // first close.
 func (s *Server) stopParts() error {
 	s.cancel()
+	s.station()
 	return s.sec.Shutdown()
 }
 
@@ -305,7 +314,10 @@ func (s *Server) stop(err error) {
 
 // Done is closed when the station stops: after Close, a transport
 // failure, or a callback that did not return normally. Err tells which.
-func (s *Server) Done() <-chan struct{} { return s.sec.Done() }
+func (s *Server) Done() <-chan struct{} {
+	s.station()
+	return s.sec.Done()
+}
 
 // NotQueued returns how many answers were not queued whole since the
 // server started (each also logged as "answer not queued"): the queue was
@@ -315,7 +327,10 @@ func (s *Server) NotQueued() uint64 { return s.notQueued.Load() }
 // NoReplyDropped returns how many messages of user data without reply
 // (function 4) the station lost since it started because its queue of
 // requests was full: no answer tells the controlling station.
-func (s *Server) NoReplyDropped() uint64 { return s.sec.NoReplyDropped() }
+func (s *Server) NoReplyDropped() uint64 {
+	s.station()
+	return s.sec.NoReplyDropped()
+}
 
 // Err returns the error that stopped the station: the transport's, or that
 // of a callback that did not return normally (wrapping
@@ -327,6 +342,7 @@ func (s *Server) Err() error {
 	if failed != nil {
 		return failed
 	}
+	s.station()
 	return s.sec.Err()
 }
 
