@@ -575,6 +575,7 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 	if err != nil {
 		return nil, err
 	}
+	caller := ctx
 	ctx, release, err := c.acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -592,7 +593,7 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 		}
 	}
 	if u := c.getAbandoned(); u != nil {
-		if err := c.drain(ctx, u, &notes); err != nil {
+		if err := c.drain(ctx, caller, u, &notes); err != nil {
 			return nil, err
 		}
 	}
@@ -723,14 +724,14 @@ func (c *Client) ends(u *unfinished, r *iec102.ASDU) bool {
 // it: the station may still be building the answer. drain gives up with
 // iec102.ErrUnfinishedAnswer after Config.RequestTimeout, whatever ctx
 // allows, and then forgets u: the station may have lost the request, and
-// the client must stay usable. When ctx ends first, u stays recorded for
-// the next request.
-func (c *Client) drain(ctx context.Context, u *unfinished, notes *requestNotes) error {
+// the client must stay usable. When caller, the context the application
+// gave the request, ends first, u stays recorded for the next request.
+func (c *Client) drain(ctx, caller context.Context, u *unfinished, notes *requestNotes) error {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
 	defer cancel()
 	addr := c.cfg.LinkAddr
 	bound := func(err error) error {
-		if c.ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if c.ctx.Err() == nil && caller.Err() == nil && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			// The station may have lost the request (a restart, say):
 			// this request fails, and the next one is no longer held.
 			c.setAbandoned(nil)

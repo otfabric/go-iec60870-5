@@ -657,3 +657,22 @@ func TestTurnEnds(t *testing.T) {
 		t.Errorf("synchronization waiting for its turn at Close: %v, want ErrClosed", err)
 	}
 }
+
+// A request that ends after the client closed, or that was released
+// already, is not held.
+func TestSettleAfterClose(t *testing.T) {
+	c, _, _ := startPaced(t, Config{})
+	w, err := c.watch("", func(*iec103.ASDU) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	c.settle(w, false, context.DeadlineExceeded)
+	c.settle(w, false, context.DeadlineExceeded) // released already: nothing
+	c.mu.Lock()
+	n := len(c.waiters)
+	c.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d waiters left after Close", n)
+	}
+}

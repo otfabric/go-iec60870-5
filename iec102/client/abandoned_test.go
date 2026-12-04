@@ -276,3 +276,32 @@ func TestEndsOfUnfinishedAnswer(t *testing.T) {
 		t.Error("the termination does not end the answer")
 	}
 }
+
+// A request whose own context ends while it drains an ended answer
+// returns its context's error, and the ended answer stays recorded: the
+// next request drains it.
+func TestDrainEndsWithTheCallersContext(t *testing.T) {
+	st := &scripted{t: t}
+	st.script = func(n int, q iec102.Read) [][]byte {
+		if n == 1 {
+			return answer(t, q, [][2]int{{1, 1}, {2, 2}, {3, 3}}, nil, true)
+		}
+		return answer(t, q, [][2]int{{20, 20}}, nil, false)
+	}
+	var cancel context.CancelFunc
+	c := startScripted(t, st, Config{RequestTimeout: time.Second}, 2, &cancel)
+	ctx1, c1 := context.WithCancel(tctx(t))
+	cancel = c1
+	abandon(t, c, ctx1, readOf(1, 3))
+	short, stop := context.WithTimeout(tctx(t), 100*time.Millisecond)
+	defer stop()
+	if _, err := c.ReadTotals(short, 11, readOf(20, 20)); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, iec102.ErrUnfinishedAnswer) {
+		t.Fatalf("read whose context ends while draining: %v, want DeadlineExceeded", err)
+	}
+	if n := c.StaleTimeouts(); n != 0 {
+		t.Errorf("StaleTimeouts = %d, want 0: the ended answer is still awaited", n)
+	}
+	if _, err := c.ReadTotals(tctx(t), 11, readOf(20, 20)); !errors.Is(err, iec102.ErrUnfinishedAnswer) {
+		t.Fatalf("next read: %v, want ErrUnfinishedAnswer after draining up to the bound", err)
+	}
+}
