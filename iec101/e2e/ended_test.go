@@ -356,10 +356,13 @@ func TestEndedHeldAcrossLinkReinit(t *testing.T) {
 	for _, mode := range []iec101.Mode{iec101.ModeUnbalanced, iec101.ModeBalanced} {
 		t.Run(mode.String(), func(t *testing.T) {
 			var line *flaky
+			// The abandon timeout is far above the test's length: 18 is held
+			// across the link loss by that rule alone, not released by its
+			// timeout however long the link takes to go down and come up.
 			c, s, st, got := startHeldOn(t, mode, func(rw io.ReadWriteCloser) io.ReadWriteCloser {
 				line = &flaky{ReadWriteCloser: rw}
 				return line
-			})
+			}, func(cfg *client.Config) { cfg.AbandonTimeout = time.Minute })
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			err := c.Command(ctx, ca, asdu.SetpointScaled{IOA: 600, Value: 18})
 			cancel()
@@ -369,7 +372,9 @@ func TestEndedHeldAcrossLinkReinit(t *testing.T) {
 			first := heldRequest(t, st)
 
 			line.off.Store(true)
-			_ = c.TestCommand(context.Background(), ca) // into the cut line: the link goes down
+			tctx, tcancel := context.WithTimeout(context.Background(), time.Second)
+			_ = c.TestCommand(tctx, ca) // into the cut line: the link goes down
+			tcancel()
 			deadline := time.Now().Add(5 * time.Second)
 			for c.State() == iec101.StateUp {
 				if time.Now().After(deadline) {
