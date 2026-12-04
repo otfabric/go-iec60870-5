@@ -40,29 +40,31 @@ func within[T any](t *testing.T, ch <-chan T, what string) T {
 // L10: the Handler calls Close itself. Close returns at once, the request
 // in progress ends with ErrClosed, Done closes and Err stays nil.
 func TestCloseFromHandlerSynchronously(t *testing.T) {
-	t.Cleanup(leakcheck.Check(t))
-	foreign := enc(t, iec102.New(iec102.CauseSpontaneous, 2, 0, iec102.Raw{Data: []byte{1}}))
-	st := &station{answers: [][]byte{foreign}} // never the answer
-	closed := make(chan error, 1)
-	var once sync.Once
-	var c *Client
-	ready := make(chan struct{})
-	c, _ = counted(t, st, func(cfg *Config) {
-		cfg.Handler = func(*iec102.ASDU) {
-			<-ready
-			once.Do(func() { closed <- c.Close() })
+	for _, how := range closeHows {
+		t.Cleanup(leakcheck.Check(t))
+		foreign := enc(t, iec102.New(iec102.CauseSpontaneous, 2, 0, iec102.Raw{Data: []byte{1}}))
+		st := &station{answers: [][]byte{foreign}} // never the answer
+		closed := make(chan error, 1)
+		var once sync.Once
+		var c *Client
+		ready := make(chan struct{})
+		c, _ = counted(t, st, func(cfg *Config) {
+			cfg.Handler = func(*iec102.ASDU) {
+				<-ready
+				once.Do(func() { closed <- closeBy(how, c) })
+			}
+		})
+		close(ready)
+		if _, err := c.ReadTime(tctx(t)); !errors.Is(err, iec102.ErrClosed) {
+			t.Fatalf("ReadTime: %v, want ErrClosed", err)
 		}
-	})
-	close(ready)
-	if _, err := c.ReadTime(tctx(t)); !errors.Is(err, iec102.ErrClosed) {
-		t.Fatalf("ReadTime: %v, want ErrClosed", err)
-	}
-	if err := within(t, closed, "Close from the Handler"); err != nil {
-		t.Fatal(err)
-	}
-	within(t, c.Done(), "the client to stop")
-	if err := c.Err(); err != nil {
-		t.Errorf("Err after Close: %v", err)
+		if err := within(t, closed, "Close from the Handler"); err != nil {
+			t.Fatal(err)
+		}
+		within(t, c.Done(), "the client to stop")
+		if err := c.Err(); err != nil {
+			t.Errorf("Err after Close: %v", err)
+		}
 	}
 }
 
@@ -70,37 +72,39 @@ func TestCloseFromHandlerSynchronously(t *testing.T) {
 // the close reports once OnState has returned. Every call returns and the
 // request fails with ErrClosed.
 func TestCloseFromOnState(t *testing.T) {
-	t.Cleanup(leakcheck.Check(t))
-	st := &station{}
-	var mu sync.Mutex
-	var states []iec102.State
-	var c *Client
-	ready := make(chan struct{})
-	closed := make(chan struct{})
-	c, _ = counted(t, st, func(cfg *Config) {
-		cfg.OnState = func(s iec102.State, _ error) {
-			<-ready
-			mu.Lock()
-			states = append(states, s)
-			mu.Unlock()
-			_ = c.Close()
-			if s == iec102.StateClosed {
-				close(closed)
+	for _, how := range closeHows {
+		t.Cleanup(leakcheck.Check(t))
+		st := &station{}
+		var mu sync.Mutex
+		var states []iec102.State
+		var c *Client
+		ready := make(chan struct{})
+		closed := make(chan struct{})
+		c, _ = counted(t, st, func(cfg *Config) {
+			cfg.OnState = func(s iec102.State, _ error) {
+				<-ready
+				mu.Lock()
+				states = append(states, s)
+				mu.Unlock()
+				_ = closeBy(how, c)
+				if s == iec102.StateClosed {
+					close(closed)
+				}
 			}
+		})
+		close(ready)
+		done := make(chan error, 1)
+		go func() { _, err := c.ReadTime(tctx(t)); done <- err }()
+		if err := within(t, done, "the request whose OnState closes the client"); !errors.Is(err, iec102.ErrClosed) {
+			t.Fatalf("ReadTime: %v, want ErrClosed", err)
 		}
-	})
-	close(ready)
-	done := make(chan error, 1)
-	go func() { _, err := c.ReadTime(tctx(t)); done <- err }()
-	if err := within(t, done, "the request whose OnState closes the client"); !errors.Is(err, iec102.ErrClosed) {
-		t.Fatalf("ReadTime: %v, want ErrClosed", err)
-	}
-	within(t, c.Done(), "the client to stop")
-	within(t, closed, "StateClosed")
-	mu.Lock()
-	defer mu.Unlock()
-	if n := len(states); n < 2 || states[0] != iec102.StateUp || states[n-1] != iec102.StateClosed {
-		t.Errorf("states %v, want up first and closed last", states)
+		within(t, c.Done(), "the client to stop")
+		within(t, closed, "StateClosed")
+		mu.Lock()
+		defer mu.Unlock()
+		if n := len(states); n < 2 || states[0] != iec102.StateUp || states[n-1] != iec102.StateClosed {
+			t.Errorf("states %v, want up first and closed last", states)
+		}
 	}
 }
 

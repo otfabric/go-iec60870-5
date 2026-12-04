@@ -66,33 +66,35 @@ func pair(t *testing.T, cfg Config, scfg server.Config) (*Client, *server.Server
 // once, without waiting for the goroutine it runs on, the client stops,
 // and Err stays nil.
 func TestCloseFromCallbacksSynchronously(t *testing.T) {
-	for _, name := range []string{"Handler", "OnState"} {
-		t.Run(name, func(t *testing.T) {
-			t.Cleanup(leakcheck.Check(t))
-			closed, ready := make(chan error, 1), make(chan struct{})
-			var once sync.Once
-			var c *Client
-			stop := func() { <-ready; once.Do(func() { closed <- c.Close() }) }
-			cfg := Config{}
-			if name == "Handler" {
-				cfg.Handler = func(*iec103.ASDU) { stop() } // the identification after the reset
-			} else {
-				cfg.OnState = func(s iec103.State, _ error) {
-					if s == iec103.StateUp {
-						stop()
+	for _, how := range closeHows {
+		for _, name := range []string{"Handler", "OnState"} {
+			t.Run(how+"/"+name, func(t *testing.T) {
+				t.Cleanup(leakcheck.Check(t))
+				closed, ready := make(chan error, 1), make(chan struct{})
+				var once sync.Once
+				var c *Client
+				stop := func() { <-ready; once.Do(func() { closed <- closeBy(how, c) }) }
+				cfg := Config{}
+				if name == "Handler" {
+					cfg.Handler = func(*iec103.ASDU) { stop() } // the identification after the reset
+				} else {
+					cfg.OnState = func(s iec103.State, _ error) {
+						if s == iec103.StateUp {
+							stop()
+						}
 					}
 				}
-			}
-			c, _ = pair(t, cfg, server.Config{})
-			close(ready) // c is set
-			if err := within(t, closed, "Close from the "+name); err != nil {
-				t.Fatal(err)
-			}
-			within(t, c.Done(), "the client to stop")
-			if err := c.Err(); err != nil {
-				t.Errorf("Err after Close: %v", err)
-			}
-		})
+				c, _ = pair(t, cfg, server.Config{})
+				close(ready) // c is set
+				if err := within(t, closed, "Close from the "+name); err != nil {
+					t.Fatal(err)
+				}
+				within(t, c.Done(), "the client to stop")
+				if err := c.Err(); err != nil {
+					t.Errorf("Err after Close: %v", err)
+				}
+			})
+		}
 	}
 }
 

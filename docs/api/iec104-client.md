@@ -37,6 +37,7 @@ DefaultMaxResult is the default bound of [WithMaxResult](#func-withmaxresult), a
 
 ```go
 type Client struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// metrics are the metrics of the client as it calls them, through
 	// call; nil without metrics.
@@ -254,6 +255,14 @@ func (c *Client) Send(ctx context.Context, a *asdu.ASDU) error
 
 Send transmits one ASDU without waiting for any answer. It blocks while the send window is full (k unacknowledged I frames). Use the request methods for the standard application functions; Send is for everything else, such as deactivations, parameters, file transfer and private types.
 
+#### func (Client) Shutdown
+
+```go
+func (c *Client) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (the Handler, the state and start handlers, the Dialer, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+
 #### func (Client) StartDT
 
 ```go
@@ -308,6 +317,7 @@ Dialer establishes the transport connection. \*net.Dialer and \*tls.Dialer satis
 
 ```go
 type Group struct {
+	// running counts the switch handler in progress, for Shutdown.
 
 	// mu serializes reconcile and Switchover. It is held across STARTDT and
 	// STOPDT, which wait for the station, and never across a callback of
@@ -478,6 +488,14 @@ func (g *Group) Send(ctx context.Context, a *asdu.ASDU) error
 ```
 
 Send transmits one ASDU on the active connection. See [Client.Send](#func-client-send).
+
+#### func (Group) Shutdown
+
+```go
+func (g *Group) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the group as [Group.Close](#func-group-close) does, but waits for the application's callbacks (the switch handler and the callbacks of every connection) only until ctx ends. It returns nil, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Group) Status
 
@@ -697,7 +715,7 @@ WithStartHandler registers a function that runs each time the client has establi
 
 f runs on its own goroutine and may call any method of the client, [Client.Close](#func-client-close) included. ctx is cancelled when that connection ends or the client is closed. [Client.Close](#func-client-close) waits for f to return, except when f itself calls it.
 
-The call for a new connection does not wait for the call for the previous one: when f does not return once its ctx is cancelled, calls for successive connections run at the same time, one more for each reconnect. f must return when ctx ends; the client does not limit how many calls are left running.
+The call for a new connection does not wait for the call for the previous one: when f does not return once its ctx is cancelled, calls for successive connections run at the same time, one more for each reconnect. f must return when ctx ends; the client does not limit how many calls are left running. [Client.Shutdown](#func-client-shutdown) counts the ones still running when its context ends.
 
 #### func WithStateHandler
 

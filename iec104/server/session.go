@@ -16,7 +16,6 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
-	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
@@ -148,7 +147,7 @@ func (s *Session) ended() bool {
 // normally is logged with its stack and ends the session, and the server
 // goes on serving the others. It reports whether f returned normally.
 func (s *Session) call(name string, f func()) bool {
-	if err := callback.Call(s.log, name, f); err != nil {
+	if err := s.srv.running.Call(s.log, name, f); err != nil {
 		s.abort()
 		return false
 	}
@@ -167,7 +166,7 @@ func (s *Session) closing() <-chan struct{} {
 // observeMetrics runs the Metrics hook name. One that panics is logged
 // with its stack and changes nothing else: the session goes on.
 func (s *Session) observeMetrics(name string, f func()) {
-	_ = callback.Call(s.log, name, f)
+	_ = s.srv.running.Call(s.log, name, f)
 }
 
 // abort ends the session from any of its goroutines without waiting:
@@ -299,7 +298,7 @@ func (s *Session) onASDU(raw []byte) {
 			s.abort()
 		}
 	}()
-	s.srv.handler.HandleASDU(s, a)
+	s.srv.running.Run(func() { s.srv.handler.HandleASDU(s, a) })
 }
 
 // Security returns the association of the controlling station on this

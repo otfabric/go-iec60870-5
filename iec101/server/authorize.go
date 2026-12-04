@@ -8,7 +8,6 @@ import (
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/iec101"
-	"github.com/otfabric/go-iec60870-5/internal/callback"
 )
 
 // Request is what [Config.Authorizer] decides: one control-direction ASDU
@@ -182,7 +181,7 @@ func (s *Server) observe(seq uint64, a *asdu.ASDU, out Outcome, err error) {
 			ev.IOA = obj.Address()
 		}
 	}
-	_ = callback.Call(s.log, "OnRequest", func() { f(ev) })
+	_ = s.running.Call(s.log, "OnRequest", func() { f(ev) })
 }
 
 // decide reports whether a may be handled.
@@ -208,7 +207,7 @@ func (s *Server) authorize(f func(context.Context, Request) error, seq uint64, a
 			s.observe(seq, a, OutcomeFailed, iec101.ErrCallbackExited)
 		}
 	}()
-	cerr := callback.Call(s.log, "Authorizer", func() { derr = f(s.ctx, req) })
+	cerr := s.running.Call(s.log, "Authorizer", func() { derr = f(s.ctx, req) })
 	normal = true
 	switch {
 	case cerr != nil:

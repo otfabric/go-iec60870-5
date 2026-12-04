@@ -1,5 +1,81 @@
 # Release notes
 
+## v0.18.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.17.0
+
+A minor release that adds `Shutdown(ctx)` to every client and server: a
+close whose wait for the application's callbacks is bounded by a
+context. No behaviour of an existing identifier changes.
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+adds the `Shutdown(ctx)` of IEC104-6 of the policy 1.8 review, with the
+accounting of the callbacks it stops waiting for. IEC104-6 stays open
+until a following release: when `Shutdown` returns before a callback, a
+goroutine of the library still waits for that callback (one per station,
+and in the IEC 104 server the connection's), and C11 allows only the
+callback's own goroutine; the same holds for `Close` called from a
+callback. The policy pin stays at 1.7.
+
+### Added
+
+- `Shutdown(ctx context.Context) error` on `iec101/client.Client`,
+  `iec101/server.Server`, `iec102/client.Client`, `iec102/server.Server`,
+  `iec103/client.Client`, `iec103/server.Server`, `iec104/client.Client`,
+  `iec104/client.Group` and `iec104/server.Server`. It closes as `Close`
+  does and returns what `Close` returns; when `ctx` ends first, it returns
+  an `*iec60870.ShutdownError` and logs it at Warn, and the close goes on
+  and completes when the callbacks still running return. Called from a
+  callback it returns at once, as `Close` does.
+- `iec60870.ShutdownError`: `Running`, the number of the application's
+  callbacks still running when the context ended, and `Err`, the
+  context's error, which it wraps. The callbacks counted are those of the
+  station's options or Config (handlers, state, start and switch handlers,
+  authorizers, accept filter, `Dialer`, `Metrics` hooks, the callbacks of
+  the `tls.Config`, `TLSCertPolicy`, `sec.Config.OnEvent`) and the link's
+  `OnFrame` and `OnDiscard`; the logger is not counted.
+
+### Tests
+
+Each fails at v0.17.0, which has no `Shutdown`, and is listed in TESTING.md.
+The C11 tests hold a callback that the close itself calls, cancel the
+context, expect a `ShutdownError` counting 1 and wrapping
+`context.Canceled`, and check for leaked goroutines after the callback is
+released.
+
+- C11: `TestC11ShutdownAbandonsAHeldCallback` in `iec101/client`,
+  `iec101/server`, `iec102/client`, `iec102/server`, `iec103/client` and
+  `iec103/server`; `iec104/client.TestC11ClientShutdownAbandonsAHeldCallback`,
+  `TestC11GroupShutdownAbandonsAHeldCallback`;
+  `iec104/server.TestC11ServerShutdownAbandonsAHeldCallback` and
+  `TestC11ServerShutdownCountsAHeldHandler`;
+  `iec102/client.TestC11ShutdownCountsAHeldFrameObserver` (a held
+  `link.Config.OnFrame`); `internal/callback.TestRunning`,
+  `TestShutdown` (one close however often `Shutdown` is called),
+  `TestCounted`.
+- `iec104/client.TestC5RequestAnsweredWhileTheHandlerIsHeld` waits for the
+  Handler's first call instead of checking it once: the Handler runs behind
+  its queue and may get it after the request returned.
+- C4/L10, `Shutdown` from a callback returns as `Close` does: the
+  close-from-callback tests now run with both, `TestL10CallbackClosesSynchronously`
+  and `TestC4CloseFromOnStateClosed` (`iec101/e2e`, both modes; the latter
+  with `Shutdown` from the `OnState(StateClosed)` that `Shutdown` itself
+  causes), `TestCloseFromCallbacksSynchronously` (`iec102/server`,
+  `iec103/client`, `iec103/server`), `TestCloseFromHandlerSynchronously`
+  and `TestCloseFromOnState` (`iec102/client`),
+  `iec104/server.TestOrderingCloseFromServerCallbacks`,
+  `iec104/client.TestCloseFromTheStartHandler` and
+  `TestReview2GroupCloseFromStateHandler`.
+
+### Documentation
+
+- The `Shutdown` methods, `iec60870.ShutdownError`, `WithStartHandler`
+  (start handlers left running are counted); API.md, ERRORS.md,
+  OBSERVABILITY.md, ARCHITECTURE.md, TESTING.md, docs/iec104/API.md, docs/api.
+
+---
+
 ## v0.17.0
 
 **Date:** 2026-12-04

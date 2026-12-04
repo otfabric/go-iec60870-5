@@ -38,6 +38,7 @@ BroadcastAddr is the link address of send/no reply to all stations (clause 6.2.3
 
 ```go
 type Client struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// broadcasts: sent whatever DFC says (clause 6.3)
 
@@ -261,6 +262,14 @@ func (c *Client) Send(ctx context.Context, a *iec103.ASDU) error
 ```
 
 Send transmits a control-direction ASDU with send/confirm and returns when the link layer confirmed it, or at the deadline of ctx: the link layer then still finishes the exchange, repeating the frame until it is answered or Link.Retries ran out. Answers reach the Handler.
+
+#### func (Client) Shutdown
+
+```go
+func (c *Client) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) State
 

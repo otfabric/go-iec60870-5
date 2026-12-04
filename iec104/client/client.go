@@ -28,9 +28,11 @@ import (
 // Client is the controlling station end of one IEC 60870-5-104 connection.
 // Create it with [New] or [Dial]. It is safe for concurrent use.
 type Client struct {
-	addr string
-	opts options
-	log  *logx.Logger
+	// running counts the callbacks in progress, for Shutdown.
+	running callback.Running
+	addr    string
+	opts    options
+	log     *logx.Logger
 	// metrics are the metrics of the client as it calls them, through
 	// call; nil without metrics.
 	metrics iec104.Metrics
@@ -343,7 +345,7 @@ func (c *Client) connect(ctx context.Context) error {
 // Close waits for. Its context ends with l or the client.
 func (c *Client) runStart(f func(ctx context.Context, c *Client), l *link.Link) {
 	c.goBound(l, func(ctx context.Context) {
-		if err := callback.Call(c.log, "start handler", func() { f(ctx, c) }); err != nil {
+		if err := c.running.Call(c.log, "start handler", func() { f(ctx, c) }); err != nil {
 			c.stop(err)
 		}
 	})
@@ -614,7 +616,7 @@ func (c *Client) establish(ctx context.Context, conn net.Conn) (net.Conn, error)
 // tlsWatch returns the certificate policy for a connection to remote, on
 // the clock of the tls.Config.
 func (c *Client) tlsWatch(remote net.Addr) *tlscert.Watch {
-	w := &tlscert.Watch{Policy: c.opts.tlsPolicy, Log: c.log, Remote: remote}
+	w := &tlscert.Watch{Policy: c.opts.tlsPolicy, Log: c.log, Remote: remote, Running: &c.running}
 	if cfg := c.opts.tls; cfg != nil && cfg.Time != nil {
 		w.Now = cfg.Time
 	}
@@ -650,6 +652,26 @@ const tlsCallbacks = "tls.Config callback"
 // goroutines; every caller outside a callback returns when the client is
 // closed.
 func (c *Client) Close() error {
+	// From inside a callback Close cannot wait for that callback to return:
+	// the close completes behind it, and what was received and not yet
+	// handled is discarded. Every other caller, also a second one while the
+	// first is still waiting, returns when the Handler has been given
+	// everything the station was told has arrived.
+	inside := c.inCallback()
+	c.beginClose(inside)
+	if inside {
+		return nil
+	}
+	defer c.closingFromStart()()
+	<-c.closeDone
+	c.waitStarts()
+	return nil
+}
+
+// beginClose stops the client without waiting: it shuts the link down and
+// completes the close on a goroutine that closes c.closeDone. From inside
+// a callback, what was received and not yet handled is discarded.
+func (c *Client) beginClose(inside bool) {
 	c.mu.Lock()
 	first := !c.closed
 	if first {
@@ -662,12 +684,6 @@ func (c *Client) Close() error {
 	l := c.last
 	c.mu.Unlock()
 
-	// From inside a callback Close cannot wait for that callback to return:
-	// the close completes behind it, and what was received and not yet
-	// handled is discarded. Every other caller, also a second one while the
-	// first is still waiting, returns when the Handler has been given
-	// everything the station was told has arrived.
-	inside := c.inCallback()
 	if inside {
 		c.quiet.Store(true)
 	}
@@ -677,13 +693,24 @@ func (c *Client) Close() error {
 		}
 		go c.finishClose(l)
 	}
-	if inside {
-		return nil
+}
+
+// Shutdown closes the client as [Client.Close] does, but waits for the
+// application's callbacks (the Handler, the state and start handlers, the
+// Dialer, the tls.Config callbacks, the certificate policy) only until ctx
+// ends. It returns what Close returns, or, when ctx ends first, an
+// [iec60870.ShutdownError] that counts the callbacks still running and
+// wraps ctx's error (also logged at Warn): the close goes on as Close
+// would and completes when those callbacks have returned. Called from a
+// callback it returns at once, as Close does.
+func (c *Client) Shutdown(ctx context.Context) error {
+	inside := c.inCallback()
+	if !inside {
+		// From a start handler: the close does not wait for it.
+		defer c.closingFromStart()()
+		c.beginClose(false)
 	}
-	defer c.closingFromStart()()
-	<-c.closeDone
-	c.waitStarts()
-	return nil
+	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: inside, Close: c.Close})
 }
 
 // finishClose completes Close: the link has delivered its last callback,
@@ -731,7 +758,7 @@ func (c *Client) stop(err error) {
 // normally is logged with its stack and closes the client (see abort). It
 // reports whether f returned normally.
 func (c *Client) call(name string, f func()) bool {
-	if err := callback.Call(c.log, name, f); err != nil {
+	if err := c.running.Call(c.log, name, f); err != nil {
 		c.abort(err)
 		return false
 	}
@@ -742,7 +769,7 @@ func (c *Client) call(name string, f func()) bool {
 // panics is logged with its stack and changes nothing else: the client
 // goes on.
 func (c *Client) observeMetrics(name string, f func()) {
-	_ = callback.Call(c.log, name, f)
+	_ = c.running.Call(c.log, name, f)
 }
 
 // abort closes the client after one of its callbacks did not return
@@ -1180,7 +1207,7 @@ func (c *Client) emit(s iec104.State, err error) {
 		c.log.Info("connection state", "state", s.String())
 	}
 	if f := c.opts.onState; f != nil {
-		if cerr := callback.Call(c.log, "state handler", func() { f(s, err) }); cerr != nil {
+		if cerr := c.running.Call(c.log, "state handler", func() { f(s, err) }); cerr != nil {
 			c.stop(cerr)
 		}
 	}

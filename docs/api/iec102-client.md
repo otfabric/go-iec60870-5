@@ -39,6 +39,7 @@ Defaults of [Config](#type-config).
 
 ```go
 type Client struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// one request at a time
 
@@ -163,6 +164,14 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 Request sends a and collects the station's answers until the request is complete by rule until. It returns every ASDU of the station's common address received meanwhile, the mirrors included. A refusal returns the answers so far and an [\*iec102.RefusedError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#RefusedError). An answer of more ASDUs than Config.MaxResult ends the request with the ASDUs so far and an error wrapping [iec102.ErrResultLimit](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrResultLimit).
 
 When an earlier request ended before its answer was complete, Request first polls the station until it reports no more data, dropping what of that answer arrives (ASDUs of other common addresses still reach the Handler); the rest of an abandoned answer is never returned as the answer of this request.
+
+#### func (Client) Shutdown
+
+```go
+func (c *Client) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) State
 

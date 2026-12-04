@@ -254,6 +254,7 @@ OnRequest is called synchronously on the goroutine that serves the requests, bef
 
 ```go
 type Server struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// largest ASDU one frame carries
 
@@ -368,6 +369,14 @@ func (s *Server) Send(a *iec102.ASDU) error
 ```
 
 Send queues a monitor-direction ASDU as class 2 data. After Close, or once the transport failed, it returns an error wrapping [iec102.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrClosed).
+
+#### func (Server) Shutdown
+
+```go
+func (s *Server) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Server) State
 

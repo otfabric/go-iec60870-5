@@ -123,9 +123,11 @@ type Config struct {
 
 // Client is a controlling station.
 type Client struct {
-	cfg Config
-	req telecontrol.Requester
-	log *logx.Logger
+	// running counts the callbacks in progress, for Shutdown.
+	running callback.Running
+	cfg     Config
+	req     telecontrol.Requester
+	log     *logx.Logger
 
 	pri *link.Primary  // unbalanced
 	bal *link.Balanced // balanced
@@ -199,6 +201,8 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
+	lc.OnFrame = callback.Counted(&c.running, lc.OnFrame)
+	lc.OnDiscard = callback.Counted(&c.running, lc.OnDiscard)
 	if p.Mode == iec101.ModeBalanced {
 		c.bal, err = link.NewBalanced(rw, lc,
 			link.BalancedConfig{Addr: cfg.OwnAddr, Remote: cfg.LinkAddr, DIR: true}, balancedUser{c})
@@ -302,6 +306,20 @@ func (c *Client) Close() error {
 	return c.close()
 }
 
+// Shutdown closes the client as [Client.Close] does, but waits for the
+// application's callbacks (those of Config, the link's OnFrame and
+// OnDiscard included) only until ctx ends. It returns what Close returns,
+// or, when ctx ends first, an [iec60870.ShutdownError] that counts the
+// callbacks still running and wraps ctx's error (also logged at Warn): the
+// close goes on as Close would and completes when those callbacks have
+// returned. Called from a callback it returns at once, as Close does.
+func (c *Client) Shutdown(ctx context.Context) error {
+	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: c.own(), Begin: func() {
+		c.cancel()
+		c.req.FailAll(iec101.ErrClosed)
+	}, Close: c.Close})
+}
+
 func (c *Client) close() error {
 	c.mu.Lock()
 	if c.state == iec101.StateClosed {
@@ -386,7 +404,7 @@ func (c *Client) setState(s iec101.State, err error) {
 	}
 	c.log.Info("link state", "state", s.String(), "error", err)
 	if f := c.cfg.OnState; f != nil {
-		if cerr := callback.Call(c.log, "OnState", func() { f(s, err) }); cerr != nil {
+		if cerr := c.running.Call(c.log, "OnState", func() { f(s, err) }); cerr != nil {
 			c.stop(cerr)
 			return
 		}
@@ -493,7 +511,7 @@ func (c *Client) deliverLoop() {
 		case a := <-c.handled:
 			// Not after Close from a callback, which may have come first.
 			if h := c.cfg.Handler; h != nil && c.ctx.Err() == nil {
-				if err := callback.Call(c.log, "Handler", func() { h(a) }); err != nil {
+				if err := c.running.Call(c.log, "Handler", func() { h(a) }); err != nil {
 					c.stop(err)
 					return
 				}

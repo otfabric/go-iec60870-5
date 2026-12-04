@@ -180,6 +180,17 @@ outside the request slot. Every call of the application's logger goes
 through `internal/logx`, which turns one that does not return normally
 into a lost entry and a report through `Errorf`.
 
+Each station counts the application's callbacks in progress (those of its
+Config and the link's OnFrame and OnDiscard; not the logger, and not the
+transport's Read and Write) in an `internal/callback.Running`. `Shutdown(ctx)`
+stops the station as Close does without waiting, runs Close on one
+goroutine of the station's however often it is called, and returns its
+result, or, when `ctx` ends first, an `iec60870.ShutdownError` with that
+count, logged at Warn; that goroutine completes the close when those
+callbacks return. From a callback, including OnState(StateClosed) called
+by that goroutine, `Shutdown` is Close. The IEC 104 client, group and
+server do the same.
+
 `iec101/server` holds class 1 and class 2 queues (unbalanced) or a send
 queue (balanced). Control-direction ASDUs are queued to a handler goroutine;
 while that queue is more than half full every response carries DFC and user

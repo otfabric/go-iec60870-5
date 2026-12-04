@@ -24,32 +24,34 @@ import (
 // delivers (or waits for the delivery of) the state notification; the
 // handler's g.Close begins with g.mu.Lock.
 func TestReview2GroupCloseFromStateHandler(t *testing.T) {
-	a := orderingServe(t, server.HandlerFunc(confirming))
-	b := orderingServe(t, server.HandlerFunc(confirming))
-	var g *client.Group
-	ready := make(chan struct{})
-	returned := make(chan struct{})
-	var once sync.Once
-	g, err := client.NewGroup([]string{a, b}, client.WithParams(testutil.Params()),
-		client.WithReconnect(client.Reconnect{MinDelay: 20 * time.Millisecond, MaxDelay: 50 * time.Millisecond}),
-		client.WithStateHandler(func(st iec104.State, _ error) {
-			<-ready
-			if st == iec104.StateStarted {
-				once.Do(func() {
-					_ = g.Close()
-					close(returned)
-				})
-			}
-		}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	close(ready)
-	go func() { _ = g.Connect(context.Background()) }()
-	select {
-	case <-returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("deadlock: Group.Close called from a connection's state handler did not return")
+	for _, how := range closeHows {
+		a := orderingServe(t, server.HandlerFunc(confirming))
+		b := orderingServe(t, server.HandlerFunc(confirming))
+		var g *client.Group
+		ready := make(chan struct{})
+		returned := make(chan struct{})
+		var once sync.Once
+		g, err := client.NewGroup([]string{a, b}, client.WithParams(testutil.Params()),
+			client.WithReconnect(client.Reconnect{MinDelay: 20 * time.Millisecond, MaxDelay: 50 * time.Millisecond}),
+			client.WithStateHandler(func(st iec104.State, _ error) {
+				<-ready
+				if st == iec104.StateStarted {
+					once.Do(func() {
+						_ = closeBy(how, g)
+						close(returned)
+					})
+				}
+			}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(ready)
+		go func() { _ = g.Connect(context.Background()) }()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlock: Group.Close called from a connection's state handler did not return")
+		}
 	}
 }
 

@@ -34,95 +34,97 @@ const stopValue = "test callback stopped"
 // goroutine, the station stops, and nothing is left running once the
 // callback has returned.
 func TestL10CallbackClosesSynchronously(t *testing.T) {
-	for _, mode := range modes {
-		t.Run(mode.String()+"/client Handler", func(t *testing.T) {
-			check := leakcheck.Check(t)
-			closed, ready := make(chan error, 1), make(chan struct{})
-			var once sync.Once
-			var c *client.Client
-			c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
-				cc.Handler = func(*asdu.ASDU) { <-ready; once.Do(func() { closed <- c.Close() }) }
-			})
-			close(ready) // c is set
-			if err := s.Send(asdu.New(asdu.CauseSpontaneous, ca, asdu.SinglePoint{IOA: 1, Value: true})); err != nil {
-				t.Fatal(err)
-			}
-			if err := recv(t, closed, "Close from the Handler"); err != nil {
-				t.Fatal(err)
-			}
-			recv(t, c.Done(), "the client to stop")
-			if err := s.Close(); err != nil {
-				t.Fatal(err)
-			}
-			check()
-		})
-		t.Run(mode.String()+"/client OnState", func(t *testing.T) {
-			check := leakcheck.Check(t)
-			closed, ready := make(chan error, 1), make(chan struct{})
-			var once sync.Once
-			var c *client.Client
-			c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
-				cc.OnState = func(st iec101.State, _ error) {
-					if st == iec101.StateUp {
-						<-ready
-						once.Do(func() { closed <- c.Close() })
-					}
+	for _, how := range closeHows {
+		for _, mode := range modes {
+			t.Run(how+"/"+mode.String()+"/client Handler", func(t *testing.T) {
+				check := leakcheck.Check(t)
+				closed, ready := make(chan error, 1), make(chan struct{})
+				var once sync.Once
+				var c *client.Client
+				c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
+					cc.Handler = func(*asdu.ASDU) { <-ready; once.Do(func() { closed <- closeBy(how, c) }) }
+				})
+				close(ready) // c is set
+				if err := s.Send(asdu.New(asdu.CauseSpontaneous, ca, asdu.SinglePoint{IOA: 1, Value: true})); err != nil {
+					t.Fatal(err)
 				}
-			})
-			close(ready) // c is set
-			if err := recv(t, closed, "Close from OnState"); err != nil {
-				t.Fatal(err)
-			}
-			recv(t, c.Done(), "the client to stop")
-			if err := s.Close(); err != nil {
-				t.Fatal(err)
-			}
-			check()
-		})
-		t.Run(mode.String()+"/server Handler", func(t *testing.T) {
-			check := leakcheck.Check(t)
-			closed := make(chan error, 1)
-			var once sync.Once
-			c, s, _, _ := stations(t, mode, func(_ *client.Config, sc *server.Config) {
-				sc.Handler = server.HandlerFunc(func(s *server.Server, _ *asdu.ASDU) { once.Do(func() { closed <- s.Close() }) })
-			})
-			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-			defer cancel()
-			// The server may close before its link acknowledges the frame.
-			_ = c.Send(ctx, asdu.New(asdu.CauseActivation, ca, asdu.SingleCommand{IOA: 500, Select: true}))
-			if err := recv(t, closed, "Close from the Handler"); err != nil {
-				t.Fatal(err)
-			}
-			recv(t, s.Done(), "the server to stop")
-			if err := c.Close(); err != nil {
-				t.Fatal(err)
-			}
-			check()
-		})
-		t.Run(mode.String()+"/server OnState", func(t *testing.T) {
-			check := leakcheck.Check(t)
-			closed, ready := make(chan error, 1), make(chan struct{})
-			var once sync.Once
-			var s *server.Server
-			c, s, _, _ := stations(t, mode, func(cc *client.Config, sc *server.Config) {
-				sc.OnState = func(st iec101.State, _ error) {
-					if st == iec101.StateUp {
-						<-ready
-						once.Do(func() { closed <- s.Close() })
-					}
+				if err := recv(t, closed, "Close from the Handler"); err != nil {
+					t.Fatal(err)
 				}
-				cc.OnState = func(iec101.State, error) {} // do not wait for the link
+				recv(t, c.Done(), "the client to stop")
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				check()
 			})
-			close(ready) // s is set
-			if err := recv(t, closed, "Close from OnState"); err != nil {
-				t.Fatal(err)
-			}
-			recv(t, s.Done(), "the server to stop")
-			if err := c.Close(); err != nil {
-				t.Fatal(err)
-			}
-			check()
-		})
+			t.Run(how+"/"+mode.String()+"/client OnState", func(t *testing.T) {
+				check := leakcheck.Check(t)
+				closed, ready := make(chan error, 1), make(chan struct{})
+				var once sync.Once
+				var c *client.Client
+				c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
+					cc.OnState = func(st iec101.State, _ error) {
+						if st == iec101.StateUp {
+							<-ready
+							once.Do(func() { closed <- closeBy(how, c) })
+						}
+					}
+				})
+				close(ready) // c is set
+				if err := recv(t, closed, "Close from OnState"); err != nil {
+					t.Fatal(err)
+				}
+				recv(t, c.Done(), "the client to stop")
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				check()
+			})
+			t.Run(how+"/"+mode.String()+"/server Handler", func(t *testing.T) {
+				check := leakcheck.Check(t)
+				closed := make(chan error, 1)
+				var once sync.Once
+				c, s, _, _ := stations(t, mode, func(_ *client.Config, sc *server.Config) {
+					sc.Handler = server.HandlerFunc(func(s *server.Server, _ *asdu.ASDU) { once.Do(func() { closed <- closeBy(how, s) }) })
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+				defer cancel()
+				// The server may close before its link acknowledges the frame.
+				_ = c.Send(ctx, asdu.New(asdu.CauseActivation, ca, asdu.SingleCommand{IOA: 500, Select: true}))
+				if err := recv(t, closed, "Close from the Handler"); err != nil {
+					t.Fatal(err)
+				}
+				recv(t, s.Done(), "the server to stop")
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				check()
+			})
+			t.Run(how+"/"+mode.String()+"/server OnState", func(t *testing.T) {
+				check := leakcheck.Check(t)
+				closed, ready := make(chan error, 1), make(chan struct{})
+				var once sync.Once
+				var s *server.Server
+				c, s, _, _ := stations(t, mode, func(cc *client.Config, sc *server.Config) {
+					sc.OnState = func(st iec101.State, _ error) {
+						if st == iec101.StateUp {
+							<-ready
+							once.Do(func() { closed <- closeBy(how, s) })
+						}
+					}
+					cc.OnState = func(iec101.State, error) {} // do not wait for the link
+				})
+				close(ready) // s is set
+				if err := recv(t, closed, "Close from OnState"); err != nil {
+					t.Fatal(err)
+				}
+				recv(t, s.Done(), "the server to stop")
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				check()
+			})
+		}
 	}
 }
 

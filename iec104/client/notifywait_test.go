@@ -229,9 +229,11 @@ func TestC5RequestAnsweredWhileTheHandlerIsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	answers, err := c.Interrogate(ctx, stationCA, asdu.QOIStation)
+	// The Handler runs behind its queue: it may get the first ASDU only
+	// after the request has returned.
 	select {
 	case <-held:
-	default:
+	case <-time.After(guard):
 		t.Error("the Handler was not called")
 	}
 	close(release)

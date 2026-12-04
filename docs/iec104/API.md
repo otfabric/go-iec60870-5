@@ -151,6 +151,7 @@ func Dial(ctx context.Context, addr string, opts ...Option) (*Client, error)
 
 func (c *Client) Connect(ctx context.Context) error
 func (c *Client) Close() error
+func (c *Client) Shutdown(ctx context.Context) error
 func (c *Client) State() iec104.State
 func (c *Client) Phase() Phase // PhaseIdle, PhaseWaiting, PhaseDialing, PhaseHandshaking, PhaseStarting, PhaseEstablished
 func (c *Client) Addr() string
@@ -165,6 +166,11 @@ func (c *Client) Addr() string
   reconnecting, fails pending requests with `ErrClosed` and waits for the
   start handlers (`WithStartHandler`) to return, unless it is called from
   one. A closed client cannot be reused.
+- `Shutdown(ctx)` closes as `Close` does but waits for the application's
+  callbacks only until `ctx` ends; it then returns an
+  `*iec60870.ShutdownError` with the number still running (wrapping
+  `ctx.Err()`), and the close completes when they return. `Group.Shutdown`
+  and `Server.Shutdown` do the same.
 
 ### Options
 
@@ -311,6 +317,7 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error)
 
 func (g *Group) Connect(ctx context.Context) error
 func (g *Group) Close() error
+func (g *Group) Shutdown(ctx context.Context) error
 func (g *Group) Active() *Client   // nil when no connection is started
 func (g *Group) Clients() []*Client
 func (g *Group) Status() GroupStatus // recovery state; callable from any callback
@@ -379,6 +386,7 @@ func New(h Handler, opts ...Option) (*Server, error)
 func (s *Server) ListenAndServe(addr string) error
 func (s *Server) Serve(ln net.Listener) error
 func (s *Server) Close() error
+func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Addr() net.Addr
 func (s *Server) Sessions() []*Session
 func (s *Server) Broadcast(ctx context.Context, a *asdu.ASDU) (int, error)
@@ -1079,6 +1087,11 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
   already received and acknowledged. Called from inside a callback, `Close`
   cannot wait for it: it returns at once, the `Handler` is not called again,
   and the close completes when the callback returns.
+- `Shutdown(ctx)` (`Client`, `Group`, `Server`) bounds that wait by `ctx`:
+  when it ends first, it returns an `*iec60870.ShutdownError` whose
+  `Running` counts the callbacks above still running (the logger is not
+  counted), logged at Warn; the close goes on as `Close` would and
+  completes when they return.
 - A start handler (`WithStartHandler`) runs on its own goroutine and may call
   any method. A switch handler (`WithSwitchHandler`) is called one call at a
   time, in order, and may call the group, `Switchover` and `Close` included.

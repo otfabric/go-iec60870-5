@@ -33,6 +33,7 @@ Defaults of [Config](#type-config).
 
 ```go
 type Client struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// unbalanced
 	// balanced
@@ -184,6 +185,14 @@ func (c *Client) SetDelay(ctx context.Context, ca asdu.CommonAddr, d time.Durati
 ```
 
 SetDelay sends the transmission delay to the station (C\_CD\_NA\_1, cause spontaneous), which corrects following clock synchronizations by it. See [telecontrol.Requester.SetDelay](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#Requester.SetDelay).
+
+#### func (Client) Shutdown
+
+```go
+func (c *Client) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) State
 

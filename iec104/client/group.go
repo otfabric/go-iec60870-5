@@ -37,6 +37,8 @@ import (
 // [iec104.ErrNotConnected] when there is none. A Group is safe for
 // concurrent use.
 type Group struct {
+	// running counts the switch handler in progress, for Shutdown.
+	running        callback.Running
 	clients        []*Client
 	onSwitch       func(active *Client)
 	interval       time.Duration
@@ -167,7 +169,7 @@ func (g *Group) tellSwitches(ctx context.Context, wait bool) {
 		next := g.switches[0]
 		g.switches = g.switches[1:]
 		g.switchMu.Unlock()
-		if err := callback.Call(g.log(), "switch handler", func() { g.onSwitch(next) }); err != nil {
+		if err := g.running.Call(g.log(), "switch handler", func() { g.onSwitch(next) }); err != nil {
 			// Still marked as the switcher: Close does not wait for it.
 			_ = g.Close()
 			g.switchMu.Lock()
@@ -305,6 +307,20 @@ func (g *Group) Connect(ctx context.Context) error {
 // is idempotent; every caller outside a callback returns when the group is
 // closed.
 func (g *Group) Close() error {
+	inside := g.inCallback()
+	g.beginClose(inside)
+	if inside {
+		return nil
+	}
+	<-g.closeDone
+	return nil
+}
+
+// beginClose stops the group without waiting: it closes the clients and
+// waits for the switch handler on a goroutine that closes g.closeDone.
+// From inside a callback, what the clients received and did not handle
+// yet is discarded.
+func (g *Group) beginClose(inside bool) {
 	g.stateMu.Lock()
 	first := !g.closed
 	if first {
@@ -315,7 +331,6 @@ func (g *Group) Close() error {
 	}
 	g.stateMu.Unlock()
 
-	inside := g.inCallback()
 	if inside {
 		for _, c := range g.clients {
 			c.quiet.Store(true)
@@ -350,11 +365,31 @@ func (g *Group) Close() error {
 			close(g.closeDone)
 		}()
 	}
-	if inside {
-		return nil
+}
+
+// Shutdown closes the group as [Group.Close] does, but waits for the
+// application's callbacks (the switch handler and the callbacks of every
+// connection) only until ctx ends. It returns nil, or, when ctx ends
+// first, an [iec60870.ShutdownError] that counts the callbacks still
+// running and wraps ctx's error (also logged at Warn): the close goes on
+// as Close would and completes when those callbacks have returned. Called
+// from a callback it returns at once, as Close does.
+func (g *Group) Shutdown(ctx context.Context) error {
+	inside := g.inCallback()
+	if !inside {
+		g.beginClose(false)
 	}
-	<-g.closeDone
-	return nil
+	return g.running.Shutdown(ctx, g.log(), callback.Stop{Inside: inside, Close: g.Close, Count: g.runningCount})
+}
+
+// runningCount counts the callbacks of the group and its connections in
+// progress.
+func (g *Group) runningCount() int {
+	n := g.running.Count()
+	for _, c := range g.clients {
+		n += c.running.Count()
+	}
+	return n
 }
 
 func (g *Group) supervise() {

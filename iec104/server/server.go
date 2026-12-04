@@ -54,6 +54,8 @@ func (f HandlerFunc) HandleASDU(s *Session, a *asdu.ASDU) { f(s, a) }
 // Server is a controlled station serving any number of connections. Create
 // it with [New]. It is safe for concurrent use.
 type Server struct {
+	// running counts the callbacks in progress, for Shutdown.
+	running callback.Running
 	handler Handler
 	opts    options
 	log     *logx.Logger
@@ -397,7 +399,7 @@ func (s *Server) accept(conn net.Conn) {
 	}()
 	if f := s.opts.accept; f != nil {
 		ok := false
-		if err := callback.Call(s.log, "accept filter", func() { ok = f(remote) }); err != nil {
+		if err := s.running.Call(s.log, "accept filter", func() { ok = f(remote) }); err != nil {
 			handed = true
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "accept filter did not return normally")
 			s.reject(conn, nil, RejectCallback, err)
@@ -508,7 +510,7 @@ func (s *Server) handshake(conn net.Conn) error {
 	// this goroutine: one that does not return normally is logged with its
 	// stack and rejects only this connection, as the accept filter does.
 	var err error
-	if callback.Call(s.log, "tls.Config callback", func() { err = tc.HandshakeContext(ctx) }) != nil {
+	if s.running.Call(s.log, "tls.Config callback", func() { err = tc.HandshakeContext(ctx) }) != nil {
 		return errTLSCallback
 	}
 	if err != nil {
@@ -524,7 +526,7 @@ func (s *Server) handshake(conn net.Conn) error {
 // session id (zero before the session exists), on the clock of the
 // tls.Config of WithTLS.
 func (s *Server) tlsWatch(id uint64, remote net.Addr) *tlscert.Watch {
-	w := &tlscert.Watch{Policy: s.opts.tlsPolicy, Log: s.log, SessionID: id, Remote: remote}
+	w := &tlscert.Watch{Policy: s.opts.tlsPolicy, Log: s.log, SessionID: id, Remote: remote, Running: &s.running}
 	if cfg := s.opts.tls; cfg != nil && cfg.Time != nil {
 		w.Now = cfg.Time
 	}
@@ -641,6 +643,18 @@ func (s *Server) Broadcast(ctx context.Context, a *asdu.ASDU) (int, error) {
 // goroutines; called from a callback of a session it returns at once and
 // the close completes when the callback has returned.
 func (s *Server) Close() error {
+	sessions := s.beginClose()
+	if s.inCallback(sessions) {
+		return nil
+	}
+	<-s.closing.done
+	return s.closing.err
+}
+
+// beginClose stops the server without waiting: it closes the listeners
+// and the sessions on a goroutine that closes s.closing.done when they
+// have ended. It returns the sessions that close waits for.
+func (s *Server) beginClose() []*Session {
 	s.mu.Lock()
 	first := !s.closed
 	if first {
@@ -689,21 +703,34 @@ func (s *Server) Close() error {
 			close(s.closing.done)
 		}()
 	}
-	// From inside a callback of one of the sessions Close cannot wait for
-	// that callback: the close completes behind it. Every other caller,
-	// also a second one while the first still waits, returns when no
-	// handler is running any more.
+	return sessions
+}
+
+// inCallback reports whether the caller is a callback of one of sessions
+// or of the certificate policy's, which Close cannot wait for: the close
+// completes behind it. Every other caller, also a second one while the
+// first still waits, returns when no handler is running any more.
+func (s *Server) inCallback(sessions []*Session) bool {
 	for _, sess := range sessions {
 		if sess.link.InCallback() {
-			return nil
+			return true
 		}
 	}
 	s.mu.Lock()
 	_, watching := s.watching[callback.Goroutine()]
 	s.mu.Unlock()
-	if watching {
-		return nil
-	}
-	<-s.closing.done
-	return s.closing.err
+	return watching
+}
+
+// Shutdown closes the server as [Server.Close] does, but waits for the
+// application's callbacks (handlers, state handlers, authorizers,
+// observers, the accept filter, the tls.Config callbacks, the certificate
+// policy) only until ctx ends. It returns what Close returns, or, when ctx
+// ends first, an [iec60870.ShutdownError] that counts the callbacks still
+// running and wraps ctx's error (also logged at Warn): the close goes on
+// as Close would and completes when those callbacks have returned. Called
+// from a callback it returns at once, as Close does.
+func (s *Server) Shutdown(ctx context.Context) error {
+	sessions := s.beginClose()
+	return s.running.Shutdown(ctx, s.log, callback.Stop{Inside: s.inCallback(sessions), Close: s.Close})
 }

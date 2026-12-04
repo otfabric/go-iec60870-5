@@ -257,6 +257,7 @@ OnRequest is called synchronously: for an undecodable ASDU on the link's reader,
 
 ```go
 type Server struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// unbalanced
 	// balanced
@@ -398,6 +399,14 @@ func (s *Server) SendClass(a *asdu.ASDU, c Class) error
 ```
 
 SendClass queues a monitor-direction ASDU as class 1 or class 2 data. In balanced transmission the class is ignored. After Close, or once the transport failed, it returns an error wrapping [iec101.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec101#ErrClosed).
+
+#### func (Server) Shutdown
+
+```go
+func (s *Server) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Server) State
 

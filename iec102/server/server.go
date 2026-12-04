@@ -148,10 +148,12 @@ type Config struct {
 
 // Server is an integrated total station.
 type Server struct {
-	cfg    Config
-	log    *logx.Logger
-	sec    *link.Secondary
-	budget int // largest ASDU one frame carries
+	// running counts the callbacks in progress, for Shutdown.
+	running callback.Running
+	cfg     Config
+	log     *logx.Logger
+	sec     *link.Secondary
+	budget  int // largest ASDU one frame carries
 
 	mu    sync.Mutex
 	queue [][]byte
@@ -221,6 +223,8 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
+	lc.OnFrame = callback.Counted(&s.running, lc.OnFrame)
+	lc.OnDiscard = callback.Counted(&s.running, lc.OnDiscard)
 	sec, err := link.NewSecondary(rw, lc, cfg.LinkAddr, (*linkUser)(s))
 	if err != nil {
 		s.cancel()
@@ -246,6 +250,17 @@ func (s *Server) Close() error {
 		return nil
 	}
 	return s.close()
+}
+
+// Shutdown closes the server as [Server.Close] does, but waits for the
+// application's callbacks (those of Config, the link's OnFrame and
+// OnDiscard included) only until ctx ends. It returns what Close returns,
+// or, when ctx ends first, an [iec60870.ShutdownError] that counts the
+// callbacks still running and wraps ctx's error (also logged at Warn): the
+// close goes on as Close would and completes when those callbacks have
+// returned. Called from a callback it returns at once, as Close does.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.running.Shutdown(ctx, s.log, callback.Stop{Inside: callback.Goroutine() == s.workID.Load(), Begin: s.cancel, Close: s.Close})
 }
 
 func (s *Server) closeAsync() {
@@ -377,7 +392,7 @@ func (s *Server) reportUp() {
 func (s *Server) report(st iec102.State, err error) {
 	s.log.Info("link state", "state", st.String(), "error", err)
 	if f := s.cfg.OnState; f != nil {
-		if cerr := callback.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
+		if cerr := s.running.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
 			s.stop(cerr)
 		}
 	}
@@ -591,7 +606,7 @@ func (s *Server) workLoop() {
 				name = "Clock"
 			}
 			var serr error
-			if cerr := callback.Call(s.log, name, func() { serr = s.serve(a) }); cerr != nil {
+			if cerr := s.running.Call(s.log, name, func() { serr = s.serve(a) }); cerr != nil {
 				s.stop(cerr)
 				return
 			}

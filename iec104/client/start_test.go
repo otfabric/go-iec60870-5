@@ -81,29 +81,47 @@ func TestCloseWaitsForTheStartHandler(t *testing.T) {
 // A start handler may close the client: Close returns, and a second Close
 // from elsewhere returns too.
 func TestCloseFromTheStartHandler(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		closed := make(chan error, 1)
-		d := &failingDialer{ok: 1, drop: make(chan struct{}), call: make(chan struct{}, 1)}
-		defer close(d.drop)
-		c, err := New("station:2404", WithDialer(d), WithParams(testutil.Params()),
-			WithStartHandler(func(_ context.Context, c *Client) { closed <- c.Close() }))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := c.Connect(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-closed; err != nil {
-			t.Fatalf("Close from the start handler: %v", err)
-		}
-		if s := c.State(); s != iec104.StateDisconnected {
-			t.Errorf("state after Close: %s, want disconnected", s)
-		}
-		if err := c.Close(); err != nil {
-			t.Fatalf("second Close: %v", err)
-		}
-		if err := c.Connect(context.Background()); !errors.Is(err, iec104.ErrClosed) {
-			t.Errorf("Connect after Close: %v, want ErrClosed", err)
-		}
-	})
+	for _, how := range closeHows {
+		synctest.Test(t, func(t *testing.T) {
+			closed := make(chan error, 1)
+			d := &failingDialer{ok: 1, drop: make(chan struct{}), call: make(chan struct{}, 1)}
+			defer close(d.drop)
+			c, err := New("station:2404", WithDialer(d), WithParams(testutil.Params()),
+				WithStartHandler(func(_ context.Context, c *Client) { closed <- closeBy(how, c) }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Connect(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-closed; err != nil {
+				t.Fatalf("Close from the start handler: %v", err)
+			}
+			if s := c.State(); s != iec104.StateDisconnected {
+				t.Errorf("state after Close: %s, want disconnected", s)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("second Close: %v", err)
+			}
+			if err := c.Connect(context.Background()); !errors.Is(err, iec104.ErrClosed) {
+				t.Errorf("Connect after Close: %v, want ErrClosed", err)
+			}
+		})
+	}
+}
+
+// closeHows are the two ways to close in the tests of a callback that
+// closes: Close, and Shutdown without a deadline, which returns at once
+// from a callback as Close does.
+var closeHows = []string{"Close", "Shutdown"}
+
+// closeBy closes x the way how names.
+func closeBy(how string, x interface {
+	Close() error
+	Shutdown(context.Context) error
+}) error {
+	if how == "Shutdown" {
+		return x.Shutdown(context.Background())
+	}
+	return x.Close()
 }

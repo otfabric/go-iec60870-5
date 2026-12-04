@@ -786,6 +786,7 @@ RequestEvent is the outcome of one ASDU a controlling station sent.
 
 ```go
 type Server struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// live holds every session whose callbacks may still run: a session
 	// leaves sessions when it ends or is closed, and live only when its
@@ -928,6 +929,14 @@ func (s *Server) Sessions() []*Session
 ```
 
 Sessions returns the sessions that are currently connected.
+
+#### func (Server) Shutdown
+
+```go
+func (s *Server) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (handlers, state handlers, authorizers, observers, the accept filter, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 ### type Session
 

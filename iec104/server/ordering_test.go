@@ -281,62 +281,64 @@ func TestOrderingSessionCallbacksOnOneGoroutine(t *testing.T) {
 // Server.Close and Session.Close from inside callbacks return; the server
 // is closed afterwards and other callers of Close wait for that.
 func TestOrderingCloseFromServerCallbacks(t *testing.T) {
-	t.Run("Server.Close from a Handler", func(t *testing.T) {
-		var srv *server.Server
-		returned := make(chan struct{})
-		var once sync.Once
-		srv, addr := serve(t, server.HandlerFunc(func(s *server.Session, req *asdu.ASDU) {
-			once.Do(func() {
-				_ = srv.Close()
-				close(returned)
-			})
-		}))
-		a, b := connect(t, addr), connect(t, addr)
-		_ = b
-		_ = a.Send(context.Background(), asdu.New(asdu.CauseActivation, 1, asdu.SingleCommand{IOA: 1, Value: true}))
-		select {
-		case <-returned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Server.Close called from a Handler did not return")
-		}
-		// A caller outside any callback gets a server that is closed.
-		done := make(chan struct{})
-		go func() { _ = srv.Close(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Server.Close after the one from the Handler did not return")
-		}
-		if n := len(srv.Sessions()); n != 0 {
-			t.Errorf("%d sessions after Server.Close", n)
-		}
-	})
-	t.Run("Server.Close from the state handler", func(t *testing.T) {
-		var srv *server.Server
-		returned := make(chan struct{})
-		var once sync.Once
-		srv, addr := serve(t, server.HandlerFunc(confirmAll),
-			server.WithStateHandler(func(_ *server.Session, st iec104.State, _ error) {
-				if st == iec104.StateStarted {
-					once.Do(func() {
-						_ = srv.Close()
-						close(returned)
-					})
-				}
+	for _, how := range closeHows {
+		t.Run(how+" from a Handler", func(t *testing.T) {
+			var srv *server.Server
+			returned := make(chan struct{})
+			var once sync.Once
+			srv, addr := serve(t, server.HandlerFunc(func(s *server.Session, req *asdu.ASDU) {
+				once.Do(func() {
+					_ = closeBy(how, srv)
+					close(returned)
+				})
 			}))
-		c, err := client.New(addr, client.WithParams(testutil.Params()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = c.Close() }()
-		go func() { _ = c.Connect(context.Background()) }()
-		select {
-		case <-returned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Server.Close called from the state handler did not return")
-		}
-		testutil.Eventually(t, "no sessions", func() bool { return len(srv.Sessions()) == 0 })
-	})
+			a, b := connect(t, addr), connect(t, addr)
+			_ = b
+			_ = a.Send(context.Background(), asdu.New(asdu.CauseActivation, 1, asdu.SingleCommand{IOA: 1, Value: true}))
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Server.Close called from a Handler did not return")
+			}
+			// A caller outside any callback gets a server that is closed.
+			done := make(chan struct{})
+			go func() { _ = srv.Close(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Server.Close after the one from the Handler did not return")
+			}
+			if n := len(srv.Sessions()); n != 0 {
+				t.Errorf("%d sessions after Server.Close", n)
+			}
+		})
+		t.Run(how+" from the state handler", func(t *testing.T) {
+			var srv *server.Server
+			returned := make(chan struct{})
+			var once sync.Once
+			srv, addr := serve(t, server.HandlerFunc(confirmAll),
+				server.WithStateHandler(func(_ *server.Session, st iec104.State, _ error) {
+					if st == iec104.StateStarted {
+						once.Do(func() {
+							_ = closeBy(how, srv)
+							close(returned)
+						})
+					}
+				}))
+			c, err := client.New(addr, client.WithParams(testutil.Params()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			go func() { _ = c.Connect(context.Background()) }()
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Server.Close called from the state handler did not return")
+			}
+			testutil.Eventually(t, "no sessions", func() bool { return len(srv.Sessions()) == 0 })
+		})
+	}
 }
 
 // Two connections of one group, the Handler of the active one busy: when

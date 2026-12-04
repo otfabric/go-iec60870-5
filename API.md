@@ -109,7 +109,7 @@ data, err := c.Interrogate(ctx, ca, asdu.QOIStation)
 err = c.Command(ctx, ca, asdu.SingleCommand{IOA: 500, Value: true, Select: true})
 ```
 
-Client methods: `WaitUp`, `State`, `Close`, `Done`, `Err`, `NoReplyDropped`, `Send`,
+Client methods: `WaitUp`, `State`, `Close`, `Shutdown`, `Done`, `Err`, `NoReplyDropped`, `Send`,
 `Interrogate`, `CounterInterrogate`, `Read`, `Command`, `Deactivate`,
 `Parameter` (P_ME_NA/NB/NC_1, P_AC_NA_1), `ClockSync`, `TestCommand` (C_TS_NA_1), `ResetProcess`, `MeasureDelay`,
 `SetDelay` (C_CD_NA_1). `WaitUp` returns after `Config.OnState` for the
@@ -130,7 +130,7 @@ err = s.Send(asdu.New(asdu.CauseSpontaneous, 1, asdu.SinglePoint{IOA: 100, Value
 
 Server methods: `Send` (class 1), `SendClass`, `Pending`, `Reply`,
 `Confirm`, `Negative`, `Terminate`, `Reject`, `State`, `Params`, `Close`,
-`Done`, `Err`, `NoReplyDropped`. After a transport failure `Send` and
+`Shutdown`, `Done`, `Err`, `NoReplyDropped`. After a transport failure `Send` and
 `SendClass` return an error wrapping `iec101.ErrClosed`, as after `Close`.
 
 `server.Config.Authorizer` (`func(ctx, server.Request) error`) decides every

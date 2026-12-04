@@ -140,10 +140,12 @@ type Config struct {
 
 // Client is a controlling system.
 type Client struct {
-	cfg Config
-	ca  uint8
-	log *logx.Logger
-	pri *link.Primary
+	// running counts the callbacks in progress, for Shutdown.
+	running *callback.Running
+	cfg     Config
+	ca      uint8
+	log     *logx.Logger
+	pri     *link.Primary
 
 	sends   chan sendReq
 	bcasts  chan sendReq // broadcasts: sent whatever DFC says (clause 6.3)
@@ -206,15 +208,19 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	case cfg.MaxResult < 0:
 		cfg.MaxResult = 0 // no bound
 	}
+	running := new(callback.Running)
 	lc := cfg.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
+	lc.OnFrame = callback.Counted(running, lc.OnFrame)
+	lc.OnDiscard = callback.Counted(running, lc.OnDiscard)
 	pri, err := link.NewPrimary(rw, lc)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", iec103.ErrInvalidConfig, err)
 	}
 	c := &Client{
+		running: running,
 		cfg:     cfg,
 		ca:      cfg.CommonAddr,
 		log:     logx.New(cfg.Logger, "iec103.client", "link", cfg.LinkAddr),
@@ -332,6 +338,17 @@ func (c *Client) Close() error {
 	return c.close()
 }
 
+// Shutdown closes the client as [Client.Close] does, but waits for the
+// application's callbacks (those of Config, the link's OnFrame and
+// OnDiscard included) only until ctx ends. It returns what Close returns,
+// or, when ctx ends first, an [iec60870.ShutdownError] that counts the
+// callbacks still running and wraps ctx's error (also logged at Warn): the
+// close goes on as Close would and completes when those callbacks have
+// returned. Called from a callback it returns at once, as Close does.
+func (c *Client) Shutdown(ctx context.Context) error {
+	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: c.own(), Begin: c.cancel, Close: c.Close})
+}
+
 // own reports whether the caller runs on the goroutine of the Handler or
 // of the link loop, which calls OnState.
 func (c *Client) own() bool {
@@ -430,7 +447,7 @@ func (c *Client) setState(s iec103.State, err error) {
 	c.mu.Unlock()
 	c.log.Info("link state", "state", s.String(), "error", err)
 	if f := c.cfg.OnState; f != nil {
-		if cerr := callback.Call(c.log, "OnState", func() { f(s, err) }); cerr != nil {
+		if cerr := c.running.Call(c.log, "OnState", func() { f(s, err) }); cerr != nil {
 			c.stop(cerr)
 			return
 		}
@@ -513,7 +530,7 @@ func (c *Client) deliverLoop() {
 		case a := <-c.handled:
 			// Not after Close from the Handler, which may have come first.
 			if h := c.cfg.Handler; h != nil && c.ctx.Err() == nil {
-				if err := callback.Call(c.log, "Handler", func() { h(a) }); err != nil {
+				if err := c.running.Call(c.log, "Handler", func() { h(a) }); err != nil {
 					c.stop(err)
 					return
 				}

@@ -384,7 +384,8 @@ func WithRetry(r Retry) Option {
 // previous one: when f does not return once its ctx is cancelled, calls
 // for successive connections run at the same time, one more for each
 // reconnect. f must return when ctx ends; the client does not limit how
-// many calls are left running.
+// many calls are left running. [Client.Shutdown] counts the ones still
+// running when its context ends.
 func WithStartHandler(f func(ctx context.Context, c *Client)) Option {
 	return func(o *options) { o.onStart = f }
 }

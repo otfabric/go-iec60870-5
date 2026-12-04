@@ -39,6 +39,9 @@ type Watch struct {
 	// facts; SessionID is zero on a client.
 	SessionID uint64
 	Remote    net.Addr
+	// Running counts the policy's callbacks in progress for the owner's
+	// Shutdown.
+	Running *callback.Running
 	// Now is the clock of the checks, the tls.Config's Time when it is
 	// set; nil is time.Now.
 	Now func() time.Time
@@ -186,7 +189,7 @@ func (w *Watch) check(ctx context.Context, reason iec104.TLSCheckReason, state t
 	in := iec104.TLSCheck{Reason: reason, SessionID: w.SessionID, Remote: w.Remote, State: state,
 		Certificate: leaf, NotAfter: notAfter, Now: w.now()}
 	var err error
-	if cerr := callback.Call(w.Log, "TLSCertPolicy.Revalidate", func() { err = p.Revalidate(ctx, in) }); cerr != nil {
+	if cerr := w.Running.Call(w.Log, "TLSCertPolicy.Revalidate", func() { err = p.Revalidate(ctx, in) }); cerr != nil {
 		err = cerr
 	}
 	if ctx.Err() != nil {
@@ -235,6 +238,6 @@ func (w *Watch) emit(ev iec104.TLSCertEvent) {
 		// A revalidation is not logged; a refusal is logged by check.
 	}
 	if f := w.Policy.OnEvent; f != nil {
-		_ = callback.Call(w.Log, "TLSCertPolicy.OnEvent", func() { f(ev) })
+		_ = w.Running.Call(w.Log, "TLSCertPolicy.OnEvent", func() { f(ev) })
 	}
 }

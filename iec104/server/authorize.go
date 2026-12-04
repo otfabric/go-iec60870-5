@@ -9,7 +9,6 @@ import (
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
-	"github.com/otfabric/go-iec60870-5/internal/callback"
 )
 
 // Request is what an authorizer ([WithAuthorizer]) decides: one ASDU a
@@ -346,7 +345,7 @@ var errAuthorizerPanicked = errors.New("iec104: authorizer did not return normal
 // observeConn reports a connection fact. A panic is logged and ignored.
 func (s *Server) observeConn(ev ConnectionEvent) {
 	if f := s.opts.observer.Connection; f != nil {
-		_ = callback.Call(s.log, "Observer.Connection", func() { f(ev) })
+		_ = s.running.Call(s.log, "Observer.Connection", func() { f(ev) })
 	}
 }
 
@@ -378,7 +377,7 @@ func (s *Session) observe(seq uint64, a *asdu.ASDU, out Outcome, err error) {
 			ev.IOA = obj.Address()
 		}
 	}
-	_ = callback.Call(s.log, "Observer.Request", func() { f(ev) })
+	_ = s.srv.running.Call(s.log, "Observer.Request", func() { f(ev) })
 }
 
 // authorize asks the authorizer about a and answers a refusal. It reports
@@ -393,7 +392,7 @@ func (s *Session) authorize(f func(context.Context, Request) error, seq uint64, 
 			s.observe(seq, a, OutcomeFailed, iec104.ErrCallbackExited)
 		}
 	}()
-	cerr := callback.Call(s.log, "authorizer", func() { derr = f(s.ctx, req) })
+	cerr := s.srv.running.Call(s.log, "authorizer", func() { derr = f(s.ctx, req) })
 	normal = true
 	switch {
 	case cerr != nil:

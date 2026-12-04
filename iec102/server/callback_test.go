@@ -109,28 +109,30 @@ func run(t *testing.T, cfg Config, set func(*Server), req []byte) (*Server, *lin
 // returns at once, without waiting for the goroutine it runs on, the
 // station stops, and Err stays nil.
 func TestCloseFromCallbacksSynchronously(t *testing.T) {
-	for i, site := range callbackSites(nil) {
-		t.Run(site.name, func(t *testing.T) {
-			check := leakcheck.Check(t)
-			closed := make(chan error, 1)
-			var once sync.Once
-			site := callbackSites(func(s *Server) { once.Do(func() { closed <- s.Close() }) })[i]
-			var s *Server
-			var req []byte
-			if site.request != nil {
-				req = site.request(t)
-			}
-			srv, pri, _ := run(t, site.cfg(&s), func(x *Server) { s = x }, req)
-			if err := within(t, closed, "Close from the "+site.name); err != nil {
-				t.Fatal(err)
-			}
-			within(t, srv.Done(), "the server to stop")
-			if err := srv.Err(); err != nil {
-				t.Errorf("Err after Close: %v", err)
-			}
-			_ = pri.Close()
-			check()
-		})
+	for _, how := range closeHows {
+		for i, site := range callbackSites(nil) {
+			t.Run(how+"/"+site.name, func(t *testing.T) {
+				check := leakcheck.Check(t)
+				closed := make(chan error, 1)
+				var once sync.Once
+				site := callbackSites(func(s *Server) { once.Do(func() { closed <- closeBy(how, s) }) })[i]
+				var s *Server
+				var req []byte
+				if site.request != nil {
+					req = site.request(t)
+				}
+				srv, pri, _ := run(t, site.cfg(&s), func(x *Server) { s = x }, req)
+				if err := within(t, closed, "Close from the "+site.name); err != nil {
+					t.Fatal(err)
+				}
+				within(t, srv.Done(), "the server to stop")
+				if err := srv.Err(); err != nil {
+					t.Errorf("Err after Close: %v", err)
+				}
+				_ = pri.Close()
+				check()
+			})
+		}
 	}
 }
 

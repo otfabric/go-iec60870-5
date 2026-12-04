@@ -322,6 +322,7 @@ OnRequest is called synchronously: for an undecodable ASDU on the link's reader,
 
 ```go
 type Server struct {
+	// running counts the callbacks in progress, for Shutdown.
 
 	// the start identification was sent
 	// a general command waits for its acknowledgement
@@ -477,6 +478,14 @@ func (s *Server) SendDisturbanceList() error
 ```
 
 SendDisturbanceList queues the list of recorded disturbances (ASDU 23, cause 31) of the [DisturbanceSource](#type-disturbancesource): how the equipment announces a new disturbance (clause 7.4.7).
+
+#### func (Server) Shutdown
+
+```go
+func (s *Server) Shutdown(ctx context.Context) error
+```
+
+Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Server) State
 

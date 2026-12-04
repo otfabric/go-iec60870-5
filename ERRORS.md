@@ -218,6 +218,12 @@ Package `sec` (IEC 62351-5) has its own sentinels. They are usually wrapped with
 - **StartDT/StopDT/TestLink** wait for the confirmation. If the context ends
   first the call returns, but the U frame stays outstanding and `t1` still
   applies to it.
+- **Shutdown** (every client, group and server) closes as `Close` does and
+  waits for the application's callbacks until its context ends. It then
+  returns `*iec60870.ShutdownError`: `Running` is the number of callbacks
+  still running, and it wraps the context's error, so
+  `errors.Is(err, context.DeadlineExceeded)` holds. The close completes
+  when those callbacks return.
 
 ## Retries
 

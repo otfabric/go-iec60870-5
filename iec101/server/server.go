@@ -124,8 +124,10 @@ const (
 
 // Server is a controlled station.
 type Server struct {
-	cfg Config
-	log *logx.Logger
+	// running counts the callbacks in progress, for Shutdown.
+	running callback.Running
+	cfg     Config
+	log     *logx.Logger
 
 	sec *link.Secondary // unbalanced
 	bal *link.Balanced  // balanced
@@ -197,6 +199,8 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
+	lc.OnFrame = callback.Counted(&s.running, lc.OnFrame)
+	lc.OnDiscard = callback.Counted(&s.running, lc.OnDiscard)
 	if p.Mode == iec101.ModeBalanced {
 		s.out = make(chan []byte, cfg.QueueSize)
 		s.bal, err = link.NewBalanced(rw, lc, link.BalancedConfig{Addr: cfg.LinkAddr, Remote: cfg.Remote}, balancedUser{s})
@@ -230,6 +234,17 @@ func (s *Server) Close() error {
 		return nil
 	}
 	return s.close()
+}
+
+// Shutdown closes the server as [Server.Close] does, but waits for the
+// application's callbacks (those of Config, the link's OnFrame and
+// OnDiscard included) only until ctx ends. It returns what Close returns,
+// or, when ctx ends first, an [iec60870.ShutdownError] that counts the
+// callbacks still running and wraps ctx's error (also logged at Warn): the
+// close goes on as Close would and completes when those callbacks have
+// returned. Called from a callback it returns at once, as Close does.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.running.Shutdown(ctx, s.log, callback.Stop{Inside: s.own(), Begin: s.cancel, Close: s.Close})
 }
 
 // own reports whether the caller runs on one of the server's goroutines:
@@ -356,7 +371,7 @@ func (s *Server) reportUp() {
 func (s *Server) report(st iec101.State, err error) {
 	s.log.Info("link state", "state", st.String(), "error", err)
 	if f := s.cfg.OnState; f != nil {
-		if cerr := callback.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
+		if cerr := s.running.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
 			s.stop(cerr)
 		}
 	}
@@ -601,7 +616,7 @@ func (s *Server) handleLoop() {
 				_ = s.Reject(a, asdu.CauseUnknownType)
 				continue
 			}
-			if err := callback.Call(s.log, "Handler", func() { h.HandleASDU(s, a) }); err != nil {
+			if err := s.running.Call(s.log, "Handler", func() { h.HandleASDU(s, a) }); err != nil {
 				s.stop(err)
 				return
 			}

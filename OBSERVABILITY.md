@@ -126,6 +126,7 @@ identifiers. `NewSlogLogger` implements it through
 | Warn | `connection rejected` with `reason` `callback ended its goroutine` (server: the accept filter or a `tls.Config` callback called `runtime.Goexit`) | `remote`, `reason` |
 | Warn | `TLS certificate expiring`, `TLS certificate expired` (`WithTLSCertPolicy`, client and server) | `not_after` |
 | Warn | `TLS certificate refused` (`WithTLSCertPolicy`: Revalidate refused, panicked, or the connection is not TLS) | `check`, `error` |
+| Warn | `shutdown stopped waiting for callbacks` (`Shutdown` of a client, group or server whose context ended before the callbacks returned) | `running`, `error` |
 
 Every entry carries `component` (`iec104.client` or `iec104.server`). Client
 entries carry `remote`; entries of a server session carry `session`,
@@ -383,6 +384,7 @@ through `Config.Logger`; nil is silent. They have no metrics interface.
 | Warn | `identification not queued`, `disturbance data not queued` (IEC 103 server) | - |
 | Warn | `disturbance channel not queued` (IEC 103 server; the channel ends with TOO 37) | `fan`, `acc`, `asdus`, `error` |
 | Info | `disturbance channel ended by a reset` (IEC 103 server with `Config.PaceChannels`; the rest of the channel is dropped) | `fan`, `acc`, `queued`, `asdus` |
+| Warn | `shutdown stopped waiting for callbacks` (`Shutdown` whose context ended before the callbacks returned; also the IEC 104 client, group and server) | `running`, `error` |
 | Warn | `disturbance record not announced: NOC or NOE does not fit` (IEC 103 server; the selection ends with TOO 34) | `fan`, `channels`, `values`, `queue` |
 | Debug | `interrogation cycle aborted`, `ASDU for another common address dropped` (IEC 103 server) | - |
 | Debug | `unexpected ASDU in disturbance data transfer`, `end of transmission of another fault in disturbance data transfer` (IEC 103 client) | `asdu` |
