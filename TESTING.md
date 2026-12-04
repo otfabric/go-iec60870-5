@@ -162,26 +162,15 @@ they are covered so far. The other rows and types are open in the policy
 
 | Row | Tests |
 |---|---|
-| C1 A callback blocks | `iec104/server.TestC1EndpointFactoryOutsideTheGroupLock`, `TestC1EndpointFactoryWaitIsBounded` |
-| C4 A callback calls Close | `iec104/server.TestC4EndpointFactoryClosesTheServer`, `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
-| C5 Every reservation is occupied | `iec104/server.TestC5EndpointFactoryBudget` |
-| C7 A late result | `iec104/server.TestC1EndpointFactoryOutsideTheGroupLock`, `TestC1EndpointFactoryWaitIsBounded` (a factory result after every connection stopped waiting is discarded) |
-| C10 Panic or Goexit | `iec104/server.TestEndpointFactoryPanicEndsTheSession`, `TestC10EndpointFactoryGoexitEndsTheSession` |
-| C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWithAbandonedFactory` |
-| C12 No callback configured | `iec104/server.TestRequestPathAllocationsUnset` |
-| C1 A callback blocks | `sec.TestC1SaveDoesNotHoldTheEndpoint` (`KeyStore.Save`), `sec.TestC1RandomSourceThatBlocks` (`Config.Rand`) |
+| C1 A callback blocks | `iec104/server.TestC1EndpointFactoryOutsideTheGroupLock`, `TestC1EndpointFactoryWaitIsBounded`, `sec.TestC1SaveDoesNotHoldTheEndpoint` (`KeyStore.Save`), `sec.TestC1RandomSourceThatBlocks` (`Config.Rand`), `iec104/server.TestC1AdmissionSessionsBeyondABlockedFilter` (`WithAccept`) |
 | C2 A callback re-enters | `sec.TestC2SaveCallsTheEndpoint` |
-| C4 A callback calls Close | `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
-| C7 A late result | `sec.TestC1RandomSourceThatBlocks` (a read after `RandTimeout` is discarded), `sec.TestC7RandomSourceThatAnswersWithinTheBound` |
+| C4 A callback calls Close | `iec104/server.TestC4EndpointFactoryClosesTheServer`, `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
+| C5 Every reservation is occupied | `iec104/server.TestC5EndpointFactoryBudget`, `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (`WithMaxPendingConnections`, `WithMaxSessions`) |
+| C7 A late result | `iec104/server.TestC1EndpointFactoryOutsideTheGroupLock`, `TestC1EndpointFactoryWaitIsBounded` (a factory result after every connection stopped waiting is discarded), `sec.TestC1RandomSourceThatBlocks` (a read after `RandTimeout` is discarded), `sec.TestC7RandomSourceThatAnswersWithinTheBound`, `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (an allow after `Close` opens no session) |
 | C9 A store commits and fails or hangs | `sec.TestC9SaveThatCommitsAndHangs`, `sec.TestC9SaveThatDoesNotWriteAndHangs`, `sec.TestC9FencedStoreGenerations` |
-| C10 Panic or Goexit | `sec.TestC10SaveThatFails`, `sec.TestC10RandomSourceThatFails`, `sec.TestC10ControllingRandomSourceFails` |
-| C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWhileKeyStoreSaveIsHeld` |
-| C12 No callback configured | `sec.TestC12SecureDataAllocations`, `iec104/server.TestRequestPathAllocationsUnset` |
-| C1 A callback blocks | `iec104/server.TestC1AdmissionSessionsBeyondABlockedFilter` (`WithAccept`) |
-| C4 A callback calls Close | `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
-| C5 Bounded concurrency | `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (`WithMaxPendingConnections`, `WithMaxSessions`) |
-| C7 A late result | `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (an allow after `Close` opens no session) |
-| C11 Shutdown with an abandoned callback | `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (`Close` with filters blocked; counted until they return) |
+| C10 Panic or Goexit | `iec104/server.TestEndpointFactoryPanicEndsTheSession`, `TestC10EndpointFactoryGoexitEndsTheSession`, `sec.TestC10SaveThatFails`, `sec.TestC10RandomSourceThatFails`, `sec.TestC10ControllingRandomSourceFails` |
+| C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWithAbandonedFactory`, `iec104/server.TestC11ServerCloseWhileKeyStoreSaveIsHeld`, `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (`Close` with filters blocked; counted until they return) |
+| C12 No callback configured | `iec104/server.TestRequestPathAllocationsUnset`, `sec.TestC12SecureDataAllocations` |
 
 ## Options
 

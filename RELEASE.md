@@ -1,42 +1,20 @@
 # Release notes
 
-## v0.12.3
 ## v0.13.0
 
 **Date:** 2026-12-04
-**Previous release:** v0.12.2
+**Previous release:** v0.12.1
 
-A fix of the IEC 104 server's IEC 62351-5 associations. The API is
-unchanged.
+A minor release with policy 1.8 fixes of the IEC 104 controlled station,
+the IEC 62351-5 associations and the IEC 101 controlled station. v0.12.2
+was prepared but never tagged; its fix ships in this release.
 
 Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
-closes IEC104-1 of the policy 1.8 review. Nothing else of that review is
-closed or mitigated here; the other findings stay open, and the policy pin
-stays at 1.7.
+closes IEC104-1, IEC104-2 (its `KeyStore.Save` and its `Config.Rand`
+paths), IEC104-3 and IEC104-5 of the policy 1.8 review. Nothing else of
+that review is closed or mitigated here; the other findings stay open, and
+the policy pin stays at 1.7.
 
-### Fixed
-
-- `server.WithSecurity`: the endpoint factory ran under the lock of the
-  redundancy group's associations, on the protocol goroutine of the
-  connection that named the AIM. A factory that did not return held every
-  other connection of the group that started or ended its association,
-  that connection's protocol timers and `Server.Close`, and a factory that
-  called `Server.Close` did not return. Now a placeholder marks the AIM
-  under the lock, and the factory runs after unlocking, on a goroutine of
-  its own: one call at a time per AIM, at most 8 at once per redundancy
-  group (a message naming another AIM beyond that is discarded). A
-  connection waits for the call at most the link parameter t2 and only
-  until it closes; a call still running then is abandoned and keeps its
-  place until it returns, and a message naming its AIM is discarded at
-  once meanwhile. What a call returns after every connection waiting for
-  it stopped waiting is discarded, and the AIM is made again when that
-  station is heard next. `Server.Close` does not wait for the factory; a
-  factory that panics or ends its goroutine ends the sessions waiting for
-  it. Regression tests `TestC1EndpointFactoryOutsideTheGroupLock`,
-  `TestC1EndpointFactoryWaitIsBounded` (testing/synctest),
-  `TestC5EndpointFactoryBudget`, `TestC10EndpointFactoryGoexitEndsTheSession`,
-  `TestC11ServerCloseWithAbandonedFactory` and
-  `TestC4EndpointFactoryClosesTheServer` (rows C1, C4, C5, C7, C10, C11).
 IEC 62351-5 (`sec`): the association's `KeyStore` and a configured random
 source no longer run under the Endpoint's lock. Saving the association's
 state is a staged transaction: one `KeyStore.Save` at a time, outside the
@@ -46,14 +24,7 @@ conditional write keeps a late write from replacing newer state. A
 configured `Config.Rand` is read outside the lock into a small pool, within
 a bound, and an operation that has no random data fails closed instead of
 panicking. The API changes are additions; three behaviours change, below.
-See [docs/upgrading.md](docs/upgrading.md). The version and the previous
-release are provisional: they are set with the releases prepared beside
-this one when they are merged.
-
-Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
-closes IEC104-2 of the policy 1.8 review, both its `KeyStore.Save` path and
-its `Config.Rand` path. Nothing else of that review is closed or mitigated
-here; the other findings stay open, and the policy pin stays at 1.7.
+See [docs/upgrading.md](docs/upgrading.md).
 
 IEC 104 controlled station (`iec104/server`): every accepted connection is
 counted as it is accepted, before the accept filter runs, and a connection
@@ -64,18 +35,12 @@ session yet, and `WithMaxSessions` with them. `Close` closes the
 connections still in admission and returns without waiting for an accept
 filter or a `tls.Config` callback that blocks; they stay counted until
 they return. The API changes are additions; three behaviours change,
-below. See [docs/upgrading.md](docs/upgrading.md). The version and the
-previous release are provisional: they are set with the releases prepared
-beside this one when they are merged.
-
-Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
-closes IEC104-5 of the policy 1.8 review. Nothing else of that review is
-closed or mitigated here; the other findings stay open, and the policy pin
-stays at 1.7.
+below. See [docs/upgrading.md](docs/upgrading.md).
 
 ### Breaking
 
-Behaviour only; no exported identifier changes or disappears.
+Behaviour only; no exported identifier changes or disappears. See
+[docs/upgrading.md](docs/upgrading.md).
 
 - **`KeyStore.Save` runs on a goroutine of the Endpoint, outside its lock,
   and is waited for at most `Settings.SaveTimeout` (default 1 s).** Before,
@@ -111,37 +76,6 @@ Behaviour only; no exported identifier changes or disappears.
   again after the backoff. `crypto/rand` is never used in place of a
   configured source. Without `Config.Rand` nothing changes: `crypto/rand`
   is read directly.
-
-### Added
-
-- `sec.Settings.SaveTimeout` and `sec.DefaultSaveTimeout`;
-  `sec.Settings.RandTimeout` and `sec.DefaultRandTimeout`.
-- `sec.FencedKeyStore`, a `KeyStore` with `SaveNewer(State) error`, which
-  stores a state only if its new `State.Generation` is greater than the
-  stored one and otherwise returns `sec.ErrStaleState`; an Endpoint whose
-  store implements it writes with `SaveNewer`. `sec.MemoryStore` does not
-  implement it, so that a store embedding it keeps its own `Save`.
-- `sec.State.Generation`: every save has a greater one than the last, also
-  across a restart (`New` continues from the loaded one).
-- `sec.Status.StoreUncertain`, `SavesAbandoned`, `RandomAbandoned` and
-  `RandomDiscarded`; `sec.ErrKeyStoreUncertain`, `sec.ErrStaleState`,
-  `sec.ErrRandomSource`.
-
-### Tests
-
-- `KeyStore.Save` (rows C1, C2, C9, C10, C11, C12 of the callback matrix):
-  `sec.TestC9SaveThatCommitsAndHangs` and
-  `sec.TestC9SaveThatDoesNotWriteAndHangs` (testing/synctest),
-  `sec.TestC10SaveThatFails` (error, panic, Goexit),
-  `sec.TestC2SaveCallsTheEndpoint`, `sec.TestC1SaveDoesNotHoldTheEndpoint`,
-  `sec.TestC9FencedStoreGenerations`,
-  `iec104/server.TestC11ServerCloseWhileKeyStoreSaveIsHeld`.
-- `Config.Rand` (C1, C7, C10): `sec.TestC1RandomSourceThatBlocks`,
-  `sec.TestC7RandomSourceThatAnswersWithinTheBound`,
-  `sec.TestC10RandomSourceThatFails` (error, panic, Goexit),
-  `sec.TestC10ControllingRandomSourceFails`.
-- `sec.TestC12SecureDataAllocations`: the Secure Data path allocates no
-  more than v0.12.2, with and without a configured `Config.Rand`.
 - **At most 64 accepted connections without a session, by default.** A
   connection counts from accept until its session exists or it is
   rejected: in the accept filter, the choice of the redundancy group, the
@@ -167,36 +101,45 @@ Behaviour only; no exported identifier changes or disappears.
 
 ### Added
 
+- `sec.Settings.SaveTimeout` and `sec.DefaultSaveTimeout`;
+  `sec.Settings.RandTimeout` and `sec.DefaultRandTimeout`.
+- `sec.FencedKeyStore`, a `KeyStore` with `SaveNewer(State) error`, which
+  stores a state only if its new `State.Generation` is greater than the
+  stored one and otherwise returns `sec.ErrStaleState`; an Endpoint whose
+  store implements it writes with `SaveNewer`. `sec.MemoryStore` does not
+  implement it, so that a store embedding it keeps its own `Save`.
+- `sec.State.Generation`: every save has a greater one than the last, also
+  across a restart (`New` continues from the loaded one).
+- `sec.Status.StoreUncertain`, `SavesAbandoned`, `RandomAbandoned` and
+  `RandomDiscarded`; `sec.ErrKeyStoreUncertain`, `sec.ErrStaleState`,
+  `sec.ErrRandomSource`.
 - `server.WithMaxPendingConnections` and
   `server.DefaultMaxPendingConnections`.
 - `server.RejectAdmissionLimit`.
 
-### Tests
-
-- Admission (rows C1, C5, C7, C11 of the callback matrix):
-  `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter`
-  (`WithMaxPendingConnections` and `WithMaxSessions`: connections beyond
-  the bound are closed without the filter; `Close` with filters blocked;
-  an allow after `Close` opens no session; no goroutine is left),
-  `iec104/server.TestC1AdmissionSessionsBeyondABlockedFilter`,
-  `iec104/server.TestMaxPendingConnectionsOption`.
-
----
-
-## v0.12.2
-
-**Date:** 2026-12-04
-**Previous release:** v0.12.1
-
-A fix of the IEC 101 controlled station. The API is unchanged.
-
-Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
-closes IEC104-3 of the policy 1.8 review. Nothing else of that review is
-closed or mitigated here; the other findings stay open, and the policy pin
-stays at 1.7.
-
 ### Fixed
 
+- `server.WithSecurity`: the endpoint factory ran under the lock of the
+  redundancy group's associations, on the protocol goroutine of the
+  connection that named the AIM. A factory that did not return held every
+  other connection of the group that started or ended its association,
+  that connection's protocol timers and `Server.Close`, and a factory that
+  called `Server.Close` did not return. Now a placeholder marks the AIM
+  under the lock, and the factory runs after unlocking, on a goroutine of
+  its own: one call at a time per AIM, at most 8 at once per redundancy
+  group (a message naming another AIM beyond that is discarded). A
+  connection waits for the call at most the link parameter t2 and only
+  until it closes; a call still running then is abandoned and keeps its
+  place until it returns, and a message naming its AIM is discarded at
+  once meanwhile. What a call returns after every connection waiting for
+  it stopped waiting is discarded, and the AIM is made again when that
+  station is heard next. `Server.Close` does not wait for the factory; a
+  factory that panics or ends its goroutine ends the sessions waiting for
+  it. Regression tests `TestC1EndpointFactoryOutsideTheGroupLock`,
+  `TestC1EndpointFactoryWaitIsBounded` (testing/synctest),
+  `TestC5EndpointFactoryBudget`, `TestC10EndpointFactoryGoexitEndsTheSession`,
+  `TestC11ServerCloseWithAbandonedFactory` and
+  `TestC4EndpointFactoryClosesTheServer` (rows C1, C4, C5, C7, C10, C11).
 - `iec101/server`: a `Close` called from `Config.OnState` when it is told
   `StateClosed` never returned, and the `Close` that reported that state
   never returned either, although the documentation allows `Close` from
@@ -211,6 +154,29 @@ stays at 1.7.
   was (a transitional mechanism under policy 1.8). Regression tests
   `iec101/e2e.TestC4CloseFromOnStateClosed` and
   `iec101/e2e.TestC4CloseAfterHandlerPanic`, both modes (row C4).
+
+### Tests
+
+- `KeyStore.Save` (rows C1, C2, C9, C10, C11, C12 of the callback matrix):
+  `sec.TestC9SaveThatCommitsAndHangs` and
+  `sec.TestC9SaveThatDoesNotWriteAndHangs` (testing/synctest),
+  `sec.TestC10SaveThatFails` (error, panic, Goexit),
+  `sec.TestC2SaveCallsTheEndpoint`, `sec.TestC1SaveDoesNotHoldTheEndpoint`,
+  `sec.TestC9FencedStoreGenerations`,
+  `iec104/server.TestC11ServerCloseWhileKeyStoreSaveIsHeld`.
+- `Config.Rand` (C1, C7, C10): `sec.TestC1RandomSourceThatBlocks`,
+  `sec.TestC7RandomSourceThatAnswersWithinTheBound`,
+  `sec.TestC10RandomSourceThatFails` (error, panic, Goexit),
+  `sec.TestC10ControllingRandomSourceFails`.
+- `sec.TestC12SecureDataAllocations`: the Secure Data path allocates no
+  more than v0.12.2, with and without a configured `Config.Rand`.
+- Admission (rows C1, C5, C7, C11 of the callback matrix):
+  `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter`
+  (`WithMaxPendingConnections` and `WithMaxSessions`: connections beyond
+  the bound are closed without the filter; `Close` with filters blocked;
+  an allow after `Close` opens no session; no goroutine is left),
+  `iec104/server.TestC1AdmissionSessionsBeyondABlockedFilter`,
+  `iec104/server.TestMaxPendingConnectionsOption`.
 
 ---
 

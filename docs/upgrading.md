@@ -30,6 +30,7 @@ IEC 62351-5 (`sec`).
   with `sec.ErrRandomSource` and reports `RANDOM_SOURCE_ERR`; it no longer
   panics, and `crypto/rand` is never used in its place. A slow source (an
   HSM) sets `Settings.RandTimeout`. Without `Config.Rand` nothing changes.
+
 IEC 104 controlled station (`iec104/server`).
 
 - **At most 64 connections without a session.** A station that expects
