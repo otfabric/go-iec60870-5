@@ -17,7 +17,9 @@ var (
 	ErrClosed = errors.New("iec104: closed")
 
 	// ErrNotConnected reports an operation on a client that has no
-	// established connection.
+	// established connection. After a connection ended other than by
+	// Close, the error also wraps the one it ended with, until the next
+	// connection is established.
 	ErrNotConnected = errors.New("iec104: not connected")
 
 	// ErrConnectFailed reports that a client could not establish its

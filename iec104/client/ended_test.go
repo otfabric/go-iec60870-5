@@ -778,3 +778,34 @@ func TestGroupSwitchoverKeepsEndedRequestsWithTheirConnection(t *testing.T) {
 		t.Error("the end of the connection left changed the active one")
 	}
 }
+
+// Without WithReconnect the client stays disconnected after an overdue
+// answer ended its connection: the state handler and the requests that
+// follow carry ErrAnswerOverdue, which tells this end from a lost
+// connection, until the next connection.
+func TestOverdueAnswerWithoutReconnect(t *testing.T) {
+	addr, ch := heldStation(t)
+	r := &recorder{}
+	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(100*time.Millisecond))...)
+	abandonCommand(t, c, ch, 1, 5)
+	testutil.Eventually(t, "disconnected", func() bool { return c.State() == iec104.StateDisconnected })
+	if _, states, _ := r.snapshot(); len(states) == 0 || !errors.Is(states[len(states)-1], iec104.ErrAnswerOverdue) {
+		t.Errorf("state handler told %v, want the end with ErrAnswerOverdue", states)
+	}
+	err := c.Command(context.Background(), 1, asdu.SingleCommand{IOA: 6})
+	if !errors.Is(err, iec104.ErrNotConnected) || !errors.Is(err, iec104.ErrAnswerOverdue) || !errors.Is(err, iec104.ErrConnectionLost) {
+		t.Errorf("request after the end: %v, want ErrNotConnected wrapping the overdue answer", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StopDT(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	if err := c.Command(context.Background(), 1, asdu.SingleCommand{IOA: 6}); errors.Is(err, iec104.ErrAnswerOverdue) {
+		t.Errorf("request after a new connection and Close: %v, still wraps the earlier end", err)
+	}
+}

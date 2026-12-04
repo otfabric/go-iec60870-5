@@ -479,7 +479,11 @@ func WithRequestTimeout(d time.Duration) Option {
 // the path of any lost connection: the requests still waiting on it fail
 // with that error, the state handler is told, the ended handler
 // ([WithEndedHandler]) is told of the released requests first, and with
-// [WithReconnect] the client connects anew. In a [Group] it is the loss
+// [WithReconnect] the client connects anew; without it the client stays
+// disconnected, and its requests return an error wrapping
+// [iec104.ErrNotConnected] and the error the connection ended with, so
+// errors.Is(err, iec104.ErrAnswerOverdue) tells this end from one the
+// station or the network caused. In a [Group] it is the loss
 // of that connection: when it was the active one, the group starts data
 // transfer on a standby and establishes the lost one again in the
 // background. A switchover ([Group.Switchover]) ends the started period

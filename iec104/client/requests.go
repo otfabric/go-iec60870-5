@@ -223,8 +223,9 @@ func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also, done func(a *a
 		c.mu.Unlock()
 		return nil, iec104.ErrClosed
 	case l == nil:
+		err := c.notConnected()
 		c.mu.Unlock()
-		return nil, iec104.ErrNotConnected
+		return nil, err
 	case c.abandoned >= telecontrol.MaxAbandoned:
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %w: %d ended requests await their answers",

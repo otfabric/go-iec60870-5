@@ -39,10 +39,14 @@ type Client struct {
 	// call; nil without metrics.
 	metrics iec104.Metrics
 
-	mu        sync.Mutex
-	link      *link.Link
-	last      *link.Link // the most recent link, current or ended
-	remote    net.Addr   // of the current or the last connection
+	mu   sync.Mutex
+	link *link.Link
+	last *link.Link // the most recent link, current or ended
+	// lost is the error the last connection ended with when the peer, the
+	// transport or the client's own checks ended it (an answer overdue,
+	// say), until the next connection: requests meanwhile wrap it.
+	lost      error
+	remote    net.Addr // of the current or the last connection
 	state     iec104.State
 	closed    bool
 	dialing   bool  // a connect attempt owns the connection state
@@ -344,6 +348,7 @@ func (c *Client) connect(ctx context.Context) error {
 		return c.closedErr()
 	}
 	c.link = l
+	c.lost = nil
 	c.last = l
 	c.dispatching.Store(l)
 	c.remote = remote
@@ -1127,9 +1132,19 @@ func (c *Client) current() (*link.Link, error) {
 	case c.closed:
 		return nil, iec104.ErrClosed
 	case c.link == nil:
-		return nil, iec104.ErrNotConnected
+		return nil, c.notConnected()
 	}
 	return c.link, nil
+}
+
+// notConnected is the error of a request without a connection: it wraps
+// the error the last connection ended with, if any (see lost). c.mu is
+// held.
+func (c *Client) notConnected() error {
+	if c.lost != nil {
+		return fmt.Errorf("%w: the connection ended: %w", iec104.ErrNotConnected, c.lost)
+	}
+	return iec104.ErrNotConnected
 }
 
 // bound applies the request timeout: to a context without deadline, or to
@@ -1354,6 +1369,9 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 		return
 	}
 	c.link = nil
+	if !local {
+		c.lost = err
+	}
 	pending := c.takeExchanges(err)
 	dialing := c.dialing
 	reconnect := c.opts.reconnect != nil && !c.closed && !local && !dialing
