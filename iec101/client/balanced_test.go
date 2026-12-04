@@ -59,6 +59,10 @@ func TestC5BalancedReaderDoesNotWaitForTheHandler(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Refused here, not by the link layer: nothing was lost unanswered.
+	if n := c.NoReplyDropped(); n != 0 {
+		t.Errorf("NoReplyDropped %d, want 0", n)
+	}
 	check()
 }
 

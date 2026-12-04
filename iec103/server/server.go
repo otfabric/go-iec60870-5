@@ -41,6 +41,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/ft12"
 	"github.com/otfabric/go-iec60870-5/iec103"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -230,6 +231,8 @@ type Server struct {
 	// up is signalled when a reset changed the state to StateUp: the
 	// handler goroutine tells OnState.
 	up chan struct{}
+	// upPending is set with the signal and cleared by the call that tells.
+	upPending atomic.Bool
 
 	// room is signalled, with Config.PaceChannels, when a poll takes an
 	// ASDU of class 1 or a reset ends the disturbance data transfer.
@@ -421,10 +424,8 @@ func (s *Server) setState(st iec103.State, err error) {
 // tellUp tells OnState of the change to StateUp that reset recorded, if one
 // waits.
 func (s *Server) tellUp() {
-	select {
-	case <-s.up:
+	if s.upPending.Swap(false) {
 		s.reportUp()
-	default:
 	}
 }
 
@@ -515,17 +516,10 @@ func (s *Server) queue(raw queued, c Class, front bool) error {
 func (s *Server) ended() error {
 	select {
 	case <-s.Done():
+		return lifecycle.Ended(iec103.ErrClosed, s.Err())
 	default:
 		return nil
 	}
-	err := s.Err()
-	switch {
-	case err == nil:
-		return iec103.ErrClosed
-	case errors.Is(err, iec103.ErrClosed):
-		return err
-	}
-	return fmt.Errorf("%w: %w", iec103.ErrClosed, err)
 }
 
 // NoReplyDropped returns how many messages of user data without reply
@@ -746,7 +740,7 @@ func (s *Server) handleLoop() {
 	for {
 		select {
 		case <-s.up:
-			s.reportUp()
+			s.tellUp()
 		case m := <-s.in:
 			s.tellUp() // the change comes before what was received after it
 			if s.ctx.Err() != nil {
@@ -941,10 +935,8 @@ func (s *Server) reset(clear bool) {
 	s.mu.Unlock()
 	s.roomMade()
 	if up {
-		select {
-		case s.up <- struct{}{}:
-		default: // already pending
-		}
+		s.upPending.Store(true)
+		lifecycle.Wake(s.up)
 	}
 	if first {
 		s.identify(s.cfg.StartCause, true)

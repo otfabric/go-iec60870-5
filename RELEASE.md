@@ -159,7 +159,11 @@ and is listed in TESTING.md by row of the callback matrix.
 - C11: `iec101/e2e.TestCloseReportsAcceptedCommandsAsDropped` (both
   modes): N commands acknowledged behind a Handler that holds the first,
   then `Close`: N `OutcomeDropped` events, one Warn entry, no ACT_CON,
-  no goroutine left once the Handler is released.
+  no goroutine left once the Handler is released;
+  `iec101/server.TestCloseReportsWhatIsQueued` (both modes): an
+  undecodable ASDU behind the held Handler is reported as
+  `OutcomeUndecodable`, the queued monitor-direction ASDUs are counted in
+  the Warn entry, and user data handed over after `Close` is refused.
 
 ### Documentation
 

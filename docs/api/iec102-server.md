@@ -269,6 +269,8 @@ type Server struct {
 	// up is signalled when a reset of remote link changed the state to
 	// StateUp: the goroutine of work tells OnState.
 
+	// upPending is set with the signal and cleared by the call that tells.
+
 	// notifying is held while a change of the link state is made and told,
 	// so that OnState is called one change at a time and in their order.
 

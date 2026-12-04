@@ -31,6 +31,9 @@ func TestSendAfterTheTransportFailed(t *testing.T) {
 	if err := s.Send(ev, Class1); !errors.Is(err, iec103.ErrClosed) {
 		t.Errorf("Send after the transport failed = %v, want ErrClosed", err)
 	}
+	if n := s.NoReplyDropped(); n != 0 {
+		t.Errorf("NoReplyDropped %d, want 0", n)
+	}
 	_ = s.Close()
 	if err := s.Send(ev, Class1); !errors.Is(err, iec103.ErrClosed) {
 		t.Errorf("Send after Close = %v, want ErrClosed", err)

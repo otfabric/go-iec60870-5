@@ -40,6 +40,7 @@ import (
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/iec102"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -178,6 +179,8 @@ type Server struct {
 	// up is signalled when a reset of remote link changed the state to
 	// StateUp: the goroutine of work tells OnState.
 	up chan struct{}
+	// upPending is set with the signal and cleared by the call that tells.
+	upPending atomic.Bool
 
 	// notifying is held while a change of the link state is made and told,
 	// so that OnState is called one change at a time and in their order.
@@ -351,19 +354,15 @@ func (s *Server) linkUp() {
 	}
 	s.mu.Unlock()
 	if changed {
-		select {
-		case s.up <- struct{}{}:
-		default: // already pending
-		}
+		s.upPending.Store(true)
+		lifecycle.Wake(s.up)
 	}
 }
 
 // tellUp tells OnState of the change linkUp recorded, if one waits.
 func (s *Server) tellUp() {
-	select {
-	case <-s.up:
+	if s.upPending.Swap(false) {
 		s.reportUp()
-	default:
 	}
 }
 
@@ -443,17 +442,10 @@ type answer struct {
 func (s *Server) ended() error {
 	select {
 	case <-s.Done():
+		return lifecycle.Ended(iec102.ErrClosed, s.Err())
 	default:
 		return nil
 	}
-	err := s.Err()
-	switch {
-	case err == nil:
-		return iec102.ErrClosed
-	case errors.Is(err, iec102.ErrClosed):
-		return err
-	}
-	return fmt.Errorf("%w: %w", iec102.ErrClosed, err)
 }
 
 func (s *Server) newAnswer() answer {
@@ -577,7 +569,7 @@ func (s *Server) workLoop() {
 	for {
 		select {
 		case <-s.up:
-			s.reportUp()
+			s.tellUp()
 		case data := <-s.in:
 			s.tellUp() // the change comes before what was received after it
 			if s.ctx.Err() != nil {

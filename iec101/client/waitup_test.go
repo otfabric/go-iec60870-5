@@ -25,6 +25,9 @@ func TestWaitUpTransportClosedBeforeLinkUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
+	if n := c.NoReplyDropped(); n != 0 { // unbalanced: no user data without reply
+		t.Errorf("NoReplyDropped %d, want 0", n)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	begin := time.Now()

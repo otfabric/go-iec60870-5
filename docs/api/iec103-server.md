@@ -335,6 +335,8 @@ type Server struct {
 	// up is signalled when a reset changed the state to StateUp: the
 	// handler goroutine tells OnState.
 
+	// upPending is set with the signal and cleared by the call that tells.
+
 	// room is signalled, with Config.PaceChannels, when a poll takes an
 	// ASDU of class 1 or a reset ends the disturbance data transfer.
 

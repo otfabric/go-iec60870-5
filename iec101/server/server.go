@@ -25,6 +25,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 	"github.com/otfabric/go-iec60870-5/telecontrol"
@@ -150,6 +151,8 @@ type Server struct {
 	// up is signalled when the reset of remote link changed the state to
 	// StateUp (unbalanced): the handler goroutine tells OnState.
 	up chan struct{}
+	// upPending is set with the signal and cleared by the call that tells.
+	upPending atomic.Bool
 
 	// closeOnce makes the close happen once; closeErr is the transport's
 	// error, returned by the first Close.
@@ -330,19 +333,15 @@ func (s *Server) linkUp() {
 	}
 	s.mu.Unlock()
 	if changed {
-		select {
-		case s.up <- struct{}{}:
-		default: // told already pending
-		}
+		s.upPending.Store(true)
+		lifecycle.Wake(s.up)
 	}
 }
 
 // tellUp tells OnState of the change linkUp recorded, if one waits.
 func (s *Server) tellUp() {
-	select {
-	case <-s.up:
+	if s.upPending.Swap(false) {
 		s.reportUp()
-	default:
 	}
 }
 
@@ -422,17 +421,10 @@ func (s *Server) queue(raw []byte, c Class) error {
 func (s *Server) ended() error {
 	select {
 	case <-s.Done():
+		return lifecycle.Ended(iec101.ErrClosed, s.Err())
 	default:
 		return nil
 	}
-	err := s.Err()
-	switch {
-	case err == nil:
-		return iec101.ErrClosed
-	case errors.Is(err, iec101.ErrClosed):
-		return err
-	}
-	return fmt.Errorf("%w: %w", iec101.ErrClosed, err)
 }
 
 // NoReplyDropped returns how many messages of user data without reply
@@ -582,20 +574,18 @@ func (s *Server) handleLoop() {
 	for {
 		select {
 		case <-s.up:
-			s.reportUp()
+			s.tellUp()
 		case r := <-s.in:
 			s.tellUp() // the change comes before what was received after it
-			if s.ctx.Err() != nil {
-				if r.err == nil {
-					s.inMu.Lock()
-					s.dropped = append(s.dropped, r.a) // reported by close
-					s.inMu.Unlock()
-				}
-				return // closed from a callback
-			}
 			if r.err != nil {
 				s.undecodable(r.err)
 				continue
+			}
+			if s.ctx.Err() != nil {
+				s.inMu.Lock()
+				s.dropped = append(s.dropped, r.a) // reported by close
+				s.inMu.Unlock()
+				return // closed from a callback
 			}
 			a := r.a
 			seq++

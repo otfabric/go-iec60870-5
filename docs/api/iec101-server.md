@@ -275,6 +275,8 @@ type Server struct {
 	// up is signalled when the reset of remote link changed the state to
 	// StateUp (unbalanced): the handler goroutine tells OnState.
 
+	// upPending is set with the signal and cleared by the call that tells.
+
 	// closeOnce makes the close happen once; closeErr is the transport's
 	// error, returned by the first Close.
 
