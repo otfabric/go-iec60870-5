@@ -256,3 +256,23 @@ func TestUnfinishedAnswerBound(t *testing.T) {
 		t.Fatalf("third read returned %v, want [20] only", vs)
 	}
 }
+
+// ends: the rest of an ended answer is the station's data with the
+// request's own object (a mirror that neither refuses, confirms nor
+// terminates) and does not end it; the termination does.
+func TestEndsOfUnfinishedAnswer(t *testing.T) {
+	c := &Client{}
+	req := iec102.New(iec102.CauseActivation, 1, 11, iec102.Raw{Data: []byte{1, 2}})
+	obj, err := req.Body.AppendTo(nil, c.cfg.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &unfinished{a: req, obj: obj, until: UntilTermination}
+	data := iec102.New(iec102.CauseRequest, 1, 11, iec102.Raw{Data: []byte{1, 2}})
+	if c.ends(u, data) {
+		t.Error("a mirror with the cause request ends the answer")
+	}
+	if !c.ends(u, iec102.New(iec102.CauseActivationTerm, 1, 11, iec102.Raw{Data: []byte{1, 2}})) {
+		t.Error("the termination does not end the answer")
+	}
+}
