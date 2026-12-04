@@ -225,6 +225,9 @@ type Link struct {
 	// callback; dispatcher is the id of its goroutine.
 	dispatched chan struct{}
 	dispatcher atomic.Uint64
+	// engine is the goroutine of run, whose hooks (Metrics, the logger,
+	// the security association's OnEvent) are application code too.
+	engine atomic.Uint64
 	// epoch counts the started periods of the link.
 	epoch atomic.Uint64
 	// settled mirrors reported for readers outside the loop: the data
@@ -322,9 +325,15 @@ func (l *Link) Err() error {
 // link has told its owner everything it is going to: the callback in
 // progress, if any, has returned, OnClose has run, and no callback follows.
 // Called from a callback it cannot wait for that callback and returns as
-// soon as the link has terminated. Close is idempotent.
+// soon as the link has terminated. Called from a hook on the link's own
+// goroutine (Metrics, the logger, OnEvent of the security association), it
+// returns at once: the link terminates when the hook has returned. Close is
+// idempotent.
 func (l *Link) Close() error {
 	l.Shutdown()
+	if l.OnEngine() {
+		return nil
+	}
 	<-l.done
 	if !l.OnDispatcher() {
 		<-l.dispatched
@@ -383,6 +392,18 @@ func (l *Link) Dispatched() <-chan struct{} { return l.dispatched }
 // OnDispatcher reports whether the caller runs on the goroutine that
 // delivers the callbacks of this link: that it is inside one of them.
 func (l *Link) OnDispatcher() bool { return goid() == l.dispatcher.Load() }
+
+// OnEngine reports whether the caller runs on the link's own goroutine, the
+// one that runs the protocol: that it is inside a hook called there
+// (Metrics, the logger, OnEvent of the security association).
+func (l *Link) OnEngine() bool { return goid() == l.engine.Load() }
+
+// InCallback reports whether the caller runs on the dispatcher or on the
+// link's own goroutine: a wait there for the link would never end.
+func (l *Link) InCallback() bool {
+	id := goid()
+	return id == l.dispatcher.Load() || id == l.engine.Load()
+}
 
 // goid returns the id of the calling goroutine. The runtime offers no
 // supported way to ask; the header of a stack trace ("goroutine 12 [...")
@@ -534,6 +555,7 @@ func readError(err error) error {
 // --- loop ---
 
 func (l *Link) run() {
+	l.engine.Store(goid())
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	// A callback on this goroutine (Metrics, the logger) that ends it with

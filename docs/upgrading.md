@@ -3,6 +3,26 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.17.0
+
+IEC 104.
+
+- **Client Handler on its own goroutine.** The client matches answers
+  before it queues an ASDU for the Handler (256 places), so a slow Handler
+  no longer delays the requests of other goroutines. A Handler still sees
+  every ASDU once, in order, and "disconnected" after its last call; it
+  may see ASDUs after `StopDT` returned and after "stopped" was reported
+  for a change that followed them.
+- **`Connect`, `StartDT`, `StopDT`, `Group.Switchover`** return when their
+  context ends even if another goroutine is still in the state or switch
+  handler; their notification is delivered after that call. Do not take
+  their return as proof that the handler has seen the change when the
+  context ended.
+- **`TLSCertPolicy.Revalidate`** must decide within t0 at establishment:
+  a later decision refuses the connection.
+- **`Close` from `Metrics.OnFrameSent`/`OnFrameReceived`** (or the logger,
+  or `sec.Config.OnEvent`) returns at once instead of hanging.
+
 ## v0.16.0
 
 Serial stations (`link`, `iec101`, `iec102`, `iec103`).

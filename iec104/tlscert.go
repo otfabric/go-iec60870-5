@@ -68,7 +68,10 @@ type TLSCertPolicy struct {
 	// the one that delivers ASDUs, and must return when ctx ends: ctx is
 	// the connect's at establishment (bounded by t0) and ends with the
 	// connection afterwards. A result after the connection ended changes
-	// nothing.
+	// nothing; at establishment, a result after ctx ended (t0 passed, or
+	// the client was closed) refuses the connection, with an error that
+	// wraps [ErrTLSCertificateRefused] and ctx's error, whatever
+	// Revalidate returned.
 	Revalidate func(ctx context.Context, check TLSCheck) error
 
 	// OnEvent receives the facts of the policy, in order for each

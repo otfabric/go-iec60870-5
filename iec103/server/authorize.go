@@ -37,6 +37,9 @@ import (
 // returns nil after that has refused ([iec103.ErrDecisionEnded]) and
 // nothing is done. A decision that blocks holds the next requests until
 // it returns or the server stops.
+// The server sets no deadline of its own: how long a decision may take is
+// the application's to say. Bound it inside the decision with
+// context.WithTimeout on ctx, and refuse when that ends.
 //
 // A decision grants one ASDU. A non-nil error refuses, answered as the
 // standard answers a request the equipment does not carry out: a general

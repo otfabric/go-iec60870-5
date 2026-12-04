@@ -68,7 +68,7 @@ type Group struct {
 	// The switch handler is called outside mu, one call at a time and in
 	// order, so that it may call back into the group.
 	switchMu   sync.Mutex
-	switchIdle *sync.Cond
+	switchIdle chan struct{} // on switchMu: closed and replaced when switching ends
 	switches   []*Client
 	switching  bool
 	switcher   atomic.Uint64 // goroutine calling the switch handler, 0 when idle
@@ -96,10 +96,11 @@ func (g *Group) switched(next *Client) {
 // does not hold g.mu.
 //
 // The switch handler has been told when settle returns, also when another
-// goroutine was telling it. The state handlers are not waited for: one that
-// does not return holds up the notifications of its connection, and must
-// not hold up the group.
-func (g *Group) settle() {
+// goroutine was telling it, unless ctx ended first: the call then stays
+// queued for that goroutine. The state handlers are not waited for: one
+// that does not return holds up the notifications of its connection, and
+// must not hold up the group.
+func (g *Group) settle(ctx context.Context) {
 	// Not from inside a callback: the application would be called from
 	// within its own call. The group's own goroutine delivers instead.
 	if g.inCallback() {
@@ -109,7 +110,7 @@ func (g *Group) settle() {
 	for _, c := range g.clients {
 		c.deliverNotices()
 	}
-	g.tellSwitches(true)
+	g.tellSwitches(ctx, true)
 }
 
 // later leaves what is queued for the application to the group's own
@@ -135,21 +136,30 @@ func (g *Group) tell() {
 		for _, c := range g.clients {
 			c.deliverNotices()
 		}
-		g.tellSwitches(false)
+		g.tellSwitches(context.Background(), false)
 	}
 }
 
 // tellSwitches calls the switch handler for what switched queued, one call
 // at a time and in order. When another goroutine is doing so it leaves the
-// calls to it, and with wait returns only when they have been made.
-func (g *Group) tellSwitches(wait bool) {
+// calls to it, and with wait returns only when they have been made or ctx
+// has ended.
+func (g *Group) tellSwitches(ctx context.Context, wait bool) {
 	g.switchMu.Lock()
 	defer g.switchMu.Unlock()
 	for g.switching {
 		if !wait {
 			return
 		}
-		g.switchIdle.Wait()
+		idle := g.switchIdle
+		g.switchMu.Unlock()
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			g.switchMu.Lock()
+			return
+		}
+		g.switchMu.Lock()
 	}
 	g.switching = true
 	g.switcher.Store(goroutineID())
@@ -168,7 +178,8 @@ func (g *Group) tellSwitches(wait bool) {
 	}
 	g.switching = false
 	g.switcher.Store(0)
-	g.switchIdle.Broadcast()
+	close(g.switchIdle)
+	g.switchIdle = make(chan struct{})
 }
 
 // log returns the logger of the group's connections.
@@ -214,7 +225,7 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		closeCh:   make(chan struct{}),
 		closeDone: make(chan struct{}),
 	}
-	g.switchIdle = sync.NewCond(&g.switchMu)
+	g.switchIdle = make(chan struct{})
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	for _, addr := range addrs {
 		all := append([]Option{WithReconnect(Reconnect{})}, opts...)
@@ -330,7 +341,10 @@ func (g *Group) Close() error {
 			g.switchMu.Lock()
 			g.switches = nil
 			for g.switching {
-				g.switchIdle.Wait()
+				idle := g.switchIdle
+				g.switchMu.Unlock()
+				<-idle
+				g.switchMu.Lock()
 			}
 			g.switchMu.Unlock()
 			close(g.closeDone)
@@ -492,10 +506,12 @@ func (g *Group) start(skip *Client) *Client {
 //
 // The switch handler has been told of the change when Switchover returns,
 // and so have the state handlers, unless one of them is still busy with an
-// earlier call. Switchover may be called from a handler; the handlers are
-// then told after that handler has returned.
+// earlier call. A switch handler busy with an earlier call on another
+// goroutine is waited for only until ctx ends; the change is then told
+// after that call. Switchover may be called from a handler; the handlers
+// are then told after that handler has returned.
 func (g *Group) Switchover(ctx context.Context) error {
-	defer g.settle()
+	defer g.settle(ctx)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.isClosed() {

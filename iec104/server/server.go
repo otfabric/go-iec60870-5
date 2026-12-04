@@ -34,6 +34,12 @@ var ErrServerClosed = errors.New("iec104: server closed")
 // call any Session or Server method. While it runs, later ASDUs of the same
 // session wait, so long-running work belongs in its own goroutine.
 //
+// [Session.Close] of its own session returns at once. Of another session it
+// waits until that session's handler has returned (see [Session.Close]):
+// two handlers that each close the other's session wait for each other
+// for good, and so does [Server.Close]. When the handlers of two sessions
+// may close each other's session, close it from a goroutine of its own.
+//
 // A handler that panics has its session closed; the server keeps running.
 type Handler interface {
 	HandleASDU(s *Session, a *asdu.ASDU)
@@ -688,7 +694,7 @@ func (s *Server) Close() error {
 	// also a second one while the first still waits, returns when no
 	// handler is running any more.
 	for _, sess := range sessions {
-		if sess.link.OnDispatcher() {
+		if sess.link.InCallback() {
 			return nil
 		}
 	}

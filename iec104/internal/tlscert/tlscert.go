@@ -180,8 +180,8 @@ func (w *Watch) check(ctx context.Context, reason iec104.TLSCheckReason, state t
 	if p.Revalidate == nil {
 		return nil
 	}
-	if reason != iec104.TLSCheckEstablished && ctx.Err() != nil {
-		return errEnded
+	if ctx.Err() != nil {
+		return w.ended(ctx, reason, ev)
 	}
 	in := iec104.TLSCheck{Reason: reason, SessionID: w.SessionID, Remote: w.Remote, State: state,
 		Certificate: leaf, NotAfter: notAfter, Now: w.now()}
@@ -189,21 +189,38 @@ func (w *Watch) check(ctx context.Context, reason iec104.TLSCheckReason, state t
 	if cerr := callback.Call(w.Log, "TLSCertPolicy.Revalidate", func() { err = p.Revalidate(ctx, in) }); cerr != nil {
 		err = cerr
 	}
-	if reason != iec104.TLSCheckEstablished && ctx.Err() != nil {
-		// The connection ended while it was asked: the answer changes
-		// nothing.
-		return errEnded
+	if ctx.Err() != nil {
+		// The connection ended, or at establishment its deadline passed,
+		// while it was asked: the answer changes nothing.
+		return w.ended(ctx, reason, ev)
 	}
 	if err != nil {
-		err = fmt.Errorf("%w: %w", iec104.ErrTLSCertificateRefused, err)
-		ev.Kind, ev.Err = iec104.TLSCertRefused, err
-		w.Log.Warn("TLS certificate refused", "check", reason.String(), "error", err)
-		w.emit(ev)
-		return err
+		return w.refuse(reason, ev, fmt.Errorf("%w: %w", iec104.ErrTLSCertificateRefused, err))
 	}
 	ev.Kind = iec104.TLSCertRevalidated
 	w.emit(ev)
 	return nil
+}
+
+// ended is the outcome of a check whose ctx ended before Revalidate was
+// asked or answered. A later check stops (errEnded). At establishment the
+// connection is not used: ctx ends there when the connect's deadline (t0)
+// passes or the client is closed, and an answer after that is not taken
+// as an allow.
+func (w *Watch) ended(ctx context.Context, reason iec104.TLSCheckReason, ev iec104.TLSCertEvent) error {
+	if reason != iec104.TLSCheckEstablished {
+		return errEnded
+	}
+	return w.refuse(reason, ev, fmt.Errorf("%w: no decision before the connection was due: %w",
+		iec104.ErrTLSCertificateRefused, ctx.Err()))
+}
+
+// refuse reports the refusal err of a check and returns it.
+func (w *Watch) refuse(reason iec104.TLSCheckReason, ev iec104.TLSCertEvent, err error) error {
+	ev.Kind, ev.Err = iec104.TLSCertRefused, err
+	w.Log.Warn("TLS certificate refused", "check", reason.String(), "error", err)
+	w.emit(ev)
+	return err
 }
 
 // emit hands a fact to OnEvent. One that panics is logged and changes

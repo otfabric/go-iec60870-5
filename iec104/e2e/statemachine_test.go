@@ -79,10 +79,14 @@ func TestStartStopStaysInStep(t *testing.T) {
 			if c.State() != iec104.StateStopped || session.Started() {
 				t.Fatalf("cycle %d: StopDT returned with client %s, session started %v", i, c.State(), session.Started())
 			}
-			// Everything the station sent before it confirmed has arrived:
-			// the confirmation comes after the last I frame.
+			// Everything the station sent before it confirmed reaches the
+			// Handler, which runs behind StopDT: the confirmation comes after
+			// the last I frame, and nothing follows it.
+			testutil.Eventually(t, "the events sent before STOPDT con", func() bool {
+				return arrived.Load() >= int64(2*(i+1))
+			})
 			if got := arrived.Load(); got != int64(2*(i+1)) {
-				t.Fatalf("cycle %d: %d events arrived by the time STOPDT was confirmed, want %d", i, got, 2*(i+1))
+				t.Fatalf("cycle %d: %d events arrived after STOPDT was confirmed, want %d", i, got, 2*(i+1))
 			}
 			if err := session.Send(ctx, event); !errors.Is(err, iec104.ErrNotStarted) {
 				t.Fatalf("cycle %d: Session.Send after STOPDT: %v", i, err)

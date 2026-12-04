@@ -54,7 +54,7 @@ type Client struct {
 	delivered uint64 // notices whose callback has returned
 	notifying bool
 	notifier  atomic.Uint64 // goroutine delivering notices, 0 when idle
-	idle      *sync.Cond    // on notifyMu: signalled after every delivery
+	idle      chan struct{} // on notifyMu: closed and replaced after every delivery
 
 	// dispatching is the most recent link, readable without c.mu.
 	dispatching atomic.Pointer[link.Link]
@@ -65,7 +65,9 @@ type Client struct {
 	// callbacks: the Handler is not called again. A Close from elsewhere
 	// waits instead, until the Handler has seen what was received.
 	quiet atomic.Bool
-	wg    sync.WaitGroup
+	// handlers are the goroutines that call the Handler (handlerQueue).
+	handlers handlerGoroutines
+	wg       sync.WaitGroup
 	// The start handlers (WithStartHandler) that run, which Close waits
 	// for: live counts them, closing those that are inside Close
 	// themselves, which Close does not wait for; starters maps the
@@ -121,9 +123,10 @@ func New(addr string, opts ...Option) (*Client, error) {
 	if o.metrics != nil {
 		c.metrics = clientMetrics{c: c, m: o.metrics}
 	}
-	c.idle = sync.NewCond(&c.notifyMu)
+	c.idle = make(chan struct{})
 	c.startIdle = sync.NewCond(&c.startMu)
 	c.starters = map[uint64]bool{}
+	c.handlers.ids = map[uint64]bool{}
 	if o.metrics != nil {
 		_, rm := o.metrics.(iec104.RequestMetrics)
 		c.log.Info("metrics configured", "request_metrics", rm)
@@ -185,7 +188,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.wg.Add(1)
 	c.mu.Unlock()
 	defer c.wg.Done()
-	c.setState(iec104.StateConnecting, nil)
+	c.setState(ctx, iec104.StateConnecting, nil)
 
 	err := c.connect(ctx)
 	if err != nil {
@@ -199,7 +202,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		if f := c.failure(); f != nil {
 			why = f
 		}
-		c.setState(iec104.StateDisconnected, why)
+		c.setState(ctx, iec104.StateDisconnected, why)
 	}
 	return err
 }
@@ -230,6 +233,7 @@ func (c *Client) connect(ctx context.Context) error {
 
 	var l *link.Link
 	ready := make(chan struct{})
+	q := c.newHandlerQueue()
 	l = link.New(conn, link.Config{
 		Role:    link.Controlling,
 		Params:  c.opts.params,
@@ -243,10 +247,10 @@ func (c *Client) connect(ctx context.Context) error {
 				f()
 			}
 		},
-		OnASDU: func(raw []byte) { c.onASDU(remote, raw) },
+		OnASDU: func(raw []byte) { c.onASDU(remote, raw, q) },
 		OnState: func(bool) {
 			<-ready
-			c.syncState(l)
+			c.syncState(context.Background(), l)
 		},
 		OnStopped: func(epoch uint64) {
 			<-ready
@@ -257,6 +261,7 @@ func (c *Client) connect(ctx context.Context) error {
 		},
 		OnClose: func(err error) {
 			<-ready
+			q.finish()
 			c.onLinkClose(l, remote, err)
 		},
 		Security: c.security(),
@@ -285,7 +290,7 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	close(ready)
-	c.notify(stopped, notice{iec104.StateStopped, nil})
+	c.notify(ctx, stopped, notice{iec104.StateStopped, nil})
 	c.at("link-published")
 
 	if c.opts.autoStart {
@@ -324,7 +329,7 @@ func (c *Client) connect(ctx context.Context) error {
 	if !alive {
 		return fmt.Errorf("%w: %s: %w", iec104.ErrConnectFailed, c.addr, l.Err())
 	}
-	c.syncState(l)
+	c.syncState(ctx, l)
 	if c.opts.tlsPolicy != nil {
 		c.watchTLS(l, conn)
 	}
@@ -701,7 +706,7 @@ func (c *Client) finishClose(l *link.Link) {
 	}
 	c.wg.Wait()
 	c.setPhase(PhaseIdle)
-	c.setState(iec104.StateDisconnected, c.failure())
+	c.setState(context.Background(), iec104.StateDisconnected, c.failure())
 	c.flushNotices()
 	close(c.closeDone)
 }
@@ -859,7 +864,7 @@ func (c *Client) inCallback() bool {
 	c.mu.Lock()
 	cur, last := c.link, c.last
 	c.mu.Unlock()
-	return (cur != nil && cur.OnDispatcher()) || (last != nil && last.OnDispatcher())
+	return (cur != nil && cur.InCallback()) || (last != nil && last.InCallback()) || c.handlers.has(goroutineID())
 }
 
 // StartDT starts data transfer (STARTDT act) and waits for the
@@ -877,7 +882,7 @@ func (c *Client) startDT(ctx context.Context) error {
 		return err
 	}
 	err = l.StartDT(ctx)
-	c.syncState(l)
+	c.syncState(ctx, l)
 	return err
 }
 
@@ -888,7 +893,7 @@ func (c *Client) stopDT(ctx context.Context) error {
 		return err
 	}
 	err = l.StopDT(ctx)
-	c.syncState(l)
+	c.syncState(ctx, l)
 	return err
 }
 
@@ -902,7 +907,7 @@ func (c *Client) startQuietly(ctx context.Context) error {
 		return err
 	}
 	err = l.StartDT(ctx)
-	c.sync(l, false)
+	c.sync(context.Background(), l, false)
 	return err
 }
 
@@ -912,7 +917,7 @@ func (c *Client) stopQuietly(ctx context.Context) error {
 		return err
 	}
 	err = l.StopDT(ctx)
-	c.sync(l, false)
+	c.sync(context.Background(), l, false)
 	return err
 }
 
@@ -1025,8 +1030,9 @@ func (c *Client) remoteAddr() net.Addr {
 
 // setState records a state change and notifies the state handler.
 // notifyMu serializes the notifications without holding c.mu, so the
-// handler may query the client.
-func (c *Client) setState(s iec104.State, err error) {
+// handler may query the client. A wait for another goroutine's delivery
+// ends with ctx, see notify.
+func (c *Client) setState(ctx context.Context, s iec104.State, err error) {
 	c.notifyMu.Lock()
 	c.mu.Lock()
 	// A reconnect attempt that fails is reported each time, with its
@@ -1034,18 +1040,18 @@ func (c *Client) setState(s iec104.State, err error) {
 	same := c.state == s && (err == nil || s == iec104.StateDisconnected)
 	c.state = s
 	c.mu.Unlock()
-	c.notify(!same, notice{s, err})
+	c.notify(ctx, !same, notice{s, err})
 }
 
 // syncState sets the state from the data transfer state of l, unless l is
 // no longer the current link. It reads the link rather than taking the
 // state as an argument because it is called both from the goroutine that
 // ran STARTDT or STOPDT and, later, from the link's own notification.
-func (c *Client) syncState(l *link.Link) { c.sync(l, true) }
+func (c *Client) syncState(ctx context.Context, l *link.Link) { c.sync(ctx, l, true) }
 
 // sync is syncState; without deliver the notice is only queued, see
-// startQuietly.
-func (c *Client) sync(l *link.Link, deliver bool) {
+// startQuietly, and ctx is not used.
+func (c *Client) sync(ctx context.Context, l *link.Link, deliver bool) {
 	c.notifyMu.Lock()
 	c.mu.Lock()
 	// The confirmed state: "stopped" is reported when STOPDT is confirmed,
@@ -1076,7 +1082,7 @@ func (c *Client) sync(l *link.Link, deliver bool) {
 		c.notifyMu.Unlock()
 		return
 	}
-	c.notify(!same, notice{s, nil})
+	c.notify(ctx, !same, notice{s, nil})
 }
 
 // deliverNotices delivers what is queued for the state handler, unless
@@ -1087,7 +1093,7 @@ func (c *Client) deliverNotices() {
 		c.notifyMu.Unlock()
 		return
 	}
-	c.notify(false, notice{})
+	c.notify(context.Background(), false, notice{})
 }
 
 // notify queues n, when add is set, and makes sure the queue is delivered.
@@ -1097,11 +1103,14 @@ func (c *Client) deliverNotices() {
 // the first goroutine that finds nobody delivering. A caller that finds
 // another goroutine delivering waits until its own notice has been
 // delivered, so that for example StartDT returns after "started" has been
-// reported. Two callers cannot wait: the goroutine that is delivering (the
-// state handler called back into the client) and the dispatcher of the
-// link (which must stay free to deliver what the handler may be waiting
-// for). Their notices are delivered behind them.
-func (c *Client) notify(add bool, n notice) {
+// reported, or until ctx ends: the notice then stays queued and is
+// delivered behind the call in progress, and the caller does not wait for
+// application code running on another goroutine past its own context. Two
+// callers do not wait at all: the goroutine that is delivering (the state
+// handler called back into the client) and the dispatcher of the link
+// (which must stay free to deliver what the handler may be waiting for).
+// Their notices are delivered behind them.
+func (c *Client) notify(ctx context.Context, add bool, n notice) {
 	if add {
 		c.notices = append(c.notices, n)
 		c.queued++
@@ -1110,7 +1119,14 @@ func (c *Client) notify(add bool, n notice) {
 	if c.notifying {
 		if c.notifier.Load() != goroutineID() && !c.onDispatcher() {
 			for c.delivered < mine {
-				c.idle.Wait()
+				idle := c.idle
+				c.notifyMu.Unlock()
+				select {
+				case <-idle:
+				case <-ctx.Done():
+					return
+				}
+				c.notifyMu.Lock()
 			}
 		}
 		c.notifyMu.Unlock()
@@ -1125,27 +1141,35 @@ func (c *Client) notify(add bool, n notice) {
 		c.emit(next.state, next.err)
 		c.notifyMu.Lock()
 		c.delivered++
-		c.idle.Broadcast()
+		c.wakeIdle()
 	}
 	c.notifying = false
 	c.notifier.Store(0)
-	c.idle.Broadcast()
+	c.wakeIdle()
 	c.notifyMu.Unlock()
 }
 
-// onDispatcher reports whether the caller is the dispatcher of the client's
-// link. It must not take c.mu: notify holds notifyMu, and c.mu is taken
-// inside it elsewhere.
+// wakeIdle wakes every goroutine waiting in notify. The caller holds
+// notifyMu.
+func (c *Client) wakeIdle() {
+	close(c.idle)
+	c.idle = make(chan struct{})
+}
+
+// onDispatcher reports whether the caller is the dispatcher or the engine
+// of the client's link, or calls its Handler: a goroutine that must not wait
+// for a notice. It must not take c.mu: notify holds notifyMu, and c.mu is
+// taken inside it elsewhere.
 func (c *Client) onDispatcher() bool {
 	l := c.dispatching.Load()
-	return l != nil && l.OnDispatcher()
+	return (l != nil && l.InCallback()) || c.handlers.has(goroutineID())
 }
 
 // flushNotices returns when every queued notice has been delivered.
 func (c *Client) flushNotices() {
 	c.notifyMu.Lock()
 	// Delivers what is queued, or waits for the goroutine that does.
-	c.notify(false, notice{})
+	c.notify(context.Background(), false, notice{})
 }
 
 // emit logs and reports a state change. One call at a time: see notify.
@@ -1220,21 +1244,21 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 	case dialing:
 		// connect notices the missing link and reports the failure.
 	case reconnect:
-		c.setState(iec104.StateConnecting, err)
+		c.setState(context.Background(), iec104.StateConnecting, err)
 		go c.reconnectLoop()
 	case local:
-		c.setState(iec104.StateDisconnected, c.failure())
+		c.setState(context.Background(), iec104.StateDisconnected, c.failure())
 	default:
 		// A callback that closed the client meanwhile (the metrics'
 		// OnDisconnect above) names itself, as after a local close.
 		if f := c.failure(); f != nil {
 			err = f
 		}
-		c.setState(iec104.StateDisconnected, err)
+		c.setState(context.Background(), iec104.StateDisconnected, err)
 	}
 }
 
-func (c *Client) onASDU(remote net.Addr, raw []byte) {
+func (c *Client) onASDU(remote net.Addr, raw []byte, q *handlerQueue) {
 	a, err := asdu.Decode(raw, c.opts.asduParams)
 	if err != nil {
 		if m := c.metrics; m != nil {
@@ -1250,9 +1274,7 @@ func (c *Client) onASDU(remote net.Addr, raw []byte) {
 		}
 	}
 	c.mu.Unlock()
-	if h := c.opts.handler; h != nil && !c.quiet.Load() {
-		if err := callback.Call(c.log, "Handler", func() { h.HandleASDU(a) }); err != nil {
-			c.stop(err)
-		}
+	if !c.quiet.Load() {
+		q.put(a)
 	}
 }

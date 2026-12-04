@@ -54,7 +54,7 @@ type Client struct {
 	// notices whose callback has returned
 
 	// goroutine delivering notices, 0 when idle
-	// on notifyMu: signalled after every delivery
+	// on notifyMu: closed and replaced after every delivery
 
 	// dispatching is the most recent link, readable without c.mu.
 
@@ -62,6 +62,8 @@ type Client struct {
 	// quiet is set when the client is closed from inside one of its
 	// callbacks: the Handler is not called again. A Close from elsewhere
 	// waits instead, until the Handler has seen what was received.
+
+	// handlers are the goroutines that call the Handler (handlerQueue).
 
 	// The start handlers (WithStartHandler) that run, which Close waits
 	// for: live counts them, closing those that are inside Close
@@ -322,6 +324,8 @@ type Group struct {
 	// The switch handler is called outside mu, one call at a time and in
 	// order, so that it may call back into the group.
 
+	// on switchMu: closed and replaced when switching ends
+
 	// goroutine calling the switch handler, 0 when idle
 
 	// callbacks are due: see tell
@@ -491,7 +495,7 @@ func (g *Group) Switchover(ctx context.Context) error
 
 Switchover moves data transfer from the active connection to the next established standby: STOPDT on the one, STARTDT on the other. It fails with [iec104.ErrNotConnected](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrNotConnected) when no standby is established, in which case the active connection is left as it is.
 
-The switch handler has been told of the change when Switchover returns, and so have the state handlers, unless one of them is still busy with an earlier call. Switchover may be called from a handler; the handlers are then told after that handler has returned.
+The switch handler has been told of the change when Switchover returns, and so have the state handlers, unless one of them is still busy with an earlier call. A switch handler busy with an earlier call on another goroutine is waited for only until ctx ends; the change is then told after that call. Switchover may be called from a handler; the handlers are then told after that handler has returned.
 
 #### func (Group) TestCommand
 
@@ -527,9 +531,9 @@ type Handler interface {
 
 Handler receives the ASDUs the controlled station sends.
 
-HandleASDU is called from a single goroutine per connection, in the order the ASDUs arrived. A handler that blocks delays the delivery of everything that follows, including the answers other goroutines are waiting for.
+HandleASDU is called from a single goroutine per connection, in the order the ASDUs arrived. The answers of requests are matched before, on another goroutine: a handler that blocks delays the ASDUs that follow, not the answers other goroutines are waiting for, until 256 ASDUs wait for it. Then the client stops taking ASDUs from the connection, answers included, and withholds its acknowledgements, so the station stops sending (k). The handler runs behind the state handler: "started" and "stopped" may be reported, and StartDT and StopDT return, before the handler has been given the ASDUs received before the change. "disconnected" is reported after the handler's last call for the connection.
 
-It may call [Client.Send](#func-client-send), [Client.State](#func-client-state) and [Client.Close](#func-client-close). It must not call the request methods ([Client.Command](#func-client-command), [Client.Interrogate](#func-client-interrogate), [Client.Read](#func-client-read) and the like): their answers are delivered by the very goroutine the handler is running on, so they would only time out. Start a goroutine for work that needs them.
+It may call [Client.Send](#func-client-send), [Client.State](#func-client-state) and [Client.Close](#func-client-close). The request methods ([Client.Command](#func-client-command), [Client.Interrogate](#func-client-interrogate), [Client.Read](#func-client-read) and the like) fail with [iec104.ErrInHandler](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrInHandler): their answers could wait behind the ASDUs queued for the handler. Start a goroutine for work that needs them.
 
 A handler that does not return normally is logged with its stack and closes the client: the state handler is told "disconnected" with an error wrapping [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed) that names the handler. The same holds for the state handler, the start handler ([WithStartHandler](#func-withstarthandler)), the [Dialer](#type-dialer) ([WithDialer](#func-withdialer)) and the metrics ([WithMetrics](#func-withmetrics)); the switch handler of a [Group](#type-group) ([WithSwitchHandler](#func-withswitchhandler)) closes the group.
 
@@ -693,6 +697,8 @@ WithStartHandler registers a function that runs each time the client has establi
 
 f runs on its own goroutine and may call any method of the client, [Client.Close](#func-client-close) included. ctx is cancelled when that connection ends or the client is closed. [Client.Close](#func-client-close) waits for f to return, except when f itself calls it.
 
+The call for a new connection does not wait for the call for the previous one: when f does not return once its ctx is cancelled, calls for successive connections run at the same time, one more for each reconnect. f must return when ctx ends; the client does not limit how many calls are left running.
+
 #### func WithStateHandler
 
 ```go
@@ -701,7 +707,7 @@ func WithStateHandler(f func(state iec104.State, err error)) Option
 
 WithStateHandler registers a callback for connection state changes. err is the reason when the state is [iec104.StateDisconnected](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#StateDisconnected) or a reconnect attempt failed, nil otherwise. Notifications are delivered one at a time, in order, and each state once: "disconnected" is the last thing a closed client reports.
 
-The callback may call the client, [Client.Close](#func-client-close) included. It should return soon: the next notification waits for it, and so does a [Client.Close](#func-client-close) called from another goroutine.
+The callback may call the client, [Client.Close](#func-client-close) included. It should return soon: the next notification waits for it, and so does a [Client.Close](#func-client-close) called from another goroutine. [Client.Connect](#func-client-connect), [Client.StartDT](#func-client-startdt) and [Client.StopDT](#func-client-stopdt) return after the state they caused has been reported, but wait for a call in progress on another goroutine only until their context ends: the notification is then delivered after that call, and the method returns its own result.
 
 #### func WithSwitchHandler
 

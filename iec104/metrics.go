@@ -16,6 +16,13 @@ import (
 // The methods are called synchronously on the protocol path, possibly from
 // several goroutines at once; implementations must be safe for concurrent
 // use and must not block (increment a counter, send on a buffered channel).
+// OnFrameSent and OnFrameReceived run on the goroutine that runs the
+// protocol of the connection: while one blocks, that connection sends no
+// acknowledgement and no test frame and handles no timer, and Close of its
+// client or server waits for it. Close called from one of them (of the
+// session, the server or the client) returns at once; the connection ends
+// when the method has returned. The logger's Debug entries of each frame
+// are written on the same goroutine.
 //
 // Embed [NopMetrics] to implement only the callbacks you need and to stay
 // compatible when methods are added.

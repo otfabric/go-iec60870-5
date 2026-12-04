@@ -1,5 +1,103 @@
 # Release notes
 
+## v0.17.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.16.0
+
+A minor release of the IEC 104 client and of the waits of the IEC 104
+stations on application code: the client's Handler no longer holds back
+the answers of requests, the methods that report a state change wait for
+a handler on another goroutine only within their context, and Close called
+from a hook on a connection's protocol goroutine returns. No exported
+identifier changes; behaviours change as listed under Breaking. See
+[docs/upgrading.md](docs/upgrading.md).
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+closes IEC104-4 (the IEC 104 part: `Close` from a frame hook; the hooks
+stay on the protocol goroutine, documented), IEC104-7, IEC104-8 (the IEC
+104 client), IEC104-9 (documented at the Handler), IEC104-13 (documented:
+the library sets no deadline on a decision), IEC104-15(a) (hardening)
+and IEC104-16(c) (documented) of the policy 1.8 review. IEC104-6
+(`Shutdown(ctx)`) stays open; the policy pin stays at 1.7.
+
+### Breaking
+
+Behaviour only; no exported identifier changes. See
+[docs/upgrading.md](docs/upgrading.md).
+
+- **IEC 104 client: the Handler runs on a goroutine of its own per
+  connection, behind a queue of 256 ASDUs.** The link's dispatcher
+  matches each ASDU to the waiting requests first and then queues it, so
+  a Handler that blocks no longer holds back the answers that requests on
+  other goroutines wait for; once 256 ASDUs wait, the dispatcher waits too
+  and the protocol's window stops the station, as before. The Handler
+  still gets every ASDU once, in wire order, on one goroutine per
+  connection, and "disconnected" is reported after its last call for the
+  connection. It runs behind the state handler: "started" and "stopped"
+  may be reported, and `StartDT` and `StopDT` return, before the Handler
+  has been given the ASDUs received before the change (before, this was
+  so only when the Handler was slower than the connection). Who notices:
+  code that counted the ASDUs its Handler had got when `StopDT` returned,
+  or that relied on the Handler running on the dispatcher, for example on
+  a request's caller seeing an ASDU only after the Handler had returned
+  for it; nothing in the library did. The request methods still
+  fail with `ErrInHandler` from the Handler.
+- **IEC 104 client: `Connect`, `StartDT`, `StopDT` and
+  `Group.Switchover` wait for a handler on another goroutine only until
+  their context ends.** Each returns after its own state change has been
+  told to the state handler (and the switch to the switch handler). When
+  another goroutine is in that handler, the method now gives up waiting
+  when its context ends and returns its own result; the notification is
+  delivered after the call in progress. Before, it waited without bound.
+  Who notices: code that took the return of `StopDT` (or the others) with
+  an ended context as proof that the state handler had seen the change.
+  `Close` still waits.
+- **Hardening, IEC 104 TLS certificate policy: a decision after t0 at
+  establishment refuses.** A `TLSCertPolicy.Revalidate` asked at establishment that
+  returns only after its context ended (the connect's t0 passed, or the
+  client was closed) refuses the connection with an error that wraps
+  `ErrTLSCertificateRefused` and the context's error, whatever it
+  returned, as later checks already discarded a late result. Before, a
+  late allow was applied. Who notices: a Revalidate slower than t0, whose
+  connections are now refused (reported as `TLSCertRefused`, and on a
+  server as `RejectTLSCertificate`).
+
+### Fixed
+
+- **`Close` from a frame hook returns.** `Session.Close`, `Server.Close`,
+  `Client.Close` and `Group.Close` called from `Metrics.OnFrameSent` or
+  `OnFrameReceived`, or from another hook on a connection's protocol
+  goroutine (the logger, `sec.Config.OnEvent`), return at once; the
+  connection ends when the hook returns. Before, they waited for that
+  goroutine, and never returned.
+
+### Tests
+
+Each fails at v0.15.0 and is listed in TESTING.md by row of the callback
+matrix.
+
+- C1/C5: `iec104/client.TestC5RequestAnsweredWhileTheHandlerIsHeld`.
+- C2: `iec104/client.TestC2StopDTDoesNotOutwaitItsContext`,
+  `iec104/client.TestC2SwitchoverDoesNotOutwaitItsContext`.
+- C4: `iec104/server.TestC4CloseFromAFrameHook` (session and server),
+  `iec104/client.TestC4ClientCloseFromAFrameHook`.
+- C7: `iec104/server.TestC7LateAllowAtEstablishmentRefuses`.
+
+### Documentation
+
+- iec104 client `Handler`, `WithStateHandler`, `WithStartHandler`
+  (successive start handlers are not waited for: one that ignores its
+  context stays running), `Group.Switchover`; `iec104.Metrics` (the frame
+  hooks run on the protocol goroutine); server `Handler` (closing another
+  session waits for its handler; two that close each other's wait for
+  good); the `Authorizer` of the IEC 104 and serial servers (no deadline
+  of the library's, and how to bound one); `TLSCertPolicy.Revalidate`.
+- docs/iec104/API.md, docs/iec104/ARCHITECTURE.md, SECURITY.md,
+  TESTING.md, docs/upgrading.md, docs/api.
+
+---
+
 ## v0.16.0
 
 **Date:** 2026-12-04

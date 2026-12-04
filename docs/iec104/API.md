@@ -1050,14 +1050,29 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
 - A client `Handler` and state handler may call `Send`, `State`, `StartDT`,
   `StopDT`, `Connect` and `Close`. The request methods (`Command`,
   `Interrogate`, `Read`, `GetFile`, …) fail there at once with
-  `iec104.ErrInHandler`: their answers are delivered by the goroutine the
-  callback is holding. Use another goroutine.
+  `iec104.ErrInHandler`: their answers could wait behind what is queued for
+  the callback. Use another goroutine.
 - State notifications are delivered one at a time and in order, on either
   side. A closed client reports "disconnected" once, as the last thing.
-- A handler that blocks delays what follows on the same connection, including
-  the answers other goroutines are waiting for in request methods. It does
-  not delay acknowledgements or test frames: the protocol machine keeps
-  running.
+  `Connect`, `StartDT`, `StopDT` and `Group.Switchover` return after their
+  own notification has been delivered, but wait for a state or switch
+  handler that another goroutine is calling only until their context ends;
+  the notification then follows that call.
+- A client `Handler` that blocks delays the ASDUs that follow on the same
+  connection, not the answers other goroutines are waiting for in request
+  methods: the client matches answers first and queues up to 256 ASDUs for
+  the `Handler`. Past that it stops taking ASDUs from the connection, and
+  the protocol's window stops the station. The `Handler` runs behind the
+  state handler: "started" and "stopped" may be reported, and `StartDT`
+  and `StopDT` return, before it has been given the ASDUs received before
+  the change; "disconnected" follows its last call. A server `Handler` that blocks delays what follows on its session.
+  Neither delays acknowledgements or test frames: the protocol machine
+  keeps running.
+- `Metrics.OnFrameSent` and `OnFrameReceived`, the logger's per-frame Debug
+  entries and `sec.Config.OnEvent` run on the protocol goroutine of the
+  connection and stop it while they run. `Close` called from them
+  (`Session`, `Server`, `Client`, `Group`) returns at once; the connection
+  ends when they return.
 - `Close` (`Client`, `Group`, `Session`, `Server`) returns when the last
   callback has returned and none follows; concurrent callers all wait for
   that. `Client.Close` first gives the `Handler` what the connection had

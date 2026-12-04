@@ -180,7 +180,11 @@ to it and from then on hands everything to it.
   fails with `ErrBusy`.
 - **Delivery**: every ASDU goes to the `Handler`, whether an exchange took
   it or not. Request methods are a convenience on top of the stream, never a
-  filter in front of it.
+  filter in front of it. The dispatcher matches an ASDU to the exchanges and
+  then queues it for the `Handler`, which runs on a goroutine of its own per
+  connection (256 places): a slow `Handler` does not hold back the answers
+  of requests until the queue is full, and then the dispatcher waits, which
+  stops the acknowledgements as above.
 - **Retries**: every request method runs through one function that bounds
   each attempt, repeats only requests marked idempotent and only for
   transport failures, and reports to metrics and log. Commands are not

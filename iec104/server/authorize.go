@@ -94,6 +94,11 @@ func (r *Refusal) Error() string {
 // reported with [iec104.ErrDecisionEnded], and nothing is handled. A
 // decision that blocks grants nothing and holds the session until it
 // returns or the session ends; the server cannot end the call itself.
+// The server sets no deadline of its own: how long a decision may take (a
+// directory lookup, an operator's confirmation) is the application's to
+// say: bound it inside f with context.WithTimeout on ctx, and refuse when
+// that ends. How many sessions such decisions can hold at once is bounded
+// by [WithMaxSessions].
 //
 // A decision grants one ASDU: one command, one select or one execute of
 // select and execute (each is asked), one interrogation, one clock

@@ -20,14 +20,21 @@ import (
 // Handler receives the ASDUs the controlled station sends.
 //
 // HandleASDU is called from a single goroutine per connection, in the order
-// the ASDUs arrived. A handler that blocks delays the delivery of everything
-// that follows, including the answers other goroutines are waiting for.
+// the ASDUs arrived. The answers of requests are matched before, on another
+// goroutine: a handler that blocks delays the ASDUs that follow, not the
+// answers other goroutines are waiting for, until 256 ASDUs wait for it.
+// Then the client stops taking ASDUs from the connection, answers included,
+// and withholds its acknowledgements, so the station stops sending (k). The
+// handler runs behind the state handler: "started" and "stopped" may be
+// reported, and StartDT and StopDT return, before the handler has been
+// given the ASDUs received before the change. "disconnected" is reported
+// after the handler's last call for the connection.
 //
-// It may call [Client.Send], [Client.State] and [Client.Close]. It must not
-// call the request methods ([Client.Command], [Client.Interrogate],
-// [Client.Read] and the like): their answers are delivered by the very
-// goroutine the handler is running on, so they would only time out. Start a
-// goroutine for work that needs them.
+// It may call [Client.Send], [Client.State] and [Client.Close]. The request
+// methods ([Client.Command], [Client.Interrogate], [Client.Read] and the
+// like) fail with [iec104.ErrInHandler]: their answers could wait behind
+// the ASDUs queued for the handler. Start a goroutine for work that needs
+// them.
 //
 // A handler that does not return normally is logged with its stack and
 // closes the client: the state handler is told "disconnected" with an
@@ -188,7 +195,11 @@ func WithHandler(h Handler) Option {
 //
 // The callback may call the client, [Client.Close] included. It should
 // return soon: the next notification waits for it, and so does a
-// [Client.Close] called from another goroutine.
+// [Client.Close] called from another goroutine. [Client.Connect],
+// [Client.StartDT] and [Client.StopDT] return after the state they caused
+// has been reported, but wait for a call in progress on another goroutine
+// only until their context ends: the notification is then delivered after
+// that call, and the method returns its own result.
 func WithStateHandler(f func(state iec104.State, err error)) Option {
 	return func(o *options) { o.onState = f }
 }
@@ -368,6 +379,12 @@ func WithRetry(r Retry) Option {
 // [Client.Close] included. ctx is cancelled when that connection ends or the
 // client is closed. [Client.Close] waits for f to return, except when f
 // itself calls it.
+//
+// The call for a new connection does not wait for the call for the
+// previous one: when f does not return once its ctx is cancelled, calls
+// for successive connections run at the same time, one more for each
+// reconnect. f must return when ctx ends; the client does not limit how
+// many calls are left running.
 func WithStartHandler(f func(ctx context.Context, c *Client)) Option {
 	return func(o *options) { o.onStart = f }
 }
