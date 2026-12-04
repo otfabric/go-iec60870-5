@@ -99,6 +99,9 @@ type options struct {
 	// belong together. Tests only.
 	failpoint      func(name string)
 	requestTimeout time.Duration
+	// abandonTimeout bounds the wait of an abandoned exchange; zero is the
+	// default (WithAbandonTimeout).
+	abandonTimeout time.Duration
 	// maxResult bounds the ASDUs (directory entries for ListFiles) one
 	// collecting request returns; zero is no bound.
 	maxResult int
@@ -349,8 +352,13 @@ type Retry struct {
 // A request is repeated when the connection was lost or is not established,
 // or when the station did not answer within the request timeout. It is not
 // repeated when the station refused it ([*iec104.NegativeError]), when an
-// identical request is pending or when the caller's context ended. Combine
+// identical request is pending (also one that ended without its answer,
+// [iec104.ErrPending]) or when the caller's context ended. Combine
 // with [WithReconnect]: the backoff gives the client time to come back.
+// An attempt that ended without its answer stays registered for it
+// ([WithAbandonTimeout]): the next attempt waits until that answer has
+// arrived or the wait has ended, bounded by the caller's context and
+// Close, so that it does not take the answer of the earlier attempt.
 //
 // With retries enabled the request timeout bounds each attempt, also when
 // the caller's context has a deadline; that deadline bounds the whole call.
@@ -409,6 +417,23 @@ func WithSwitchHandler(f func(active *Client)) Option {
 // bounds every attempt, whatever the context.
 func WithRequestTimeout(d time.Duration) Option {
 	return func(o *options) { o.requestTimeout = d }
+}
+
+// WithAbandonTimeout bounds how long a request that ended without its
+// answer (at its deadline, say, or when its context was cancelled) waits
+// for that answer, so that a later request does not take it: meanwhile
+// the answer goes to the [Handler] only ([Client.StaleDropped]), and a
+// new request it could be taken for (the same type identification and
+// first object address, for the same station or with the broadcast
+// address) returns an error wrapping [iec104.ErrBusy] and
+// [iec104.ErrPending]; [WithRetry] waits for it instead. The answer that
+// ends the request, the end of the started period or of the connection,
+// and Close release it earlier. At most [telecontrol.MaxAbandoned]
+// requests wait so; while they do every new request returns that error.
+// Zero or negative means the request timeout ([WithRequestTimeout]), or
+// [telecontrol.DefaultAbandonTimeout] without one.
+func WithAbandonTimeout(d time.Duration) Option {
+	return func(o *options) { o.abandonTimeout = d }
 }
 
 // WithAllowedTypes restricts what the client may send to the given type

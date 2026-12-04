@@ -620,7 +620,7 @@ func TestRequestFailures(t *testing.T) {
 				}
 				return // never answered
 			}
-			if o.IOA == 1 {
+			if o.IOA == 1 || o.IOA == 6 {
 				return // never answered
 			}
 			_ = s.Confirm(req)
@@ -639,9 +639,15 @@ func TestRequestFailures(t *testing.T) {
 	if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("unanswered command: %v", err)
 	}
+	// The command waits for its answer, which must not be taken for an
+	// identical command's: until it arrives or the wait ends such a
+	// command is refused.
+	if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1}); !errors.Is(err, iec104.ErrBusy) || !errors.Is(err, iec104.ErrPending) {
+		t.Errorf("command while an identical one waits for its answer: %v, want ErrBusy and ErrPending", err)
+	}
 	// The caller's deadline and the caller's cancellation.
 	dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-	err := c.Command(dctx, 1, asdu.SingleCommand{IOA: 1})
+	err := c.Command(dctx, 1, asdu.SingleCommand{IOA: 6})
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("command with a deadline: %v", err)

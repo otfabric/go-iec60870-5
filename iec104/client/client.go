@@ -47,7 +47,13 @@ type Client struct {
 	dialing   bool  // a connect attempt owns the connection state
 	phase     Phase // what the connection is doing, see Phase
 	exchanges []*exchange
+	abandoned int // exchanges in exchanges that are abandoned
 	testSeq   uint16
+	// staleDropped and staleTimeouts count the ASDUs that answered an
+	// abandoned exchange and the abandoned exchanges released by their
+	// timeout (StaleDropped, StaleTimeouts).
+	staleDropped  atomic.Uint64
+	staleTimeouts atomic.Uint64
 
 	// State notifications are queued and delivered one at a time, in
 	// order, by whichever goroutine finds the queue idle (see notify).
@@ -551,16 +557,9 @@ func (c *Client) at(name string) {
 // that still wait for an answer.
 func (c *Client) failPending(l *link.Link, epoch uint64, err error) {
 	c.mu.Lock()
-	var pending, keep []*exchange
+	var pending []*exchange
 	if c.link == l {
-		for _, x := range c.exchanges {
-			if x.epoch.Load() <= epoch {
-				pending = append(pending, x)
-			} else {
-				keep = append(keep, x)
-			}
-		}
-		c.exchanges = keep
+		pending = c.takeExchanges(func(x *exchange) bool { return x.epoch.Load() <= epoch })
 	}
 	c.mu.Unlock()
 	for _, x := range pending {
@@ -785,8 +784,7 @@ func (c *Client) finish() {
 	c.mu.Lock()
 	// The link's close has normally cleared these already (onLinkClose).
 	c.link = nil
-	pending := c.exchanges
-	c.exchanges = nil
+	pending := c.takeExchanges(func(*exchange) bool { return true })
 	c.phase = PhaseIdle
 	c.mu.Unlock()
 	for _, x := range pending {
@@ -1321,8 +1319,7 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 		return
 	}
 	c.link = nil
-	pending := c.exchanges
-	c.exchanges = nil
+	pending := c.takeExchanges(func(*exchange) bool { return true })
 	dialing := c.dialing
 	reconnect := c.opts.reconnect != nil && !c.closed && !local && !dialing
 	if reconnect {
@@ -1360,6 +1357,30 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 	}
 }
 
+// dispatch hands a to the exchanges it answers. An ASDU that answers an
+// abandoned exchange goes to no other: it is counted and, when it is the
+// answer that ends that request, releases the exchange. The caller holds
+// c.mu; every ASDU reaches the Handler as well.
+func (c *Client) dispatch(a *asdu.ASDU) {
+	for _, x := range c.exchanges {
+		if x.abandoned && x.match(a) {
+			c.staleDropped.Add(1)
+			if x.done(a) {
+				c.remove(x)
+			}
+			return
+		}
+	}
+	for _, x := range c.exchanges {
+		if x.match(a) {
+			x.deliver(a)
+			if x.done(a) {
+				x.answered = true
+			}
+		}
+	}
+}
+
 func (c *Client) onASDU(remote net.Addr, raw []byte, q *handlerQueue) {
 	a, err := asdu.Decode(raw, c.opts.asduParams)
 	if err != nil {
@@ -1370,11 +1391,7 @@ func (c *Client) onASDU(remote net.Addr, raw []byte, q *handlerQueue) {
 		return
 	}
 	c.mu.Lock()
-	for _, x := range c.exchanges {
-		if x.match(a) {
-			x.deliver(a)
-		}
-	}
+	c.dispatch(a)
 	c.mu.Unlock()
 	if !c.quiet.Load() {
 		q.put(a)

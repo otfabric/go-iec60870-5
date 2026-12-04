@@ -79,10 +79,19 @@ type Config struct {
 	// so far, instead of growing until its deadline. Zero means
 	// [DefaultMaxResult]; negative means no bound, as before v0.6.0.
 	MaxResult int
+	// AbandonTimeout bounds how long a request that ended without its
+	// answer (at its deadline, say) stays registered for that answer, so
+	// that a later request does not take it; meanwhile a new request the
+	// answer could be taken for returns an error wrapping
+	// [telecontrol.ErrBusy] and [telecontrol.ErrPending]. The answer
+	// itself, the loss of the link and Close release it earlier. Zero or
+	// negative means RequestTimeout.
+	AbandonTimeout time.Duration
 
 	// Handler receives every monitor-direction ASDU that is not a mirror of
-	// a request: spontaneous and cyclic data, and the data that answers an
-	// interrogation or read (also returned by those calls). It runs on a
+	// a waiting request: spontaneous and cyclic data, the data that answers
+	// an interrogation or read (also returned by those calls), and the
+	// answers to requests that ended before them (StaleDropped). It runs on a
 	// goroutine of its own, in order, and the ASDUs wait for it in a queue
 	// of 256 (in balanced transmission the link refuses user data, DFC
 	// set, while more than half of them wait; user data without reply
@@ -200,7 +209,8 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		upCh:    make(chan struct{}),
 		kick:    make(chan struct{}, 1),
 	}
-	c.req = telecontrol.Requester{Params: p.ASDU, Send: c.send, Timeout: cfg.RequestTimeout, MaxResult: cfg.MaxResult}
+	c.req = telecontrol.Requester{Params: p.ASDU, Send: c.send, Timeout: cfg.RequestTimeout, MaxResult: cfg.MaxResult,
+		AbandonTimeout: cfg.AbandonTimeout}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	lc := p.Link
 	if lc.Logger == nil {
@@ -471,6 +481,17 @@ func (c *Client) decode(data []byte) *asdu.ASDU {
 	}
 	return a
 }
+
+// StaleDropped returns how many ASDUs the station sent in answer to a
+// request that had already ended without its answer (at its deadline,
+// say) since the client started. No other request took them; they
+// reached the Handler.
+func (c *Client) StaleDropped() uint64 { return c.req.StaleDropped() }
+
+// StaleTimeouts returns how many requests that ended without their answer
+// were released since the client started because the answer did not
+// arrive within Config.AbandonTimeout.
+func (c *Client) StaleTimeouts() uint64 { return c.req.StaleTimeouts() }
 
 // NoReplyDropped returns how many messages of user data without reply the
 // station sent in balanced transmission (function 4) were lost since the

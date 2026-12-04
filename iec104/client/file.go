@@ -26,8 +26,12 @@ import (
 //
 // The request timeout bounds every wait for the station, not the whole
 // transfer; ctx bounds the transfer. The ASDUs of the transfer are also
-// delivered to the [Handler]. Two transfers of the same file at once fail
-// with [iec104.ErrBusy], and a download is never repeated by [WithRetry].
+// delivered to the [Handler]. Two transfers of the same file address at
+// once, a download and an upload included, fail with [iec104.ErrBusy]: the
+// station's steps would not tell them apart. A transfer that ended
+// without completing holds the address until the station refuses it, the
+// connection ends or the abandon timeout passes ([WithAbandonTimeout]).
+// A download is never repeated by [WithRetry].
 func (c *Client) GetFile(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA, name uint16) ([]byte, error) {
 	req := asdu.New(asdu.CauseFileTransfer, ca, asdu.FileCall{IOA: ioa, Name: name, Qualifier: asdu.FileSelect})
 	var data []byte
@@ -106,14 +110,14 @@ func (c *Client) ofTransfer(req, a *asdu.ASDU, ioa asdu.IOA) bool {
 	return o != nil && o.Address() == ioa
 }
 
-func (c *Client) getFile(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA, name uint16) ([]byte, error) {
+func (c *Client) getFile(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA, name uint16) (_ []byte, err error) {
 	x, err := c.begin(ctx, req, func(a *asdu.ASDU) bool {
 		return c.ofTransfer(req, a, ioa)
-	}, queueBound{})
+	}, refused, queueBound{})
 	if err != nil {
 		return nil, err
 	}
-	defer c.end(x)
+	defer func() { c.end(x, err) }()
 	f := &fileStep{c: c, x: x, ctx: ctx, ca: req.CommonAddr, ioa: ioa, name: name}
 	unexpected := func(o asdu.InformationObject, want string) error {
 		return fmt.Errorf("%w: file transfer: got %T, want %s", iec104.ErrProtocol, o, want)
@@ -251,14 +255,14 @@ func (c *Client) PutFile(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA, 
 	})
 }
 
-func (c *Client) putFile(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA, name uint16, sections [][]byte) error {
+func (c *Client) putFile(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA, name uint16, sections [][]byte) (err error) {
 	x, err := c.begin(ctx, req, func(a *asdu.ASDU) bool {
 		return c.ofTransfer(req, a, ioa)
-	}, queueBound{})
+	}, refused, queueBound{})
 	if err != nil {
 		return err
 	}
-	defer c.end(x)
+	defer func() { c.end(x, err) }()
 	f := &fileStep{c: c, x: x, ctx: ctx, ca: req.CommonAddr, ioa: ioa, name: name, calls: true}
 	unexpected := func(o asdu.InformationObject, want string) error {
 		return fmt.Errorf("%w: file transfer: got %T, want %s", iec104.ErrProtocol, o, want)
@@ -359,15 +363,24 @@ func (c *Client) ListFiles(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA
 	return entries, err
 }
 
-func (c *Client) listFiles(ctx context.Context, req *asdu.ASDU) ([]asdu.FileDirectoryEntry, error) {
+func (c *Client) listFiles(ctx context.Context, req *asdu.ASDU) (entries []asdu.FileDirectoryEntry, err error) {
 	x, err := c.begin(ctx, req, func(a *asdu.ASDU) bool {
 		return a.Type == asdu.F_DR_TA_1 && a.Cause == asdu.CauseRequest && c.fromStation(req, a)
+	}, func(a *asdu.ASDU) bool {
+		if a.Type == req.Type {
+			return refused(a)
+		}
+		for _, o := range a.Objects {
+			if e, ok := o.(asdu.FileDirectoryEntry); ok && e.Status&asdu.FileLastOfDirectory != 0 {
+				return true
+			}
+		}
+		return false
 	}, c.collecting(req))
 	if err != nil {
 		return nil, err
 	}
-	defer c.end(x)
-	var entries []asdu.FileDirectoryEntry
+	defer func() { c.end(x, err) }()
 	for {
 		a, err := x.next(ctx)
 		if err != nil {

@@ -13,12 +13,21 @@
 // address and cause of transmission. A [Requester] keeps the outstanding
 // requests and routes each received ASDU to the request it answers.
 //
-// A request that ended (at its deadline, say) is forgotten. An answer to
-// it that arrives later goes to the application or, when an identical
-// request was issued in the meantime, is taken as the answer to that
-// one: a late positive confirmation then completes the new request, and
-// the station's own answer to it, negative or not, reaches only the
-// application.
+// A confirmation is accepted only for the exchange it answers: two
+// requests whose answers could not be told apart ([Conflicting]: the same
+// type identification and information object address, for the same
+// station or for a station and the broadcast address) are not
+// outstanding at the same time, the second returns [ErrBusy]. A request
+// that ended without its answer (at its deadline, say) stays registered
+// as an ended exchange until that answer arrives, the link is lost and
+// the Requester's requests are failed ([Requester.FailAll]), or
+// [Requester.AbandonTimeout] passes: an answer that arrives after its
+// request ended is not taken by a later request. It goes to the
+// application and is counted ([Requester.StaleDropped]), and a new
+// request it could answer returns an error wrapping both [ErrBusy] and
+// [ErrPending] until the ended exchange is released. An answer that
+// arrives after the abandon timeout cannot be told from the answer to a
+// later identical request.
 //
 // The package is transport independent: the companion standard packages
 // supply a send function and feed received ASDUs to [Requester.Dispatch].
@@ -29,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
@@ -37,6 +47,22 @@ import (
 // ErrBusy reports a request that cannot be issued because an identical one
 // is still awaiting its answer: the answers could not be told apart.
 var ErrBusy = errors.New("telecontrol: identical request pending")
+
+// ErrPending reports a request that cannot be issued yet because a request
+// whose answers could not be told apart from its own ended without its
+// answer and is still waiting for it, or because [MaxAbandoned] ended
+// requests are waiting. The error that reports it wraps [ErrBusy] as well.
+var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")
+
+// MaxAbandoned bounds the ended requests a [Requester] keeps registered
+// until their answers arrive: while that many are registered, every new
+// request returns an error wrapping [ErrBusy] and [ErrPending].
+const MaxAbandoned = 64
+
+// DefaultAbandonTimeout is how long an ended request stays registered for
+// its answer when neither [Requester.AbandonTimeout] nor
+// [Requester.Timeout] is set.
+const DefaultAbandonTimeout = 30 * time.Second
 
 // ErrResultLimit reports a collecting request ([Requester.Collect]) whose
 // station sent more ASDUs than [Requester.MaxResult] allows: the request
@@ -134,9 +160,16 @@ func processData(p asdu.Params, req, a *asdu.ASDU) bool {
 	return !a.Type.IsFileTransfer() && FromStation(p, req, a)
 }
 
-func sameRequest(a, b *asdu.ASDU) bool {
+// Conflicting reports whether the answers to requests a and b could not
+// be told apart: they have the same type identification and address of
+// the first information object, and the same common address or one of
+// them is the broadcast address of p, whose mirrors may carry any.
+func Conflicting(p asdu.Params, a, b *asdu.ASDU) bool {
 	fa, fb := a.First(), b.First()
-	return a.Type == b.Type && a.CommonAddr == b.CommonAddr && fa != nil && fb != nil && fa.Address() == fb.Address()
+	if a.Type != b.Type || fa == nil || fb == nil || fa.Address() != fb.Address() {
+		return false
+	}
+	return a.CommonAddr == b.CommonAddr || p.IsBroadcast(a.CommonAddr) || p.IsBroadcast(b.CommonAddr)
 }
 
 type exchange struct {
@@ -150,6 +183,13 @@ type exchange struct {
 	// Requester's lock held, in arrival order.
 	done  func(a *asdu.ASDU) bool
 	ended bool
+	// failed is set when FailAll ended the exchange: no answer follows.
+	failed bool
+	// abandoned is set when the request ended without its answer: the
+	// exchange stays registered, taking its own answers from everyone
+	// else, until the answer that ends it arrives, FailAll, or timer.
+	abandoned bool
+	timer     *time.Timer
 	// limit, when positive, bounds the ASDUs queued for the request: an
 	// ASDU beyond it is not queued, and the request ends with overflow
 	// once it has taken what is queued.
@@ -223,7 +263,11 @@ func (x *exchange) next(ctx context.Context) (*asdu.ASDU, error) {
 type Requester struct {
 	// Params are the ASDU parameters (for the broadcast address).
 	Params asdu.Params
-	// Send transmits a request. It is called without locks held.
+	// Send transmits a request. It is called without locks held. A
+	// request whose Send fails is forgotten, unless the error wraps
+	// ctx's error: a transport that returns at the deadline may still
+	// deliver it, so it is kept as a request that ended without its
+	// answer.
 	Send func(ctx context.Context, a *asdu.ASDU) error
 	// Timeout bounds every request whose context has no earlier deadline.
 	// Zero means no bound beyond the context.
@@ -232,23 +276,63 @@ type Requester struct {
 	// that would exceed it ends the request with [ErrResultLimit]. Zero
 	// means no bound beyond the context.
 	MaxResult int
+	// AbandonTimeout bounds how long a request that ended without its
+	// answer stays registered for it. Zero or negative means Timeout, or
+	// [DefaultAbandonTimeout] when Timeout is not set.
+	AbandonTimeout time.Duration
 
 	mu        sync.Mutex
 	exchanges []*exchange
+	abandoned int // exchanges in exchanges that are abandoned
 	testSeq   uint16
+
+	staleDropped  atomic.Uint64
+	staleTimeouts atomic.Uint64
+}
+
+// StaleDropped returns how many received ASDUs answered a request that
+// had already ended without its answer. They were taken by no other
+// request; Dispatch reported them as not consumed, for the application.
+func (r *Requester) StaleDropped() uint64 { return r.staleDropped.Load() }
+
+// StaleTimeouts returns how many requests that ended without their answer
+// were released because the answer did not arrive within the abandon
+// timeout ([Requester.AbandonTimeout]).
+func (r *Requester) StaleTimeouts() uint64 { return r.staleTimeouts.Load() }
+
+func (r *Requester) abandonTimeout() time.Duration {
+	switch {
+	case r.AbandonTimeout > 0:
+		return r.AbandonTimeout
+	case r.Timeout > 0:
+		return r.Timeout
+	}
+	return DefaultAbandonTimeout
 }
 
 // Dispatch hands a received ASDU to the requests it answers and reports
 // whether one consumed it as a mirror (a confirmation, termination or
 // rejection). Process data that answers an interrogation or read is
 // delivered to the request and reported as not consumed, so the caller
-// passes it on to the application as well.
+// passes it on to the application as well. An ASDU that answers a request
+// that ended without its answer is handed to no request, counted
+// ([Requester.StaleDropped]) and reported as not consumed; the answer that
+// ends that request releases it.
 func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, x := range r.exchanges {
+		if x.abandoned && (Mirrored(r.Params, x.req, a) || (x.match != nil && x.match(a))) {
+			r.staleDropped.Add(1)
+			if x.done != nil && x.done(a) {
+				r.remove(x)
+			}
+			return false
+		}
+	}
+	for _, x := range r.exchanges {
 		switch {
-		case x.ended:
+		case x.ended || x.abandoned:
 			continue
 		case Mirrored(r.Params, x.req, a):
 			consumed = true
@@ -263,11 +347,17 @@ func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool) {
 }
 
 // FailAll ends every outstanding request with err, for example when the
-// link is lost.
+// link is lost, and releases the requests that ended without their
+// answer: none is expected any more.
 func (r *Requester) FailAll(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, x := range r.exchanges {
+	for _, x := range append([]*exchange(nil), r.exchanges...) {
+		if x.abandoned {
+			r.remove(x)
+			continue
+		}
+		x.failed = true
 		x.fail(err)
 	}
 }
@@ -285,8 +375,17 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 	}
 	x := &exchange{req: req, match: also, done: done, limit: limit, overflow: overflow, sig: make(chan struct{}, 1)}
 	r.mu.Lock()
+	if r.abandoned >= MaxAbandoned {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: %w: %d ended requests await their answers", ErrBusy, ErrPending, r.abandoned)
+	}
 	for _, o := range r.exchanges {
-		if sameRequest(o.req, req) {
+		switch {
+		case !Conflicting(r.Params, o.req, req):
+		case o.abandoned:
+			r.mu.Unlock()
+			return nil, fmt.Errorf("%w: %w: %s to %d", ErrBusy, ErrPending, req.Type, req.CommonAddr)
+		default:
 			r.mu.Unlock()
 			return nil, fmt.Errorf("%w: %s to %d", ErrBusy, req.Type, req.CommonAddr)
 		}
@@ -294,7 +393,14 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 	r.exchanges = append(r.exchanges, x)
 	r.mu.Unlock()
 	if err := r.Send(ctx, req); err != nil {
-		r.end(x)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// The transport may have taken req and still deliver it.
+			r.end(x)
+		} else {
+			r.mu.Lock()
+			r.remove(x)
+			r.mu.Unlock()
+		}
 		return nil, err
 	}
 	return x, nil
@@ -305,15 +411,42 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 // the same object.
 func confirming(a *asdu.ASDU) bool { return a.Cause != asdu.CauseActivationTerm }
 
+// end unregisters the exchange of a request that returned. One that ended
+// without its answer, and not because FailAll ended it, stays registered
+// as abandoned until that answer, FailAll or the abandon timeout releases
+// it.
 func (r *Requester) end(x *exchange) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if x.ended || x.failed {
+		r.remove(x)
+		return
+	}
+	x.abandoned = true
+	r.abandoned++
+	x.timer = time.AfterFunc(r.abandonTimeout(), func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.remove(x) {
+			r.staleTimeouts.Add(1)
+		}
+	})
+}
+
+// remove unregisters x and reports whether it was registered. The caller
+// holds r.mu.
+func (r *Requester) remove(x *exchange) bool {
 	for i, o := range r.exchanges {
 		if o == x {
 			r.exchanges = append(r.exchanges[:i], r.exchanges[i+1:]...)
-			return
+			if x.abandoned {
+				r.abandoned--
+				x.timer.Stop()
+			}
+			return true
 		}
 	}
+	return false
 }
 
 func (r *Requester) bound(ctx context.Context) (context.Context, context.CancelFunc) {

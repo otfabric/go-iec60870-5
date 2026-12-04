@@ -10,9 +10,23 @@ Package telecontrol holds the application procedures that IEC 60870-5-101 and IE
 
 Neither companion standard has a transaction identifier: answers are recognised by type identification, common address, information object address and cause of transmission. A [Requester](#type-requester) keeps the outstanding requests and routes each received ASDU to the request it answers.
 
-A request that ended (at its deadline, say) is forgotten. An answer to it that arrives later goes to the application or, when an identical request was issued in the meantime, is taken as the answer to that one: a late positive confirmation then completes the new request, and the station's own answer to it, negative or not, reaches only the application.
+A confirmation is accepted only for the exchange it answers: two requests whose answers could not be told apart ([Conflicting](#func-conflicting): the same type identification and information object address, for the same station or for a station and the broadcast address) are not outstanding at the same time, the second returns ErrBusy. A request that ended without its answer (at its deadline, say) stays registered as an ended exchange until that answer arrives, the link is lost and the Requester's requests are failed ([Requester.FailAll](#func-requester-failall)), or [Requester.AbandonTimeout](#func-requester-abandontimeout) passes: an answer that arrives after its request ended is not taken by a later request. It goes to the application and is counted ([Requester.StaleDropped](#func-requester-staledropped)), and a new request it could answer returns an error wrapping both ErrBusy and ErrPending until the ended exchange is released. An answer that arrives after the abandon timeout cannot be told from the answer to a later identical request.
 
 The package is transport independent: the companion standard packages supply a send function and feed received ASDUs to [Requester.Dispatch](#func-requester-dispatch).
+
+## Constants
+
+```go
+const DefaultAbandonTimeout = 30 * time.Second
+```
+
+DefaultAbandonTimeout is how long an ended request stays registered for its answer when neither [Requester.AbandonTimeout](#func-requester-abandontimeout) nor [Requester.Timeout](#func-requester-timeout) is set.
+
+```go
+const MaxAbandoned = 64
+```
+
+MaxAbandoned bounds the ended requests a [Requester](#type-requester) keeps registered until their answers arrive: while that many are registered, every new request returns an error wrapping ErrBusy and ErrPending.
 
 ## Variables
 
@@ -21,6 +35,12 @@ var ErrBusy = errors.New("telecontrol: identical request pending")
 ```
 
 ErrBusy reports a request that cannot be issued because an identical one is still awaiting its answer: the answers could not be told apart.
+
+```go
+var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")
+```
+
+ErrPending reports a request that cannot be issued yet because a request whose answers could not be told apart from its own ended without its answer and is still waiting for it, or because MaxAbandoned ended requests are waiting. The error that reports it wraps ErrBusy as well.
 
 ```go
 var ErrResultLimit = errors.New("telecontrol: result limit reached")
@@ -37,6 +57,14 @@ func Confirmation(req *asdu.ASDU) asdu.Cause
 ```
 
 Confirmation returns the cause of the positive or negative confirmation of req: deactivation confirmation for a deactivation, activation confirmation otherwise.
+
+### func Conflicting
+
+```go
+func Conflicting(p asdu.Params, a, b *asdu.ASDU) bool
+```
+
+Conflicting reports whether the answers to requests a and b could not be told apart: they have the same type identification and address of the first information object, and the same common address or one of them is the broadcast address of p, whose mirrors may carry any.
 
 ### func FromStation
 
@@ -97,7 +125,11 @@ Error describes the rejection.
 type Requester struct {
 	// Params are the ASDU parameters (for the broadcast address).
 	Params asdu.Params
-	// Send transmits a request. It is called without locks held.
+	// Send transmits a request. It is called without locks held. A
+	// request whose Send fails is forgotten, unless the error wraps
+	// ctx's error: a transport that returns at the deadline may still
+	// deliver it, so it is kept as a request that ended without its
+	// answer.
 	Send func(ctx context.Context, a *asdu.ASDU) error
 	// Timeout bounds every request whose context has no earlier deadline.
 	// Zero means no bound beyond the context.
@@ -106,6 +138,12 @@ type Requester struct {
 	// that would exceed it ends the request with [ErrResultLimit]. Zero
 	// means no bound beyond the context.
 	MaxResult int
+	// AbandonTimeout bounds how long a request that ended without its
+	// answer stays registered for it. Zero or negative means Timeout, or
+	// [DefaultAbandonTimeout] when Timeout is not set.
+	AbandonTimeout time.Duration
+
+	// exchanges in exchanges that are abandoned
 
 }
 ```
@@ -160,7 +198,7 @@ With freeze [asdu.FreezeRead](https://pkg.go.dev/github.com/otfabric/go-iec60870
 func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool)
 ```
 
-Dispatch hands a received ASDU to the requests it answers and reports whether one consumed it as a mirror (a confirmation, termination or rejection). Process data that answers an interrogation or read is delivered to the request and reported as not consumed, so the caller passes it on to the application as well.
+Dispatch hands a received ASDU to the requests it answers and reports whether one consumed it as a mirror (a confirmation, termination or rejection). Process data that answers an interrogation or read is delivered to the request and reported as not consumed, so the caller passes it on to the application as well. An ASDU that answers a request that ended without its answer is handed to no request, counted ([Requester.StaleDropped](#func-requester-staledropped)) and reported as not consumed; the answer that ends that request releases it.
 
 #### func (Requester) FailAll
 
@@ -168,7 +206,7 @@ Dispatch hands a received ASDU to the requests it answers and reports whether on
 func (r *Requester) FailAll(err error)
 ```
 
-FailAll ends every outstanding request with err, for example when the link is lost.
+FailAll ends every outstanding request with err, for example when the link is lost, and releases the requests that ended without their answer: none is expected any more.
 
 #### func (Requester) Interrogate
 
@@ -219,6 +257,22 @@ func (r *Requester) SetDelay(ctx context.Context, ca asdu.CommonAddr, d time.Dur
 ```
 
 SetDelay sends the transmission delay d to the station: C\_CD\_NA\_1 with cause spontaneous ("set delay", IEC 60870-5-101:2003 7.3.4.7 and 7.4.12). The station corrects the time of every following clock synchronization command by it. No application answer is defined; the call returns when the link layer delivered the command. d is sent in milliseconds, 0..59999.
+
+#### func (Requester) StaleDropped
+
+```go
+func (r *Requester) StaleDropped() uint64
+```
+
+StaleDropped returns how many received ASDUs answered a request that had already ended without its answer. They were taken by no other request; Dispatch reported them as not consumed, for the application.
+
+#### func (Requester) StaleTimeouts
+
+```go
+func (r *Requester) StaleTimeouts() uint64
+```
+
+StaleTimeouts returns how many requests that ended without their answer were released because the answer did not arrive within the abandon timeout ([Requester.AbandonTimeout](#func-requester-abandontimeout)).
 
 #### func (Requester) TestCommand
 

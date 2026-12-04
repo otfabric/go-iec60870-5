@@ -35,6 +35,7 @@ companion standards add their own layers, described in
 | Station answers with P/N = 1 or cause 44..47 | `*iec104.NegativeError` | stays up |
 | Answer does not arrive before the deadline | wraps `context.DeadlineExceeded` | stays up |
 | Request while the same one is pending | `iec104.ErrBusy` | stays up |
+| Request while an identical one that ended without its answer still waits for it (`client.WithAbandonTimeout`) | wraps `iec104.ErrBusy` and `iec104.ErrPending` | stays up |
 | `Interrogate`, `CounterInterrogate` (`asdu.FreezeRead`) or `ListFiles` answered with more than `WithMaxResult` ASDUs or entries | wraps `telecontrol.ErrResultLimit`, with the results so far | stays up |
 | `GetFile` from a station that announces more than 255 sections | `iec104.ErrProtocol` | stays up |
 | Request method called from the client's `Handler` or state handler | `iec104.ErrInHandler` | stays up |
@@ -69,6 +70,7 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 | `ErrTimeout` | `t1` expired; the connection was closed |
 | `ErrProtocol` | The peer violated the protocol; the connection was closed |
 | `ErrBusy` | An identical request, or a conflicting STARTDT/STOPDT, is in progress |
+| `ErrPending` | An identical request ended without its answer and still waits for it, so that a later request does not take that answer (`client.WithAbandonTimeout`); always wrapped together with `ErrBusy` |
 | `ErrInHandler` | A request method was called from inside the client's `Handler` or state handler, where its answer cannot be delivered |
 | `ErrInvalidOption` | An option value a client or server cannot be constructed with |
 | `ErrCallbackExited` | An application callback ended its goroutine (`runtime.Goexit`) instead of returning; the connection was closed. Reported by `Session.Err`, the state handler, `Metrics.OnDisconnect` and `Observer.Connection` |
@@ -350,7 +352,9 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 Requests of `iec101/client` return `*telecontrol.NegativeError` for a
 negative confirmation or an "unknown ..." cause, `telecontrol.ErrBusy` for a
 request whose answers could not be told apart from a pending identical one,
-an error wrapping `telecontrol.ErrResultLimit` for an interrogation whose
+an error wrapping both `telecontrol.ErrBusy` and `telecontrol.ErrPending`
+while such a request ended without its answer and still waits for it
+(`Config.AbandonTimeout`), an error wrapping `telecontrol.ErrResultLimit` for an interrogation whose
 answer has more ASDUs than `Config.MaxResult` (with the ASDUs so far), and wrap `context.DeadlineExceeded` when no answer arrives within
 `Config.RequestTimeout`. A request ends at its deadline also while the link
 layer is still repeating its user data; the exchange itself runs to its

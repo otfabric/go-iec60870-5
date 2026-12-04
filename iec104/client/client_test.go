@@ -413,7 +413,7 @@ func TestUnknownTypeIsMirrored(t *testing.T) {
 
 func TestPendingRequests(t *testing.T) {
 	st := newStation(t)
-	c := dial(t, st.addr)
+	c := dial(t, st.addr, client.WithAbandonTimeout(300*time.Millisecond))
 	ctx := context.Background()
 
 	// The same request cannot be pending twice: its answers would be ambiguous.
@@ -436,7 +436,14 @@ func TestPendingRequests(t *testing.T) {
 	if err := c.Command(short, stationCA, asdu.SingleCommand{IOA: ioaSilent}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("unanswered command: %v, want deadline exceeded", err)
 	}
-	// The slot is free again after the timeout.
+	// The unanswered command waits for its confirmation, which must not
+	// be taken for an identical one's, until the abandon timeout; then the
+	// slot is free again.
+	if err := c.Command(ctx, stationCA, asdu.SingleCommand{IOA: ioaSilent}); !errors.Is(err, iec104.ErrBusy) ||
+		!errors.Is(err, iec104.ErrPending) {
+		t.Errorf("command while an identical one waits for its answer: %v, want ErrBusy and ErrPending", err)
+	}
+	testutil.Eventually(t, "the unanswered command released", func() bool { return c.StaleTimeouts() == 1 })
 	go func() { errc <- c.Command(ctx, stationCA, asdu.SingleCommand{IOA: ioaSilent}) }()
 	testutil.Eventually(t, "second silent command", func() bool { return len(st.recorded()) == 4 })
 	_ = c.Close()
