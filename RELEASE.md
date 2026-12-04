@@ -1,5 +1,136 @@
 # Release notes
 
+## v0.19.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.18.0
+
+A minor release of how the stations complete a close: no goroutine of the
+library waits for another one any more, so a `Close` from a callback or a
+`Shutdown` that stops waiting leaves only the goroutines still inside the
+application's callbacks, and the one that returns last completes the
+close. The IEC 104 client's start handler runs one call at a time.
+gorelease against v0.18.0 reports five compatible additions and no
+incompatible change; behaviours change as listed under Breaking. See [docs/upgrading.md](docs/upgrading.md).
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+closes IEC104-6 (C11: after `Close` or `Shutdown` returns with a callback
+held, only that callback's goroutine is left, and none after it returns)
+and bounds IEC104-16(c) (C6: start handlers that ignore their context no
+longer accumulate across reconnects). TESTING.md has the callback matrix
+C1 to C12 for every type, C8 included.
+
+### Breaking
+
+Behaviour only; no exported identifier changes or is removed. See
+[docs/upgrading.md](docs/upgrading.md).
+
+- **IEC 104 client: one start handler call at a time.** The call for a
+  connection established while the call for an earlier one is still
+  running waits for it and then runs on the same goroutine; a newer
+  connection's call replaces an older waiting one, and a waiting call
+  whose connection has ended by then does not run. Such calls are logged
+  at Warn and counted by `Client.StartHandlerSkipped`. Before, every
+  reconnect started a call of its own, so a start handler that did not
+  return when its context ended left one goroutine per reconnect. Who
+  notices: a start handler that ignores its context (its calls for later
+  connections are delayed or skipped), or one that relied on running
+  concurrently with the call for an earlier connection. A start handler
+  that returns when its context ends is called for every connection, in
+  order, as before. Consumers: iec60870ctl (`iec104ctl monitor`, pinned at
+  v0.12.1) passes the context to `Interrogate`, which returns when it ends:
+  unaffected.
+- **Where the close completes.** StateClosed (serial stations) and
+  "disconnected" (IEC 104 client) after a `Close` from a callback or a
+  `Shutdown` whose context ended are now told on the goroutine of the
+  callback that returns last, or on the caller of `Close` when no callback
+  is running, instead of on a goroutine the library started to wait. The
+  calls stay one at a time and in order, StateClosed last; a `Close` or
+  `Shutdown` from that call returns at once. In the IEC 104 server and
+  client, `OnClose` of a connection that is closed with nothing left to
+  deliver runs on the goroutine that closes it.
+- **IEC 104 server: `Close` from the accept filter (`WithAccept`), the TLS
+  handshake callbacks or `Observer.Connection` for a rejection returns at
+  once.** Before, it waited for the server's other callbacks, like a
+  `Close` from outside; it now behaves as a `Close` from any other
+  callback of the server.
+- **Waits for a state notification end with the close.** A request of the
+  iec102 client waits for `OnState` to be told the change it made only
+  until its context ends or the client is closed (before: until `OnState`
+  returned). `Connect`, `StartDT`, `StopDT` and `Switchover` of the IEC 104
+  client stop waiting for a notification that another goroutine delivers
+  when the client is closed, and `Connect` that finds the client closed no
+  longer waits for the connection's callbacks.
+
+### Added
+
+- `link.Config.OnStopped func()`: called once, on the last of the
+  station's goroutines, when the station has stopped.
+- `Shutdown() error` on `link.Primary`, `link.Secondary` and
+  `link.Balanced`: stops the station as `Close` does without waiting for
+  its goroutines.
+- `iec104/client.Client.StartHandlerSkipped() uint64`: the calls of the
+  start handler that did not run because the call for an earlier
+  connection had not returned.
+
+### Fixed
+
+- `Close` from a callback and `Shutdown` whose context ended no longer
+  leave a goroutine of the library waiting for the callbacks: one per
+  station, plus a closer and a watcher per connection in the IEC 104
+  server, a closer in the IEC 104 client and group, and the closer of
+  `Shutdown` (`internal/lifecycle.Tail`).
+- iec102 client: a request no longer waits for an `OnState` that does not
+  return past its context or the close.
+
+### Tests
+
+Each C11 and C6 test fails at v0.18.0 (run with the v0.18.0 code): there
+the close leaves one to four library goroutines, and ten reconnects leave
+ten start handler calls running.
+
+- C11: `TestC11ServerLeavesOnlyTheHeldCallback` and
+  `TestC11ClientLeavesOnlyTheHeldCallback` in `iec101/e2e` (both modes),
+  `iec102/e2e`, `iec103/e2e` and `iec104/e2e`;
+  `iec104/e2e.TestC11ClientLeavesOnlyTheHeldStateHandler`,
+  `TestC11GroupLeavesOnlyTheHeldSwitchHandler`. Each holds a callback that
+  the close does not call, closes with `Shutdown` and an ended context,
+  with `Close` from the held callback, and (IEC 104 server and group) with
+  `Close` from another callback, and checks in a `testing/synctest` bubble
+  with `leakcheck.Abandoned` that exactly the held callback's goroutine is
+  left, and none after its release.
+- C6: `iec104/client.TestC6StartHandlerCallsAreBoundedAcrossReconnects`,
+  `TestC6StartHandlerThatReturnsIsCalledForEveryConnection`.
+- C8: `iec104/e2e.TestC8ClientStateHandlerHeldDuringStart`,
+  `TestC8GroupSwitchHandlerHeld`, `TestC8ServerObserverHeldWhenAConnectionOpens`,
+  `sec.TestC8OnEventThatBlocksLeavesTheStateReadable`,
+  `TestC8ClientOnStateHeldWhenTheLinkComesUp` in `iec101/e2e`, `iec102/e2e`
+  and `iec103/e2e`.
+- C3: `TestC3CallbacksCallTheOtherStation` in `iec101/e2e`, `iec102/e2e`,
+  `iec103/e2e` and `iec104/e2e`.
+- The new close paths: `link.TestShutdownAndOnStopped` (each kind;
+  `Close` and `Shutdown` from `OnStopped`), `TestLinkOnStoppedOfBothStations`
+  in `iec101/e2e`, `iec102/e2e` and `iec103/e2e`,
+  `iec104/server.TestCloseReturnsTheListenersError`, `TestWhenEndedRunsOnce`,
+  `iec104/client.TestCloseFinishesBehindAnotherNotifier`,
+  `TestCloseFailsARequestLeftWithoutALink`, `TestGoBoundAfterClose`,
+  `iec104/internal/link.TestDispatcherGoexitWithTheEndQueued`;
+  `internal/lifecycle.TestTailLastReleaseFinishes`, `TestTailGo`,
+  `TestCloser`, `TestCloserBeginFinishesInline`;
+  `internal/callback.TestInside`.
+
+### Documentation
+
+- ARCHITECTURE.md and docs/iec104/ARCHITECTURE.md: how the close
+  completes, and a table of every callback (goroutine, overlap, context,
+  capacity, what `Close` waits for and `Shutdown` abandons, reconnects).
+- TESTING.md: the callback matrix C1 to C12 for every type, with n/a and
+  its reason where a row does not apply.
+- API.md (link `Shutdown`, `OnStopped`), docs/iec104/API.md
+  (`WithStartHandler`, `StartHandlerSkipped`), docs/upgrading.md, docs/api.
+
+---
+
 ## v0.18.0
 
 **Date:** 2026-12-04

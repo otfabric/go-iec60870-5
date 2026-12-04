@@ -380,11 +380,14 @@ func WithRetry(r Retry) Option {
 // client is closed. [Client.Close] waits for f to return, except when f
 // itself calls it.
 //
-// The call for a new connection does not wait for the call for the
-// previous one: when f does not return once its ctx is cancelled, calls
-// for successive connections run at the same time, one more for each
-// reconnect. f must return when ctx ends; the client does not limit how
-// many calls are left running. [Client.Shutdown] counts the ones still
+// One call runs at a time. The call for a connection established while
+// the call for an earlier one is still running waits for it to return,
+// and then runs on the same goroutine; a newer connection's call replaces
+// a waiting one, and a waiting call whose connection has ended by then
+// does not run. f should return when ctx ends: one that does not holds
+// back the calls for later connections, but never more than one call is
+// left running. Each call that did not run is logged at Warn and counted by
+// [Client.StartHandlerSkipped]. [Client.Shutdown] counts the call still
 // running when its context ends.
 func WithStartHandler(f func(ctx context.Context, c *Client)) Option {
 	return func(o *options) { o.onStart = f }

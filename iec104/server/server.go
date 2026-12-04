@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/tlscert"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
@@ -85,12 +86,12 @@ type Server struct {
 	// most).
 	refusedPending, refusedAddress, refusedSessions int
 	reporting                                       bool
-	// watching holds the goroutines of the certificate policy
-	// (WithTLSCertPolicy), which Close waits for, unless it is called on
-	// one of them; one is added only under mu while the server is not
-	// closed.
-	watching map[uint64]struct{}
-	watches  sync.WaitGroup
+	// own holds the goroutines of the server that call application code
+	// outside a session's link: the admission goroutines (accept filter,
+	// tls.Config callbacks), the reports of refused connections (the
+	// observer) and the certificate policy's (WithTLSCertPolicy). Close
+	// called on one of them does not wait for the close to complete.
+	own map[uint64]int
 
 	groups []*group
 	// weakTLS is set when the tls.Config of WithTLS verifies no client
@@ -101,19 +102,15 @@ type Server struct {
 	weakTLS     bool
 	enqueueWarn sync.Once
 	done        chan struct{} // closed by Close
-	// pumps counts the goroutines of the event queues, which Close waits
-	// for; one is added only under mu while the server is not closed.
-	pumps sync.WaitGroup
 
-	// closing is what Close took over: written under mu by the first
-	// Close, and err by the goroutine that finishes it, before it closes
-	// done.
-	closing struct {
-		listeners []net.Listener
-		sessions  []*Session
-		err       error
-		done      chan struct{} // closed when Close has finished everything
-	}
+	// tail completes the close when the last of the server's goroutines
+	// has ended: each Serve, each admission goroutine, the report of
+	// refused connections, each session (until its link's goroutines have
+	// ended), each event queue's pump and each certificate policy's watch.
+	// A goroutine is added only while the server is not closed, or by one
+	// that is itself counted. No goroutine waits for another.
+	tail   *lifecycle.Tail
+	closer lifecycle.Closer
 }
 
 // New returns a server that passes received ASDUs to h. A nil h rejects
@@ -156,10 +153,11 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		live:      make(map[*Session]struct{}),
 		admitting: make(map[net.Conn]netip.Prefix),
 		pendingBy: make(map[netip.Prefix]int),
-		watching:  make(map[uint64]struct{}),
+		own:       make(map[uint64]int),
 		done:      make(chan struct{}),
 	}
-	srv.closing.done = make(chan struct{})
+	srv.tail = lifecycle.NewTail(func() {})
+	srv.closer = lifecycle.Closer{Tail: srv.tail, Stop: srv.stop, Inside: srv.inCallback, FinishInline: true}
 	groups, err := newGroups(srv, o.groups, o.queueSize)
 	if err != nil {
 		return nil, err
@@ -225,13 +223,14 @@ func (s *Server) ListenAndServe(addr string) error {
 // listeners.
 func (s *Server) Serve(ln net.Listener) error {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || !s.tail.Hold() {
 		s.mu.Unlock()
 		_ = ln.Close()
 		return ErrServerClosed
 	}
 	s.listeners[ln] = struct{}{}
 	s.mu.Unlock()
+	defer s.tail.Release()
 	defer func() {
 		s.mu.Lock()
 		delete(s.listeners, ln)
@@ -265,6 +264,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		delay = 0
 		if s.admit(conn) {
+			s.tail.Hold() // Serve holds the tail: it succeeds
 			go s.accept(conn)
 		}
 	}
@@ -299,6 +299,7 @@ func (s *Server) admit(conn net.Conn) bool {
 	}
 	if full && !s.reporting {
 		s.reporting = true
+		s.tail.Hold() // Serve holds the tail: it succeeds
 		go s.reportRefused()
 	}
 	s.mu.Unlock()
@@ -336,6 +337,9 @@ var errAddressLimit = errors.New("address admission limit reached")
 // bound, one event per reason for as many as there were since the last
 // report, until there are no more.
 func (s *Server) reportRefused() {
+	h := s.tail.Holding() // taken by admit; let go of around the observer
+	defer h.Release()
+	defer s.enter()()
 	for {
 		s.mu.Lock()
 		pending, address, sessions := s.refusedPending, s.refusedAddress, s.refusedSessions
@@ -352,21 +356,23 @@ func (s *Server) reportRefused() {
 				errAdmissionLimit, pending, admitting, s.opts.maxPending)
 			s.log.Warn("connections rejected", "reason", "admission limit reached", "count", pending,
 				"limit", s.opts.maxPending)
-			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAdmissionLimit, Err: err})
+			h.Outside(func() {
+				s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAdmissionLimit, Err: err})
+			})
 		}
 		if address > 0 {
 			err := fmt.Errorf("%w: %d connections closed (limit %d per address)",
 				errAddressLimit, address, s.opts.maxPerAddr)
 			s.log.Warn("connections rejected", "reason", "address admission limit reached", "count", address,
 				"limit", s.opts.maxPerAddr)
-			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAddressLimit, Err: err})
+			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAddressLimit, Err: err}) })
 		}
 		if sessions > 0 {
 			err := fmt.Errorf("%w: %d connections closed (%d sessions, %d pending; limit %d)",
 				errSessionLimit, sessions, open, admitting, s.opts.maxSessions)
 			s.log.Warn("connections rejected", "reason", "session limit reached", "count", sessions,
 				"limit", s.opts.maxSessions)
-			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectSessionLimit, Err: err})
+			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectSessionLimit, Err: err}) })
 		}
 	}
 }
@@ -380,6 +386,13 @@ func (s *Server) admitted(conn net.Conn) {
 }
 
 func (s *Server) accept(conn net.Conn) {
+	// Serve took the hold of this goroutine on the tail. It lets go of it
+	// while it runs application code (the accept filter, the TLS
+	// handshake with the callbacks of the tls.Config and the certificate
+	// policy, the observer), which Close does not wait for.
+	h := s.tail.Holding()
+	defer h.Release()
+	defer s.enter()()
 	// The count of Serve is released when this goroutine ends, whatever
 	// the application code on it does (including runtime.Goexit), and not
 	// before: Close closes the connection but does not release it.
@@ -394,21 +407,23 @@ func (s *Server) accept(conn net.Conn) {
 	defer func() {
 		if !handed {
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "callback ended its goroutine")
-			s.reject(conn, grp, RejectCallback, iec104.ErrCallbackExited)
+			h.Outside(func() { s.reject(conn, grp, RejectCallback, iec104.ErrCallbackExited) })
 		}
 	}()
 	if f := s.opts.accept; f != nil {
 		ok := false
-		if err := s.running.Call(s.log, "accept filter", func() { ok = f(remote) }); err != nil {
+		var err error
+		h.Outside(func() { err = s.running.Call(s.log, "accept filter", func() { ok = f(remote) }) })
+		if err != nil {
 			handed = true
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "accept filter did not return normally")
-			s.reject(conn, nil, RejectCallback, err)
+			h.Outside(func() { s.reject(conn, nil, RejectCallback, err) })
 			return
 		}
 		if !ok {
 			handed = true
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "not accepted")
-			s.reject(conn, nil, RejectNotAccepted, nil)
+			h.Outside(func() { s.reject(conn, nil, RejectNotAccepted, nil) })
 			return
 		}
 	}
@@ -421,7 +436,7 @@ func (s *Server) accept(conn net.Conn) {
 	if grp == nil {
 		handed = true
 		s.log.Warn("connection rejected", "remote", remote.String(), "reason", "no redundancy group allows the client")
-		s.reject(conn, nil, RejectNoGroup, nil)
+		h.Outside(func() { s.reject(conn, nil, RejectNoGroup, nil) })
 		return
 	}
 	if s.opts.tls != nil {
@@ -431,21 +446,23 @@ func (s *Server) accept(conn net.Conn) {
 			conn = tls.Server(conn, s.opts.tls)
 		}
 	}
-	if err := s.handshake(conn); err != nil {
+	var err error
+	h.Outside(func() { err = s.handshake(conn) })
+	if err != nil {
 		handed = true
 		switch {
 		case errors.Is(err, errTLSCallback):
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "tls.Config callback did not return normally")
-			s.reject(conn, grp, RejectCallback, err)
+			h.Outside(func() { s.reject(conn, grp, RejectCallback, err) })
 		case errors.Is(err, ErrServerClosed):
 			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
-			s.reject(conn, grp, RejectServerClosed, err)
+			h.Outside(func() { s.reject(conn, grp, RejectServerClosed, err) })
 		case errors.Is(err, iec104.ErrTLSCertificateRefused):
 			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
-			s.reject(conn, grp, RejectTLSCertificate, err)
+			h.Outside(func() { s.reject(conn, grp, RejectTLSCertificate, err) })
 		default:
 			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
-			s.reject(conn, grp, RejectTLSHandshake, err)
+			h.Outside(func() { s.reject(conn, grp, RejectTLSHandshake, err) })
 		}
 		return
 	}
@@ -453,31 +470,52 @@ func (s *Server) accept(conn net.Conn) {
 	if s.closed {
 		s.mu.Unlock()
 		handed = true
-		s.reject(conn, grp, RejectServerClosed, ErrServerClosed)
+		h.Outside(func() { s.reject(conn, grp, RejectServerClosed, ErrServerClosed) })
 		return
 	}
 	// The session limit needs no check here: admit counted this
 	// connection within it, and it moves from admitting to sessions.
+	// The session holds the tail until its link's goroutines have ended
+	// (sessionEnded); this goroutine holds it, so Hold succeeds.
+	s.tail.Hold()
 	sess := newSession(s, conn, grp)
 	s.unadmitLocked(raw)
 	s.sessions[sess] = struct{}{}
 	s.live[sess] = struct{}{}
-	watch := s.opts.tlsPolicy != nil
-	if watch {
-		s.watches.Add(1)
-	}
 	s.mu.Unlock()
 	handed = true
 	sess.start()
-	if watch {
-		go s.watchTLS(sess)
+	if s.opts.tlsPolicy != nil {
+		s.tail.Go(func() { s.watchTLS(sess) })
 	}
-	go func() {
-		<-sess.link.Dispatched()
+}
+
+// sessionEnded is the link's OnEnded: every goroutine of the session has
+// ended, its last callback included. What waits for the end of the session
+// (the FileServer) is told, and its hold on the tail released.
+func (s *Server) sessionEnded(sess *Session) {
+	s.mu.Lock()
+	delete(s.live, sess)
+	delete(s.sessions, sess)
+	s.mu.Unlock()
+	sess.runEnded()
+	s.tail.Release()
+}
+
+// enter records the caller as one of the server's own goroutines (see
+// own) and returns the function that forgets it.
+func (s *Server) enter() func() {
+	id := callback.Goroutine()
+	s.mu.Lock()
+	s.own[id]++
+	s.mu.Unlock()
+	return func() {
 		s.mu.Lock()
-		delete(s.live, sess)
+		if s.own[id]--; s.own[id] == 0 {
+			delete(s.own, id)
+		}
 		s.mu.Unlock()
-	}()
+	}
 }
 
 // errSessionLimit is why a connection beyond [WithMaxSessions] is closed.
@@ -534,18 +572,9 @@ func (s *Server) tlsWatch(id uint64, remote net.Addr) *tlscert.Watch {
 }
 
 // watchTLS watches the certificate of the session until the session ends:
-// a refusal of the policy ends it. Accept has counted it in watches.
+// a refusal of the policy ends it. It holds the tail.
 func (s *Server) watchTLS(sess *Session) {
-	defer s.watches.Done()
-	id := callback.Goroutine()
-	s.mu.Lock()
-	s.watching[id] = struct{}{}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.watching, id)
-		s.mu.Unlock()
-	}()
+	defer s.enter()()
 	s.tlsWatch(sess.id, sess.conn.RemoteAddr()).Run(sess.ctx, tlscert.State(sess.conn), sess.link.Abort)
 }
 
@@ -555,16 +584,16 @@ func (s *Server) remove(sess *Session) {
 	s.mu.Unlock()
 }
 
-// startPump counts the goroutine of an event queue for Close, and reports
-// false once the server is closed: the queue then has nothing to send to.
-func (s *Server) startPump() bool {
+// startPump starts f, the goroutine of an event queue, holding the tail,
+// and reports false once the server is closed: the queue then has nothing
+// to send to.
+func (s *Server) startPump(f func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return false
 	}
-	s.pumps.Add(1)
-	return true
+	return s.tail.Go(f)
 }
 
 // at marks a named point for tests; see options.failpoint.
@@ -640,86 +669,66 @@ func (s *Server) Broadcast(ctx context.Context, a *asdu.ASDU) (int, error) {
 // the redundancy groups ([Server.Enqueue]) stop sending at Close, and
 // Close waits for the goroutine of each to end. Serve returns
 // [ErrServerClosed]. Close is safe to call more than once and from several
-// goroutines; called from a callback of a session it returns at once and
-// the close completes when the callback has returned.
-func (s *Server) Close() error {
-	sessions := s.beginClose()
-	if s.inCallback(sessions) {
-		return nil
-	}
-	<-s.closing.done
-	return s.closing.err
-}
+// goroutines; called from a callback of the server it returns at once,
+// and the close completes on the server's goroutine that ends last, when
+// the callback has returned. No goroutine is started to wait for it.
+func (s *Server) Close() error { return s.closer.Close() }
 
-// beginClose stops the server without waiting: it closes the listeners
-// and the sessions on a goroutine that closes s.closing.done when they
-// have ended. It returns the sessions that close waits for.
-func (s *Server) beginClose() []*Session {
+// stop stops the server without waiting, for the first close: it closes
+// the listeners, the connections still in admission (their goroutines
+// may be in the accept filter or a tls.Config callback, and stay counted
+// until they end) and every session. It returns the error of closing the
+// listeners.
+func (s *Server) stop() error {
 	s.mu.Lock()
-	first := !s.closed
-	if first {
-		s.closed = true
-		close(s.done)
-		for ln := range s.listeners {
-			s.closing.listeners = append(s.closing.listeners, ln)
-		}
-		// Also the sessions that have ended or were closed while one of
-		// their callbacks is still running.
-		for sess := range s.live {
-			s.closing.sessions = append(s.closing.sessions, sess)
-		}
-		// The connections still in admission: their goroutines may be in
-		// the accept filter or a tls.Config callback, which Close does
-		// not wait for; they stay counted until they end.
-		for conn := range s.admitting {
-			_ = conn.Close()
-		}
+	s.closed = true
+	close(s.done)
+	listeners := make([]net.Listener, 0, len(s.listeners))
+	for ln := range s.listeners {
+		listeners = append(listeners, ln)
 	}
-	sessions := s.closing.sessions
+	// Also the sessions that have ended or were closed while one of their
+	// callbacks is still running.
+	sessions := make([]*Session, 0, len(s.live))
+	for sess := range s.live {
+		sessions = append(sessions, sess)
+	}
+	for conn := range s.admitting {
+		_ = conn.Close()
+	}
 	s.mu.Unlock()
-
-	if first {
-		go func() {
-			for _, ln := range s.closing.listeners {
-				if cerr := ln.Close(); cerr != nil && s.closing.err == nil {
-					s.closing.err = cerr
-				}
-			}
-			// Every session at once, then wait for each: a Handler that is
-			// slow to return does not keep the others open.
-			for _, sess := range sessions {
-				sess.link.Shutdown()
-			}
-			for _, sess := range sessions {
-				<-sess.link.Dispatched()
-				s.remove(sess)
-			}
-			// The event queues: their sessions are gone, so a send in
-			// progress has ended.
-			s.pumps.Wait()
-			// The certificate policy's goroutines: their sessions have
-			// ended, and with them their contexts.
-			s.watches.Wait()
-			close(s.closing.done)
-		}()
+	var err error
+	for _, ln := range listeners {
+		if cerr := ln.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
 	}
-	return sessions
+	// Every session at once: a Handler that is slow to return does not
+	// keep the others open.
+	for _, sess := range sessions {
+		sess.link.Shutdown()
+	}
+	return err
 }
 
-// inCallback reports whether the caller is a callback of one of sessions
-// or of the certificate policy's, which Close cannot wait for: the close
-// completes behind it. Every other caller, also a second one while the
-// first still waits, returns when no handler is running any more.
-func (s *Server) inCallback(sessions []*Session) bool {
-	for _, sess := range sessions {
+// inCallback reports whether the caller is a callback of the server,
+// which Close cannot wait for: one of a session (on its link's
+// goroutines), or one of the server's own goroutines. The close completes
+// behind it. Every other caller, also a second one while the first still
+// waits, returns when no handler is running any more.
+func (s *Server) inCallback() bool {
+	id := callback.Goroutine()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.own[id] > 0 {
+		return true
+	}
+	for sess := range s.live {
 		if sess.link.InCallback() {
 			return true
 		}
 	}
-	s.mu.Lock()
-	_, watching := s.watching[callback.Goroutine()]
-	s.mu.Unlock()
-	return watching
+	return false
 }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
@@ -731,6 +740,5 @@ func (s *Server) inCallback(sessions []*Session) bool {
 // as Close would and completes when those callbacks have returned. Called
 // from a callback it returns at once, as Close does.
 func (s *Server) Shutdown(ctx context.Context) error {
-	sessions := s.beginClose()
-	return s.running.Shutdown(ctx, s.log, callback.Stop{Inside: s.inCallback(sessions), Close: s.Close})
+	return s.running.Shutdown(ctx, s.log, s.closer.Shutdown(s.Close))
 }

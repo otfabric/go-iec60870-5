@@ -53,6 +53,7 @@ import (
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/iec102"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -158,10 +159,14 @@ type Client struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
-
-	closeOnce sync.Once
-	closeErr  error
+	// tail completes the close once deliver, the notifier and the link
+	// have ended. Their close comes in two steps: once deliver and the
+	// link (until its OnStopped) have ended, stopped queues StateClosed
+	// for the notifier and releases its hold on tail; the notifier ends
+	// when it has told it.
+	tail    *lifecycle.Tail
+	stopped *lifecycle.Tail
+	closer  lifecycle.Closer
 
 	// notes are the state changes OnState has not been told yet, in the
 	// order of the changes (under mu); slotTold is closed when the last
@@ -217,30 +222,44 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		cfg.MaxResult = 0 // no bound
 	}
 	running := new(callback.Running)
+	c := &Client{
+		running:  running,
+		cfg:      cfg,
+		log:      logx.New(cfg.Logger, "iec102.client", "link", cfg.LinkAddr),
+		sem:      make(chan struct{}, 1),
+		handled:  make(chan *iec102.ASDU, 64),
+		wake:     make(chan struct{}, 1),
+		notified: make(chan struct{}),
+	}
+	c.tail = lifecycle.NewTail(func() {})
+	c.stopped = lifecycle.NewTail(func() {
+		c.setState(iec102.StateClosed, nil) // the notifier tells it last
+		c.tail.Release()
+	})
+	c.closer = lifecycle.Closer{Tail: c.tail, Stop: c.stopParts, Inside: c.own}
 	lc := cfg.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
 	lc.OnFrame = callback.Counted(running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(running, lc.OnDiscard)
+	user := callback.CountedFunc(running, lc.OnStopped)
+	lc.OnStopped = func() {
+		defer c.stopped.Release()
+		if user != nil {
+			user()
+		}
+	}
 	pri, err := link.NewPrimary(rw, lc)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", iec102.ErrInvalidConfig, err)
 	}
-	c := &Client{
-		running:  running,
-		cfg:      cfg,
-		log:      logx.New(cfg.Logger, "iec102.client", "link", cfg.LinkAddr),
-		pri:      pri,
-		sem:      make(chan struct{}, 1),
-		handled:  make(chan *iec102.ASDU, 64),
-		wake:     make(chan struct{}, 1),
-		notified: make(chan struct{}),
-	}
+	c.pri = pri
 	c.ctx, c.cancel = context.WithCancel(context.Background())
-	c.wg.Add(1)
-	go c.deliver()
-	go c.notify()
+	c.tail.Hold()    // stopped's, released when it completes
+	c.stopped.Hold() // the link's, released when it has stopped
+	c.stopped.Go(c.deliver)
+	c.tail.Go(c.notify)
 	return c, nil
 }
 
@@ -283,17 +302,12 @@ func (c *Client) Err() error {
 // and from several goroutines: the first call closes the transport and
 // returns its error; later calls return nil.
 //
-// Called from the Handler or OnState, Close cannot wait for the goroutine
-// it runs on: it stops the client and returns nil at once, and the close
-// completes, StateClosed reported included, when that callback has
-// returned.
-func (c *Client) Close() error {
-	if id := callback.Goroutine(); id == c.handlerID.Load() || id == c.notifierID.Load() {
-		c.closeAsync()
-		return nil
-	}
-	return c.close()
-}
+// Called from a callback (the Handler, OnState, the link's OnFrame,
+// OnDiscard and OnStopped), Close cannot wait for that callback: it stops
+// the client and returns nil at once, and the close completes, StateClosed
+// reported included, on the client's goroutine that ends last, when the
+// callback has returned. No goroutine is started to wait for it.
+func (c *Client) Close() error { return c.closer.Close() }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
@@ -303,14 +317,27 @@ func (c *Client) Close() error {
 // close goes on as Close would and completes when those callbacks have
 // returned. Called from a callback it returns at once, as Close does.
 func (c *Client) Shutdown(ctx context.Context) error {
-	id := callback.Goroutine()
-	inside := id == c.handlerID.Load() || id == c.notifierID.Load()
-	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: inside, Begin: c.cancel, Close: c.Close})
+	return c.running.Shutdown(ctx, c.log, c.closer.Shutdown(c.Close))
 }
 
-func (c *Client) closeAsync() {
+// own reports whether the caller runs on deliver or the notifier, in a
+// callback of the link, or the end of the close.
+func (c *Client) own() bool {
+	id := callback.Goroutine()
+	return id == c.handlerID.Load() || id == c.notifierID.Load() || c.running.Inside() || c.tail.Finishing() || c.stopped.Finishing()
+}
+
+// stopParts stops the client's parts without waiting for them, for the
+// first close: deliver ends with ctx, the link with its Shutdown, and the
+// notifier once deliver and the link have ended and it has told
+// StateClosed.
+func (c *Client) stopParts() error {
+	c.stopped.Hold()
+	c.stopped.Close()
 	c.cancel()
-	go func() { _ = c.close() }()
+	err := c.pri.Shutdown()
+	c.stopped.Release()
+	return err
 }
 
 // stop ends the client after a callback did not return normally: Err
@@ -321,26 +348,7 @@ func (c *Client) stop(err error) {
 		c.failed = fmt.Errorf("%w: %w", iec102.ErrClosed, err)
 	}
 	c.failMu.Unlock()
-	c.closeAsync()
-}
-
-func (c *Client) close() error {
-	first := false
-	c.closeOnce.Do(func() {
-		first = true
-		c.cancel()
-		c.closeErr = c.pri.Close()
-		c.wg.Wait()
-	})
-	if !first {
-		return nil
-	}
-	// StateClosed is the last change: the notifier tells it after every
-	// earlier one and ends. close never runs on the notifier (Close from
-	// OnState completes the close on a new goroutine).
-	c.setState(iec102.StateClosed, nil)
-	<-c.notified
-	return c.closeErr
+	c.closer.Begin()
 }
 
 // setState records a change of the link state and queues it for OnState.
@@ -416,7 +424,6 @@ func (c *Client) notifyLoop() {
 }
 
 func (c *Client) deliver() {
-	defer c.wg.Done()
 	c.guarded("handler", c.deliverLoop)
 }
 
@@ -441,8 +448,10 @@ func (c *Client) deliverLoop() {
 // acquire takes the request slot and bounds ctx by RequestTimeout. The
 // function it returns gives the slot up and then waits until OnState has
 // been told the changes the request made, unless the request runs on the
-// notifier itself (it was made from OnState).
+// notifier itself (it was made from OnState), ctx ends or the client is
+// closed: a call does not wait for an OnState that does not return.
 func (c *Client) acquire(ctx context.Context) (context.Context, func(), error) {
+	caller := ctx
 	if c.State() == iec102.StateClosed {
 		return nil, nil, iec102.ErrClosed
 	}
@@ -472,6 +481,8 @@ func (c *Client) acquire(ctx context.Context) (context.Context, func(), error) {
 			select {
 			case <-told:
 			case <-c.notified:
+			case <-c.ctx.Done():
+			case <-caller.Done():
 			}
 		}
 	}, nil

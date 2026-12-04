@@ -3,6 +3,31 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.19.0
+
+All stations.
+
+- **IEC 104 client: the start handler runs one call at a time.** Return
+  when its context ends: the call for a newer connection waits for the
+  running one, and a waiting call whose connection has ended meanwhile
+  does not run (logged at Warn, counted by `Client.StartHandlerSkipped`).
+  A start handler that returns when its context ends is called for every
+  connection, as before; one that relied on overlapping with the call for
+  an earlier connection does its work on a goroutine of its own.
+- **The end of a close runs on the goroutine of the last callback.** After
+  a `Close` from a callback, or a `Shutdown` whose context ended,
+  StateClosed (serial stations) and "disconnected" (IEC 104 client) are
+  told on the goroutine of the callback that returns last. Do not rely on
+  them arriving on a goroutine of their own; they still come one at a
+  time and last.
+- **IEC 104 server: `Close` from the accept filter, a TLS handshake
+  callback or `Observer.Connection` returns at once**, as from any other
+  callback; call `Close` from another goroutine to wait.
+- **Waits for a state notification end with the close.** An iec102 client
+  request, and the IEC 104 client's `Connect`, `StartDT`, `StopDT` and
+  `Switchover`, return once the client is closed even if the state
+  handler is still running on another goroutine.
+
 ## v0.17.0
 
 IEC 104.

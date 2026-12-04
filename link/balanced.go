@@ -92,6 +92,14 @@ func NewBalanced(rw io.ReadWriter, cfg Config, bc BalancedConfig, h BalancedHand
 // station is stopped, and that goroutine ends when the call has returned.
 func (b *Balanced) Close() error { return b.p.close() }
 
+// Shutdown stops the station as Close does, but waits for nothing: it
+// returns the error of the transport's Close (from the first Close or
+// Shutdown only, nil after), and the goroutines of the station end on
+// their own, the last one calling Config.OnStopped. One that runs a
+// callback ends when the callback has returned. Shutdown is safe to call
+// more than once and from several goroutines, also from a callback.
+func (b *Balanced) Shutdown() error { return b.p.stop() }
+
 // Done is closed when the station stops (see [Primary.Done]).
 func (b *Balanced) Done() <-chan struct{} { return b.p.readDone }
 

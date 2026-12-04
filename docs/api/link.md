@@ -202,6 +202,14 @@ Send sends user data with confirmation. When the peer's last response had DFC se
 
 The frame refers to data without copying it: data must not be modified after the call, since a frame queued before ctx ended is still sent. When ctx ends during the exchange the frame count bit of the message is spent although no confirmation came: if the message did not reach the peer, the peer takes the next message with the same user data for a repetition of the last one it accepted and does not deliver it. Run an exchange that must not lose its message under a context that outlives it, as the iec101 client does.
 
+#### func (Balanced) Shutdown
+
+```go
+func (b *Balanced) Shutdown() error
+```
+
+Shutdown stops the station as Close does, but waits for nothing: it returns the error of the transport's Close (from the first Close or Shutdown only, nil after), and the goroutines of the station end on their own, the last one calling Config.OnStopped. One that runs a callback ends when the callback has returned. Shutdown is safe to call more than once and from several goroutines, also from a callback.
+
 #### func (Balanced) Test
 
 ```go
@@ -325,6 +333,16 @@ type Config struct {
 	// is the decoder's buffer, valid only during the call: copy what is
 	// kept.
 	OnDiscard func(b []byte, err error)
+
+	// OnStopped, when set, is called once when the station has stopped
+	// (Close, Shutdown, a transport error, a callback that did not return
+	// normally) and its goroutines will call nothing more: on the one of
+	// them that ends last, or on the caller of Close or Shutdown when none
+	// is left that Close would wait for. A goroutine that a Close of a
+	// transport that is not an io.Closer does not wait for (one blocked in
+	// Read or Write, or inside OnFrame on the writer) does not hold it
+	// back. It may call Close and Shutdown, which return at once there.
+	OnStopped func()
 
 	// Logger receives the log entries of the station. A callback (OnFrame,
 	// OnDiscard, the station's handler) that does not return normally is
@@ -577,6 +595,14 @@ func (pr *Primary) SendNoReply(addr uint16, data []byte) error
 
 SendNoReply sends user data without reply (function 4), typically to the broadcast address. Nothing is awaited. Empty data fails with ErrNoData.
 
+#### func (Primary) Shutdown
+
+```go
+func (pr *Primary) Shutdown() error
+```
+
+Shutdown stops the station as Close does, but waits for nothing: it returns the error of the transport's Close (from the first Close or Shutdown only, nil after), and the goroutines of the station end on their own, the last one calling Config.OnStopped. One that runs a callback ends when the callback has returned. Shutdown is safe to call more than once and from several goroutines, also from a callback.
+
 ### type Secondary
 
 ```go
@@ -630,6 +656,14 @@ func (s *Secondary) NoReplyDropped() uint64
 ```
 
 NoReplyDropped returns how many messages of user data without reply (function 4, addressed or broadcast) the handler refused since the station started: no answer tells the primary, so they are lost.
+
+#### func (Secondary) Shutdown
+
+```go
+func (s *Secondary) Shutdown() error
+```
+
+Shutdown stops the station as Close does, but waits for nothing: it returns the error of the transport's Close (from the first Close or Shutdown only, nil after), and the goroutines of the station end on their own, the last one calling Config.OnStopped. One that runs a callback ends when the callback has returned. Shutdown is safe to call more than once and from several goroutines, also from a callback.
 
 ### type SecondaryHandler
 

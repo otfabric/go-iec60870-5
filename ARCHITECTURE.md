@@ -182,14 +182,47 @@ into a lost entry and a report through `Errorf`.
 
 Each station counts the application's callbacks in progress (those of its
 Config and the link's OnFrame and OnDiscard; not the logger, and not the
-transport's Read and Write) in an `internal/callback.Running`. `Shutdown(ctx)`
-stops the station as Close does without waiting, runs Close on one
-goroutine of the station's however often it is called, and returns its
-result, or, when `ctx` ends first, an `iec60870.ShutdownError` with that
-count, logged at Warn; that goroutine completes the close when those
-callbacks return. From a callback, including OnState(StateClosed) called
-by that goroutine, `Shutdown` is Close. The IEC 104 client, group and
-server do the same.
+transport's Read and Write) in an `internal/callback.Running`.
+
+The close completes on the last goroutine of the station, so that no
+goroutine of the library waits for another one (`internal/lifecycle.Tail`).
+Each goroutine of the station, and the link as a whole, holds the tail: a
+hold is taken before the goroutine starts and released as its last action;
+the link's is released by `link.Config.OnStopped`, which the link calls on
+the last of its reader and writer. Close marks the tail closing and stops
+the parts without waiting (cancels the context, fails what waits, and
+`Shutdown` of the link, which closes the transport); the release that
+leaves no holder runs the station's finish (StateClosed and what is
+reported at the end) on its own goroutine. Close from outside then waits
+for finish; Close from a callback returns at once, and the callback's
+goroutine, when it returns, may be the one that finishes. `Shutdown(ctx)`
+stops the station the same way and waits for finish only until `ctx`
+ends: it then returns an `iec60870.ShutdownError` with the count, logged
+at Warn, and the only goroutines left are those still inside the
+application's callbacks; the one that returns last completes the close.
+From a callback, including OnState(StateClosed) called by finish,
+`Shutdown` is Close. The IEC 104 client, group and server do the same
+([docs/iec104/ARCHITECTURE.md](docs/iec104/ARCHITECTURE.md#closing)).
+
+### Callbacks
+
+What the stations promise for each point where application code runs
+(otfabric/engineering `standards/concurrency.md`, requirement 9). Every
+callback is counted while it runs, for `Shutdown`; one that does not
+return normally stops the station (an observation only logs). Close and
+`Shutdown` may be called from any of them and return at once there. No
+callback runs under a lock of the station. The serial stations do not
+reconnect: a callback left running belongs to the one station that called
+it, and the station's close completes after it.
+
+| Callback | Goroutine | Overlap | Context, deadline | Capacity | Close waits; `Shutdown` abandons |
+|---|---|---|---|---|---|
+| Handler (servers) | the station's handler goroutine (iec101 unbalanced, iec102, iec103: the goroutine that serves the requests) | one call at a time, in order | none | queue of `QueueSize`; while it is more than half full the link answers with DFC (iec101) | waits for the call in progress; what was acknowledged behind it is reported as dropped |
+| Handler (clients) | a delivery goroutine of its own, behind a queue of 256 | one call at a time, in order | none; requests from it return `ErrInHandler` where they would wait for it | the queue: the balanced reader refuses user data when full (iec101), `HandlerDropped` counts (iec102) | waits for the call in progress; nothing more is delivered |
+| OnState | the handler goroutine or supervisor (changes to up and down), the goroutine that finishes the close (StateClosed); the iec102 client: a notifier goroutine | one at a time, in the order of the changes, StateClosed last | none; a request of the iec102 client waits for it only within its own context and until the close | not queued: the link answers while it runs | StateClosed is told after every other call has returned |
+| OnRequest, Authorizer (servers) | the handler goroutine, before the Handler | one at a time | the Authorizer's context has no deadline and ends with the close; a decision that allows after it refuses | as the Handler | as the Handler |
+| link `OnFrame`, `OnDiscard`, `OnStopped` | the link's reader or writer; `OnStopped` on the last of them | reader and writer may overlap | none | none | waits for a call in progress |
+| Logger | the caller's goroutine | any | none | none | not counted; a call that does not return normally loses its entry |
 
 `iec101/server` holds class 1 and class 2 queues (unbalanced) or a send
 queue (balanced). Control-direction ASDUs are queued to a handler goroutine;

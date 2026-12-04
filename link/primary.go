@@ -79,6 +79,14 @@ func NewPrimary(rw io.ReadWriter, cfg Config) (*Primary, error) {
 // returned.
 func (pr *Primary) Close() error { return pr.p.close() }
 
+// Shutdown stops the station as Close does, but waits for nothing: it
+// returns the error of the transport's Close (from the first Close or
+// Shutdown only, nil after), and the goroutines of the station end on
+// their own, the last one calling Config.OnStopped. One that runs a
+// callback ends when the callback has returned. Shutdown is safe to call
+// more than once and from several goroutines, also from a callback.
+func (pr *Primary) Shutdown() error { return pr.p.stop() }
+
 // Done is closed when the station stops: after Close or a transport
 // failure, or when a callback did not return normally (see Err).
 func (pr *Primary) Done() <-chan struct{} { return pr.p.readDone }

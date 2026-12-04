@@ -110,7 +110,17 @@ type Config struct {
 	OnStopped func(epoch uint64)
 	// OnClose is called exactly once, after every other callback returned.
 	// err is iec104.ErrClosed when the local application closed the link.
+	// It runs on the dispatcher, or, when the owner closed the link while
+	// the dispatcher had nothing left to deliver, on the protocol goroutine
+	// as it terminates, so that the dispatcher does not wait for a hook
+	// that holds the protocol goroutine.
 	OnClose func(err error)
+	// OnDone, when set, is called on the protocol goroutine as the link
+	// terminates (Done is closed), before OnClose. It must not block.
+	OnDone func()
+	// OnEnded, when set, is called once when every goroutine of the link
+	// has ended (after OnClose), on the last of them. It must not block.
+	OnEnded func()
 
 	// Security, when set, applies application-layer security (IEC 62351-5)
 	// to every ASDU: what is sent is protected first, what is received is
@@ -248,9 +258,21 @@ type Link struct {
 	errMu sync.Mutex
 	err   error
 
-	qmu   sync.Mutex
-	queue []event
-	qsig  chan struct{}
+	qmu sync.Mutex
+	// parked is set, under qmu, when the dispatcher ended while closing
+	// with nothing left to deliver: the protocol goroutine then delivers
+	// what it still queues itself. closeAs, when set, is the error OnClose
+	// reports then (the dispatcher ended with runtime.Goexit).
+	parked  bool
+	closeAs error
+	// live counts the goroutines of the link (read, run, dispatch); the
+	// last one to end calls OnEnded.
+	live atomic.Int32
+	// closeReported is set once OnClose has been called.
+	closeReported  atomic.Bool
+	dispatchedOnce sync.Once
+	queue          []event
+	qsig           chan struct{}
 
 	// Owned by the loop goroutine.
 	state       dtState
@@ -291,6 +313,7 @@ func New(conn net.Conn, cfg Config) *Link {
 		wbuf:       make([]byte, 0, apci.MaxFrameLength),
 	}
 	l.idleAt = time.Now().Add(cfg.Params.T3)
+	l.live.Store(3)
 	go l.read()
 	go l.run()
 	go l.dispatch()
@@ -526,6 +549,7 @@ func (l *Link) control(ctx context.Context, fn apci.UFunction) error {
 // --- reader ---
 
 func (l *Link) read() {
+	defer l.exit()
 	br := bufio.NewReaderSize(l.conn, 4*apci.MaxFrameLength)
 	for {
 		f, err := apci.ReadFrame(br)
@@ -533,6 +557,8 @@ func (l *Link) read() {
 		case l.frameCh <- readResult{frame: f, err: err}:
 		case <-l.done:
 			return
+		case <-l.closeCh:
+			return // closing: the protocol goroutine reads no more
 		}
 		if err != nil {
 			return
@@ -555,6 +581,7 @@ func readError(err error) error {
 // --- loop ---
 
 func (l *Link) run() {
+	defer l.exit()
 	l.engine.Store(goid())
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -665,6 +692,9 @@ func (l *Link) shutdown(err error) {
 		}
 	}
 	close(l.done)
+	if f := l.cfg.OnDone; f != nil {
+		f()
+	}
 	switch {
 	case errors.Is(err, iec104.ErrClosed):
 		l.cfg.Log.Debug("connection closed")
@@ -1193,6 +1223,15 @@ func (l *Link) queueLen() int {
 
 func (l *Link) push(ev event) {
 	l.qmu.Lock()
+	if l.parked {
+		closeAs := l.closeAs
+		l.qmu.Unlock()
+		if ev.kind == evClose && closeAs != nil {
+			ev.err = closeAs
+		}
+		l.deliver(ev)
+		return
+	}
 	l.queue = append(l.queue, ev)
 	l.qmu.Unlock()
 	select {
@@ -1201,7 +1240,10 @@ func (l *Link) push(ev event) {
 	}
 }
 
-func (l *Link) pop() event {
+// pop returns the next event for the dispatcher. It reports false when
+// the owner is closing the link and nothing is queued: the dispatcher then
+// ends, parked, and the protocol goroutine delivers the rest (see push).
+func (l *Link) pop() (event, bool) {
 	for {
 		l.qmu.Lock()
 		if n := len(l.queue); n > 0 {
@@ -1220,67 +1262,106 @@ func (l *Link) pop() event {
 				default:
 				}
 			}
-			return ev
+			return ev, true
+		}
+		if isClosed(l.closeCh) {
+			l.parked = true
+			l.qmu.Unlock()
+			return event{}, false
 		}
 		l.qmu.Unlock()
-		<-l.qsig
+		select {
+		case <-l.qsig:
+		case <-l.closeCh:
+		}
 	}
 }
 
+// park ends the dispatcher after it ended with runtime.Goexit: OnClose,
+// unless it was the callback that ended it, reports err. When the end of
+// the link is queued already it is reported here; otherwise the protocol
+// goroutine reports it as it terminates.
+func (l *Link) park(err error) {
+	l.qmu.Lock()
+	queued := false
+	for _, ev := range l.queue {
+		queued = queued || ev.kind == evClose
+	}
+	l.queue = nil
+	if !queued {
+		l.parked, l.closeAs = true, err
+		l.qmu.Unlock()
+		return
+	}
+	l.qmu.Unlock()
+	l.deliver(event{kind: evClose, err: err})
+}
+
+// exit ends one of the link's goroutines: the last one calls OnEnded.
+func (l *Link) exit() {
+	if l.live.Add(-1) == 0 && l.cfg.OnEnded != nil {
+		l.cfg.OnEnded()
+	}
+}
+
+// deliver hands ev to the owner's callbacks, on the dispatcher or, once it
+// is parked, on the protocol goroutine. What is queued once the owner
+// closed the link is not delivered, received ASDUs excepted when the owner
+// asked for them (Config.Drain): after Close the owner is told that the
+// link ended, and nothing else. It reports whether ev ended the link.
+func (l *Link) deliver(ev event) bool {
+	switch ev.kind {
+	case evASDU:
+		if l.cfg.OnASDU != nil && (l.cfg.Drain || !isClosed(l.closeCh)) {
+			l.cfg.OnASDU(ev.data)
+		}
+	case evState:
+		if isClosed(l.closeCh) {
+			return false
+		}
+		if l.cfg.OnState != nil {
+			l.cfg.OnState(ev.started)
+		}
+		if !ev.started && l.cfg.OnStopped != nil {
+			l.cfg.OnStopped(ev.epoch)
+		}
+	case evClose:
+		// The protocol goroutine queues the end once: it is delivered
+		// once, by the dispatcher or, parked, by the goroutine that
+		// queues it.
+		l.closeReported.Store(true)
+		defer l.dispatchedOnce.Do(func() { close(l.dispatched) })
+		if l.cfg.OnClose != nil {
+			l.cfg.OnClose(ev.err)
+		}
+		return true
+	}
+	return false
+}
+
 func (l *Link) dispatch() {
-	defer close(l.dispatched)
+	defer l.exit()
 	// A callback that ends this goroutine with runtime.Goexit, which no
 	// recover sees, would leave the connection open and its owner without
 	// the end of the link: the link is terminated and, unless OnClose was
 	// the callback that ended it, its end reported with ErrCallbackExited.
-	normal, closeReported := false, false
+	normal := false
 	defer func() {
 		if normal {
 			return
 		}
 		l.shutdownWith(iec104.ErrCallbackExited)
-		<-l.done
-		if !closeReported && l.cfg.OnClose != nil {
-			l.cfg.OnClose(iec104.ErrCallbackExited)
+		if !l.closeReported.Load() {
+			l.park(iec104.ErrCallbackExited)
 		}
 	}()
 	l.dispatcher.Store(goid())
 	if l.cfg.OnOpen != nil {
 		l.cfg.OnOpen()
 	}
-	// closing reports whether the owner has closed the link. What is still
-	// queued then is not delivered, received ASDUs excepted when the owner
-	// asked for them (Config.Drain): after Close the owner is told that the
-	// link ended, and nothing else.
-	closing := func() bool {
-		select {
-		case <-l.closeCh:
-			return true
-		default:
-			return false
-		}
-	}
 	for {
-		switch ev := l.pop(); ev.kind {
-		case evASDU:
-			if l.cfg.OnASDU != nil && (l.cfg.Drain || !closing()) {
-				l.cfg.OnASDU(ev.data)
-			}
-		case evState:
-			if closing() {
-				continue
-			}
-			if l.cfg.OnState != nil {
-				l.cfg.OnState(ev.started)
-			}
-			if !ev.started && l.cfg.OnStopped != nil {
-				l.cfg.OnStopped(ev.epoch)
-			}
-		case evClose:
-			closeReported = true
-			if l.cfg.OnClose != nil {
-				l.cfg.OnClose(ev.err)
-			}
+		ev, ok := l.pop()
+		if !ok || l.deliver(ev) {
 			normal = true
 			return
 		}

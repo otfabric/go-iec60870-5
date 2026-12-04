@@ -313,8 +313,9 @@ func (f *FileServer) put(key fileKey, t *fileTransfer) {
 	f.mu.Unlock()
 }
 
-// watch makes sure the state of a session goes away with it: once the
-// session has delivered its last ASDU to the Handler, not when its context
+// watch makes sure the state of a session goes away with it: once every
+// goroutine of the session has ended, after its last ASDU was delivered to
+// the Handler, not when its context
 // ends. The context ends as soon as the connection does, while ASDUs that
 // arrived before, such as the acknowledgement of a file, may still wait
 // for the Handler; they find their transfer and end it as they would
@@ -327,8 +328,7 @@ func (f *FileServer) watch(s *Session) {
 	if watched {
 		return
 	}
-	go func() {
-		<-s.dispatched()
+	s.whenEnded(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		delete(f.watched, s)
@@ -342,7 +342,8 @@ func (f *FileServer) watch(s *Session) {
 				delete(f.uploads, k)
 			}
 		}
-	}()
+	})
+
 }
 
 func (f *FileServer) upload(key fileKey) *fileUpload {

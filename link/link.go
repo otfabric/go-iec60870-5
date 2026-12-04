@@ -123,6 +123,16 @@ type Config struct {
 	// kept.
 	OnDiscard func(b []byte, err error)
 
+	// OnStopped, when set, is called once when the station has stopped
+	// (Close, Shutdown, a transport error, a callback that did not return
+	// normally) and its goroutines will call nothing more: on the one of
+	// them that ends last, or on the caller of Close or Shutdown when none
+	// is left that Close would wait for. A goroutine that a Close of a
+	// transport that is not an io.Closer does not wait for (one blocked in
+	// Read or Write, or inside OnFrame on the writer) does not hold it
+	// back. It may call Close and Shutdown, which return at once there.
+	OnStopped func()
+
 	// Logger receives the log entries of the station. A callback (OnFrame,
 	// OnDiscard, the station's handler) that does not return normally is
 	// logged as an error with its stack, and stops the station: Done is
@@ -200,18 +210,45 @@ type port struct {
 	wmu     sync.Mutex
 	writing bool
 	tracing bool
+
+	// live counts the reader and the writer until each has ended or the
+	// close no longer waits for it (attached cleared); the last one calls
+	// OnStopped.
+	live                    atomic.Int32
+	readAttach, writeAttach atomic.Bool
+	stoppedID               atomic.Uint64 // the goroutine that calls OnStopped
 }
 
 func newPort(rw io.ReadWriter, cfg Config, component string) *port {
 	p := &port{cfg: cfg, rw: rw, log: logx.New(cfg.Logger, component), tx: make(chan ft12.Frame, 16), done: make(chan struct{}), readDone: make(chan struct{}), writeDone: make(chan struct{})}
+	p.live.Store(2)
+	p.readAttach.Store(true)
+	p.writeAttach.Store(true)
 	go p.writer()
 	return p
+}
+
+// detach stops counting the reader or the writer (attached is its flag)
+// towards OnStopped, once: when it ends, or when the close stops waiting
+// for it.
+func (p *port) detach(attached *atomic.Bool) {
+	if !attached.CompareAndSwap(true, false) {
+		return
+	}
+	if p.live.Add(-1) != 0 {
+		return
+	}
+	if f := p.cfg.OnStopped; f != nil {
+		p.stoppedID.Store(callback.Goroutine())
+		_ = callback.Call(p.log, "OnStopped", f)
+	}
 }
 
 // writer sends queued frames. Writes are decoupled from the reader so a
 // station never blocks its own receive path on a full transport (balanced
 // stations answer from the reader while their peer does the same).
 func (p *port) writer() {
+	defer p.detach(&p.writeAttach)
 	defer close(p.writeDone)
 	normal := false
 	defer func() {
@@ -321,6 +358,7 @@ func (p *port) readFrame(d *ft12.Decoder) (f ft12.Frame, err error) {
 // the application's handler. Data is copied. A frame read after the
 // station stopped is not delivered.
 func (p *port) run(handler string, deliver func(ft12.Frame)) {
+	defer p.detach(&p.readAttach)
 	defer close(p.readDone)
 	// A callback that ends the reader (runtime.Goexit) would leave the
 	// station without one: it is stopped instead.
@@ -454,9 +492,11 @@ func (p *port) closeTransport() error {
 // (from a callback), close does not wait for that goroutine, which ends
 // when the callback has returned.
 func (p *port) close() error {
-	p.shutdown()
-	err := p.closeTransport()
+	err := p.stop()
 	id := callback.Goroutine()
+	if id == p.stoppedID.Load() {
+		return err // from OnStopped: the goroutines have ended
+	}
 	_, closer := p.rw.(io.Closer)
 	if closer && id != p.readerID.Load() {
 		<-p.readDone
@@ -474,6 +514,26 @@ func (p *port) close() error {
 			}
 		}
 		<-p.writeDone
+	}
+	return err
+}
+
+// stop stops the station without waiting for its goroutines and returns
+// the error of the transport's Close, from the first call only. On a
+// transport that is not an io.Closer the close does not wait for the
+// reader, nor for a writer inside Write or OnFrame: they no longer hold
+// back OnStopped.
+func (p *port) stop() error {
+	p.shutdown()
+	err := p.closeTransport()
+	if _, closer := p.rw.(io.Closer); !closer {
+		p.wmu.Lock()
+		inWrite := p.writing || p.tracing
+		p.wmu.Unlock()
+		if inWrite {
+			p.detach(&p.writeAttach)
+		}
+		p.detach(&p.readAttach)
 	}
 	return err
 }

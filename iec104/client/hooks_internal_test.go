@@ -99,7 +99,7 @@ func TestMetricsThatDoNotReturnNormally(t *testing.T) {
 				t.Fatal("the call did not return")
 			}
 			select {
-			case <-c.closeDone:
+			case <-c.tail.Done():
 				t.Fatal("the client was closed")
 			default:
 			}
@@ -174,12 +174,8 @@ func TestConnectClosedWhileSTARTDTIsConfirmed(t *testing.T) {
 	// The rest of abort.
 	c.mu.Lock()
 	close(c.closeCh)
-	l := c.last
 	c.mu.Unlock()
-	if l != nil {
-		l.Shutdown()
-	}
-	go c.finishClose(l)
+	c.closer.Begin()
 	closed := make(chan struct{})
 	go func() { _ = c.Close(); close(closed) }()
 	select {

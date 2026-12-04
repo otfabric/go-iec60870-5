@@ -59,20 +59,37 @@ type Client struct {
 
 	// dispatching is the most recent link, readable without c.mu.
 
-	// closed when Close has finished everything
+	// ctx ends when the client is closed: the contexts of the links (and
+	// so of the start handlers) derive from it.
+
+	// tail completes the close (Done) once workers has completed and the
+	// state handler has been told "disconnected", by whichever goroutine
+	// delivers that notice. workers completes the close of the client's
+	// goroutines: Connect and the reconnect loop, the links (until every
+	// goroutine of each has ended), the Handler's goroutines and the start
+	// handlers and certificate watches. No goroutine waits for another.
+
+	// final is set while the "disconnected" of the close waits for a
+	// notifier on another goroutine; finalAt is its number in queued.
+
+	// closedHook, when set, is called when the close is complete (the
+	// group of the client).
+
 	// quiet is set when the client is closed from inside one of its
 	// callbacks: the Handler is not called again. A Close from elsewhere
 	// waits instead, until the Handler has seen what was received.
 
 	// handlers are the goroutines that call the Handler (handlerQueue).
 
-	// The start handlers (WithStartHandler) that run, which Close waits
-	// for: live counts them, closing those that are inside Close
-	// themselves, which Close does not wait for; starters maps the
-	// goroutine of each to whether it is closing.
-	// watchers counts the goroutines that end their contexts.
+	// boundHolds maps the goroutines of goBound (the start handlers, the
+	// certificate watches) to their hold on workers, which a Close called
+	// on one of them lets go of while it waits.
 
-	// on startMu: signalled when live or closing changes
+	// One goroutine at a time runs the start handler (starting): the call
+	// for a connection established while it runs waits in startNext, the
+	// latest only, and runs when that call has returned, on the same
+	// goroutine, unless its connection has ended by then.
+	// startsSkipped counts the calls that did not run for that reason.
 
 	// why a callback closed the client
 
@@ -121,7 +138,7 @@ func (c *Client) Close() error
 
 Close closes the connection and stops reconnecting. Pending requests fail with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed). When Close returns the [Handler](#type-handler) and the state handler have been called for the last time: a call in progress has returned and none follows. Before that the Handler is given what the connection had received, and acknowledged to the station, up to the moment of the call.
 
-Called from the Handler or the state handler, Close cannot wait for that call: it returns at once, the Handler is not called again, and "disconnected" is reported after the call has returned. Close also waits for the start handlers ([WithStartHandler](#func-withstarthandler)) to return, whose contexts it cancels; called from a start handler, it waits for everything else and returns. Close is safe to call more than once and from several goroutines; every caller outside a callback returns when the client is closed.
+Called from the Handler or the state handler, Close cannot wait for that call: it returns at once, the Handler is not called again, and "disconnected" is reported after the call has returned, on the client's goroutine that ends last. No goroutine is started to wait for it. Close also waits for the start handlers ([WithStartHandler](#func-withstarthandler)) to return, whose contexts it cancels; called from a start handler, it waits for everything else and returns. Close is safe to call more than once and from several goroutines; every caller outside a callback returns when the client is closed.
 
 #### func (Client) Command
 
@@ -261,7 +278,7 @@ Send transmits one ASDU without waiting for any answer. It blocks while the send
 func (c *Client) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (the Handler, the state and start handlers, the Dialer, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (the Handler, the state and start handlers, the Dialer, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes, on the client's goroutine that ends last, when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) StartDT
 
@@ -270,6 +287,14 @@ func (c *Client) StartDT(ctx context.Context) error
 ```
 
 StartDT starts data transfer (STARTDT act) and waits for the confirmation. It is a no-op when data transfer is already started.
+
+#### func (Client) StartHandlerSkipped
+
+```go
+func (c *Client) StartHandlerSkipped() uint64
+```
+
+StartHandlerSkipped returns how many calls of the start handler ([WithStartHandler](#func-withstarthandler)) did not run since the client was created because the call for an earlier connection had not returned: see WithStartHandler. Each is also logged at Warn.
 
 #### func (Client) State
 
@@ -340,6 +365,11 @@ type Group struct {
 
 	// callbacks are due: see tell
 
+	// tail completes the close when the last of the group's parts has
+	// ended: the supervisor, the goroutine that tells, each dial, each
+	// connection (until its own close is complete), and the switch
+	// handler while it runs. No goroutine waits for another.
+
 }
 ```
 
@@ -389,7 +419,7 @@ ClockSync synchronizes the station clock over the active connection. See [Client
 func (g *Group) Close() error
 ```
 
-Close closes every connection of the group. When it returns the handlers, the switch handler included, have been called for the last time, as for [Client.Close](#func-client-close). Called from one of them it cannot wait for that call: it returns at once and the close completes when the call has returned. Close is idempotent; every caller outside a callback returns when the group is closed.
+Close closes every connection of the group. When it returns the handlers, the switch handler included, have been called for the last time, as for [Client.Close](#func-client-close). Called from one of them it cannot wait for that call: it returns at once and the close completes, on the group's goroutine or callback that ends last, when the call has returned. Close is idempotent; every caller outside a callback returns when the group is closed.
 
 #### func (Group) Command
 
@@ -715,7 +745,7 @@ WithStartHandler registers a function that runs each time the client has establi
 
 f runs on its own goroutine and may call any method of the client, [Client.Close](#func-client-close) included. ctx is cancelled when that connection ends or the client is closed. [Client.Close](#func-client-close) waits for f to return, except when f itself calls it.
 
-The call for a new connection does not wait for the call for the previous one: when f does not return once its ctx is cancelled, calls for successive connections run at the same time, one more for each reconnect. f must return when ctx ends; the client does not limit how many calls are left running. [Client.Shutdown](#func-client-shutdown) counts the ones still running when its context ends.
+One call runs at a time. The call for a connection established while the call for an earlier one is still running waits for it to return, and then runs on the same goroutine; a newer connection's call replaces a waiting one, and a waiting call whose connection has ended by then does not run. f should return when ctx ends: one that does not holds back the calls for later connections, but never more than one call is left running. Each call that did not run is logged at Warn and counted by [Client.StartHandlerSkipped](#func-client-starthandlerskipped). [Client.Shutdown](#func-client-shutdown) counts the call still running when its context ends.
 
 #### func WithStateHandler
 

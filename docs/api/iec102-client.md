@@ -46,6 +46,12 @@ type Client struct {
 	// dirty is set when a request to common address dirtyCA ended before
 	// its answer was complete: the next request drains the station first.
 
+	// tail completes the close once deliver, the notifier and the link
+	// have ended. Their close comes in two steps: once deliver and the
+	// link (until its OnStopped) have ended, stopped queues StateClosed
+	// for the notifier and releases its hold on tail; the notifier ends
+	// when it has told it.
+
 	// notes are the state changes OnState has not been told yet, in the
 	// order of the changes (under mu); slotTold is closed when the last
 	// change made by the request holding the slot has been told (under
@@ -81,7 +87,7 @@ func (c *Client) Close() error
 
 Close stops the station. Outstanding requests, and requests made afterwards, fail with [iec102.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrClosed). The first call returns when OnState has been told StateClosed. Close is safe to call more than once and from several goroutines: the first call closes the transport and returns its error; later calls return nil.
 
-Called from the Handler or OnState, Close cannot wait for the goroutine it runs on: it stops the client and returns nil at once, and the close completes, StateClosed reported included, when that callback has returned.
+Called from a callback (the Handler, OnState, the link's OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback: it stops the client and returns nil at once, and the close completes, StateClosed reported included, on the client's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
 
 #### func (Client) CommonAddr
 

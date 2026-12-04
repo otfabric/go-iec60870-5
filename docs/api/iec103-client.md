@@ -50,6 +50,10 @@ type Client struct {
 
 	// RII and SCN
 
+	// tail completes the close on the last of the client's goroutines:
+	// deliver, the link loop, the initialization after a reset, and the
+	// link (until its OnStopped).
+
 	// the goroutine of deliver
 	// the goroutine of the link loop
 
@@ -108,7 +112,7 @@ func (c *Client) Close() error
 
 Close stops the station. Outstanding requests, and requests made afterwards, fail with [iec103.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrClosed). Close is safe to call more than once and from several goroutines: the first call closes the transport and returns its error; later calls return nil.
 
-Called from the Handler or OnState, Close cannot wait for the goroutine it runs on: it stops the client and returns nil at once, and the close completes, StateClosed reported included, when that callback has returned.
+Called from a callback (the Handler, OnState, the link's OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback: it stops the client and returns nil at once, and the close completes, StateClosed reported included, on the client's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
 
 #### func (Client) Command
 

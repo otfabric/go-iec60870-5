@@ -105,3 +105,56 @@ func TestEndingAfterPeerLeaves(t *testing.T) {
 		t.Fatal("not Ending after the peer left")
 	}
 }
+
+// A callback on the dispatcher that ends its goroutine while the end of the
+// connection is already queued behind it: OnClose is told
+// ErrCallbackExited, once; Err keeps the connection's loss, which came
+// first.
+func TestDispatcherGoexitWithTheEndQueued(t *testing.T) {
+	var l *Link
+	gate := make(chan struct{})
+	l, p, rec := setupConfig(t, Controlled, fastParams(), func(c *Config) {
+		c.OnASDU = func([]byte) {
+			<-gate
+			for {
+				l.qmu.Lock()
+				queued := false
+				for _, ev := range l.queue {
+					queued = queued || ev.kind == evClose
+				}
+				l.qmu.Unlock()
+				if queued {
+					break
+				}
+				runtime.Gosched()
+			}
+			runtime.Goexit()
+		}
+	})
+	p.send(apci.NewU(apci.StartDTAct))
+	p.expectU(apci.StartDTCon)
+	p.send(apci.NewI(0, 0, []byte{0xAA}))
+	p.send(apci.NewI(1, 0, []byte{0xBB}))
+	_ = p.conn.Close()
+	close(gate)
+	select {
+	case err := <-rec.closed:
+		if !errors.Is(err, iec104.ErrCallbackExited) {
+			t.Fatalf("OnClose error = %v, want ErrCallbackExited", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose not called")
+	}
+	<-l.Dispatched()
+	if err := l.Err(); !errors.Is(err, iec104.ErrConnectionLost) {
+		t.Errorf("Err = %v, want the connection's loss", err)
+	}
+	select {
+	case err := <-rec.closed:
+		t.Errorf("OnClose called again with %v", err)
+	default:
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

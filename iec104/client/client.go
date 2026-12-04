@@ -21,6 +21,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/tlscert"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
@@ -61,26 +62,46 @@ type Client struct {
 	// dispatching is the most recent link, readable without c.mu.
 	dispatching atomic.Pointer[link.Link]
 
-	closeCh   chan struct{}
-	closeDone chan struct{} // closed when Close has finished everything
+	closeCh chan struct{}
+	// ctx ends when the client is closed: the contexts of the links (and
+	// so of the start handlers) derive from it.
+	ctx       context.Context
+	cancelCtx context.CancelFunc
+	// tail completes the close (Done) once workers has completed and the
+	// state handler has been told "disconnected", by whichever goroutine
+	// delivers that notice. workers completes the close of the client's
+	// goroutines: Connect and the reconnect loop, the links (until every
+	// goroutine of each has ended), the Handler's goroutines and the start
+	// handlers and certificate watches. No goroutine waits for another.
+	tail    *lifecycle.Tail
+	workers *lifecycle.Tail
+	closer  lifecycle.Closer
+	// final is set while the "disconnected" of the close waits for a
+	// notifier on another goroutine; finalAt is its number in queued.
+	final   bool
+	finalAt uint64
+	// closedHook, when set, is called when the close is complete (the
+	// group of the client).
+	closedHook func()
 	// quiet is set when the client is closed from inside one of its
 	// callbacks: the Handler is not called again. A Close from elsewhere
 	// waits instead, until the Handler has seen what was received.
 	quiet atomic.Bool
 	// handlers are the goroutines that call the Handler (handlerQueue).
 	handlers handlerGoroutines
-	wg       sync.WaitGroup
-	// The start handlers (WithStartHandler) that run, which Close waits
-	// for: live counts them, closing those that are inside Close
-	// themselves, which Close does not wait for; starters maps the
-	// goroutine of each to whether it is closing.
-	// watchers counts the goroutines that end their contexts.
-	startMu   sync.Mutex
-	startIdle *sync.Cond // on startMu: signalled when live or closing changes
-	live      int
-	closing   int
-	starters  map[uint64]bool
-	watchers  sync.WaitGroup
+	// boundHolds maps the goroutines of goBound (the start handlers, the
+	// certificate watches) to their hold on workers, which a Close called
+	// on one of them lets go of while it waits.
+	startMu    sync.Mutex
+	boundHolds map[uint64]*lifecycle.Holding
+	// One goroutine at a time runs the start handler (starting): the call
+	// for a connection established while it runs waits in startNext, the
+	// latest only, and runs when that call has returned, on the same
+	// goroutine, unless its connection has ended by then.
+	// startsSkipped counts the calls that did not run for that reason.
+	starting      bool
+	startNext     *startCall
+	startsSkipped atomic.Uint64
 
 	failMu sync.Mutex
 	failed error // why a callback closed the client
@@ -89,6 +110,13 @@ type Client struct {
 type notice struct {
 	state iec104.State
 	err   error
+}
+
+// startCall is a call of the start handler for the connection of link,
+// whose context is ctx.
+type startCall struct {
+	ctx  context.Context
+	link *link.Link
 }
 
 // New returns a client for the controlled station at addr ("host:port").
@@ -116,18 +144,25 @@ func New(addr string, opts ...Option) (*Client, error) {
 		addr = net.JoinHostPort(addr, strconv.Itoa(port))
 	}
 	c := &Client{
-		addr:      addr,
-		opts:      o,
-		log:       logx.New(o.logger, "iec104.client", "remote", addr),
-		closeCh:   make(chan struct{}),
-		closeDone: make(chan struct{}),
+		addr:    addr,
+		opts:    o,
+		log:     logx.New(o.logger, "iec104.client", "remote", addr),
+		closeCh: make(chan struct{}),
 	}
+	c.ctx, c.cancelCtx = context.WithCancel(context.Background())
+	c.tail = lifecycle.NewTail(func() {
+		if f := c.closedHook; f != nil {
+			f()
+		}
+	})
+	c.workers = lifecycle.NewTail(c.finish)
+	c.tail.Hold() // workers', released when the close is told
+	c.closer = lifecycle.Closer{Tail: c.workers, Stop: c.stopParts, Inside: c.inCallback}
 	if o.metrics != nil {
 		c.metrics = clientMetrics{c: c, m: o.metrics}
 	}
 	c.idle = make(chan struct{})
-	c.startIdle = sync.NewCond(&c.startMu)
-	c.starters = map[uint64]bool{}
+	c.boundHolds = map[uint64]*lifecycle.Holding{}
 	c.handlers.ids = map[uint64]bool{}
 	if o.metrics != nil {
 		_, rm := o.metrics.(iec104.RequestMetrics)
@@ -185,11 +220,11 @@ func (c *Client) Connect(ctx context.Context) error {
 		return fmt.Errorf("%w: client is %s", iec104.ErrBusy, state)
 	}
 	c.dialing = true
-	// Counted under the lock that guards closed: Close waits for a Connect
+	// Held under the lock that guards closed: Close waits for a Connect
 	// that got past the check above, and for what it reports.
-	c.wg.Add(1)
+	c.workers.Hold()
 	c.mu.Unlock()
-	defer c.wg.Done()
+	defer c.workers.Release()
 	c.setState(ctx, iec104.StateConnecting, nil)
 
 	err := c.connect(ctx)
@@ -215,13 +250,14 @@ func (c *Client) Connect(ctx context.Context) error {
 func (c *Client) connect(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, c.opts.params.T0)
 	defer cancel()
-	go func() {
+	// The caller (Connect, the reconnect loop) holds workers.
+	c.workers.Go(func() {
 		select {
 		case <-c.closeCh:
 			cancel()
 		case <-ctx.Done():
 		}
-	}()
+	})
 
 	c.setPhase(PhaseDialing)
 	conn, err := c.dial(ctx)
@@ -236,6 +272,9 @@ func (c *Client) connect(ctx context.Context) error {
 	var l *link.Link
 	ready := make(chan struct{})
 	q := c.newHandlerQueue()
+	// The connection's context: it ends with the link or the client.
+	lctx, lcancel := context.WithCancel(c.ctx)
+	c.workers.Hold() // the link's, released when its goroutines have ended
 	l = link.New(conn, link.Config{
 		Role:    link.Controlling,
 		Params:  c.opts.params,
@@ -261,11 +300,15 @@ func (c *Client) connect(ctx context.Context) error {
 			// that period that is still waiting will not be answered.
 			c.failPending(l, epoch, iec104.ErrNotStarted)
 		},
+		// The Handler's goroutine may still be handling what was received:
+		// whichever of it and the dispatcher ends last reports the end of
+		// the link, so that neither waits for the other.
 		OnClose: func(err error) {
 			<-ready
-			q.finish()
-			c.onLinkClose(l, remote, err)
+			q.finish(func() { c.onLinkClose(l, remote, err) })
 		},
+		OnDone:   lcancel,
+		OnEnded:  c.workers.Release,
 		Security: c.security(),
 		NotReady: sec.ErrNotReady,
 	})
@@ -324,8 +367,11 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	if closed {
+		// The close waits for the link through its hold; Connect does
+		// not, so that it does not wait for a callback of the link that
+		// the application holds.
 		c.detach(l)
-		_ = l.Close()
+		l.Shutdown()
 		return c.closedErr()
 	}
 	if !alive {
@@ -333,108 +379,117 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 	c.syncState(ctx, l)
 	if c.opts.tlsPolicy != nil {
-		c.watchTLS(l, conn)
+		c.watchTLS(lctx, l, conn)
 	}
 	if f := c.opts.onStart; f != nil && l.Started() {
-		c.runStart(f, l)
+		c.runStart(f, startCall{ctx: lctx, link: l})
 	}
 	return nil
 }
 
-// runStart runs the start handler for l on a goroutine of its own, which
-// Close waits for. Its context ends with l or the client.
-func (c *Client) runStart(f func(ctx context.Context, c *Client), l *link.Link) {
-	c.goBound(l, func(ctx context.Context) {
-		if err := c.running.Call(c.log, "start handler", func() { f(ctx, c) }); err != nil {
-			c.stop(err)
+// runStart runs the start handler for the connection of call on a
+// goroutine of its own, which Close waits for. One call runs at a time:
+// while one runs, call waits for it, replacing a call that waits already
+// (counted, see StartHandlerSkipped), and runs on the same goroutine when
+// it has returned, unless its connection has ended by then (counted too).
+// A start handler that ignores its context thus holds one goroutine, not
+// one more for every reconnect.
+func (c *Client) runStart(f func(ctx context.Context, c *Client), call startCall) {
+	c.startMu.Lock()
+	if c.starting {
+		replaced := c.startNext != nil
+		c.startNext = &call
+		c.startMu.Unlock()
+		if replaced {
+			c.skipStart("superseded by a newer connection")
+		}
+		return
+	}
+	c.starting = true
+	c.startMu.Unlock()
+	// After Close nothing starts: starting stays set, and nothing more
+	// comes.
+	c.goBound(func() {
+		for waited := false; ; waited = true {
+			// A call that waited behind the previous one runs only while
+			// its connection is still there.
+			if !waited || call.ctx.Err() == nil {
+				if err := c.running.Call(c.log, "start handler", func() { f(call.ctx, c) }); err != nil {
+					c.stop(err)
+				}
+			} else {
+				c.skipStart("its connection ended before the previous call returned")
+			}
+			c.startMu.Lock()
+			next := c.startNext
+			c.startNext = nil
+			if next == nil {
+				c.starting = false
+				c.startMu.Unlock()
+				return
+			}
+			c.startMu.Unlock()
+			call = *next
 		}
 	})
 }
 
-// goBound runs f on a goroutine of its own, which Close waits for unless f
-// calls Close itself (see closingFromStart). Its context ends with l or the
-// client.
-func (c *Client) goBound(l *link.Link, f func(ctx context.Context)) {
+// skipStart counts a call of the start handler that did not run.
+func (c *Client) skipStart(why string) {
+	c.startsSkipped.Add(1)
+	c.log.Warn("start handler not called: the previous call has not returned", "reason", why)
+}
+
+// StartHandlerSkipped returns how many calls of the start handler
+// ([WithStartHandler]) did not run since the client was created because
+// the call for an earlier connection had not returned: see
+// WithStartHandler. Each is also logged at Warn.
+func (c *Client) StartHandlerSkipped() uint64 { return c.startsSkipped.Load() }
+
+// goBound runs f on a goroutine of its own, held in workers: Close waits
+// for it, except when f calls Close itself, which then lets go of the hold
+// while it waits (see Close). It reports false, and starts nothing, after
+// Close.
+func (c *Client) goBound(f func()) bool {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return
+		return false
 	}
-	// Counted under the lock that guards closed: Close, which sets closed
-	// first, waits for every start handler that got past the check.
-	c.startMu.Lock()
-	c.live++
-	c.startMu.Unlock()
-	c.watchers.Add(1)
+	// Held under the lock that guards closed: Close, which sets closed
+	// first, waits for every bound goroutine that got past the check.
+	c.workers.Hold()
 	c.mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
+		h := c.workers.Holding()
+		defer h.Release()
 		id := goroutineID()
 		c.startMu.Lock()
-		c.starters[id] = false
+		c.boundHolds[id] = h
 		c.startMu.Unlock()
 		defer func() {
-			cancel()
 			c.startMu.Lock()
-			delete(c.starters, id)
-			c.live--
-			c.startIdle.Broadcast()
+			delete(c.boundHolds, id)
 			c.startMu.Unlock()
 		}()
-		f(ctx)
+		f()
 	}()
-	go func() {
-		defer c.watchers.Done()
-		select {
-		case <-l.Done():
-		case <-c.closeCh:
-		case <-ctx.Done():
-		}
-		cancel()
-	}()
+	return true
 }
 
-// closingFromStart marks the caller, when it is a start handler of this
-// client, as inside a Close, which Close then does not wait for. The
-// returned function removes the mark.
-func (c *Client) closingFromStart() func() {
+// boundHolding returns the hold of the caller when it is a goroutine of
+// goBound of this client (a start handler, a certificate watch), nil
+// otherwise.
+func (c *Client) boundHolding() *lifecycle.Holding {
 	id := goroutineID()
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
-	if closing, ok := c.starters[id]; !ok || closing {
-		return func() {}
-	}
-	c.starters[id] = true
-	c.closing++
-	c.startIdle.Broadcast()
-	return func() {
-		c.startMu.Lock()
-		c.starters[id] = false
-		c.closing--
-		c.startMu.Unlock()
-	}
+	return c.boundHolds[id]
 }
 
 // onBound reports whether the caller is a goroutine of goBound of this
 // client: a start handler or the certificate policy's.
-func (c *Client) onBound() bool {
-	id := goroutineID()
-	c.startMu.Lock()
-	defer c.startMu.Unlock()
-	_, ok := c.starters[id]
-	return ok
-}
-
-// waitStarts waits until every start handler has returned or is inside a
-// Close itself.
-func (c *Client) waitStarts() {
-	c.startMu.Lock()
-	for c.live > c.closing {
-		c.startIdle.Wait()
-	}
-	c.startMu.Unlock()
-	c.watchers.Wait()
-}
+func (c *Client) onBound() bool { return c.boundHolding() != nil }
 
 // security returns the Security of the links, nil without one: a nil
 // *sec.Endpoint must not become a non-nil interface.
@@ -626,10 +681,10 @@ func (c *Client) tlsWatch(remote net.Addr) *tlscert.Watch {
 // watchTLS watches the certificate of the established connection conn of
 // l, which establish has allowed, on a goroutine of its own: a refusal of
 // the policy ends l, which the client answers as a lost connection.
-func (c *Client) watchTLS(l *link.Link, conn net.Conn) {
+func (c *Client) watchTLS(ctx context.Context, l *link.Link, conn net.Conn) {
 	state := tlscert.State(conn)
 	w := c.tlsWatch(conn.RemoteAddr())
-	c.goBound(l, func(ctx context.Context) { w.Run(ctx, state, l.Abort) })
+	c.goBound(func() { w.Run(ctx, state, l.Abort) })
 }
 
 // tlsCallbacks names the callbacks of a tls.Config given to [WithTLS] in
@@ -645,36 +700,44 @@ const tlsCallbacks = "tls.Config callback"
 //
 // Called from the Handler or the state handler, Close cannot wait for that
 // call: it returns at once, the Handler is not called again, and
-// "disconnected" is reported after the call has returned. Close also waits
-// for the start handlers ([WithStartHandler]) to return, whose contexts it
-// cancels; called from a start handler, it waits for everything else and
-// returns. Close is safe to call more than once and from several
-// goroutines; every caller outside a callback returns when the client is
-// closed.
+// "disconnected" is reported after the call has returned, on the client's
+// goroutine that ends last. No goroutine is started to wait for it. Close
+// also waits for the start handlers ([WithStartHandler]) to return, whose
+// contexts it cancels; called from a start handler, it waits for
+// everything else and returns. Close is safe to call more than once and
+// from several goroutines; every caller outside a callback returns when
+// the client is closed.
 func (c *Client) Close() error {
 	// From inside a callback Close cannot wait for that callback to return:
 	// the close completes behind it, and what was received and not yet
 	// handled is discarded. Every other caller, also a second one while the
 	// first is still waiting, returns when the Handler has been given
 	// everything the station was told has arrived.
-	inside := c.inCallback()
-	c.beginClose(inside)
-	if inside {
+	if c.inCallback() {
+		c.quiet.Store(true)
+		c.closer.Begin()
 		return nil
 	}
-	defer c.closingFromStart()()
-	<-c.closeDone
-	c.waitStarts()
+	wait := func() {
+		_ = c.closer.Close()
+		<-c.tail.Done()
+	}
+	if h := c.boundHolding(); h != nil {
+		// A start handler or a certificate watch: the close does not wait
+		// for it.
+		h.Outside(wait)
+		return nil
+	}
+	wait()
 	return nil
 }
 
-// beginClose stops the client without waiting: it shuts the link down and
-// completes the close on a goroutine that closes c.closeDone. From inside
-// a callback, what was received and not yet handled is discarded.
-func (c *Client) beginClose(inside bool) {
+// stopParts stops the client without waiting, for the first close: no
+// connect or reconnect starts any more, the links are shut down, and the
+// contexts of the connections end.
+func (c *Client) stopParts() error {
 	c.mu.Lock()
-	first := !c.closed
-	if first {
+	if !c.closed {
 		c.closed = true
 		close(c.closeCh)
 	}
@@ -683,16 +746,11 @@ func (c *Client) beginClose(inside bool) {
 	// application so.
 	l := c.last
 	c.mu.Unlock()
-
-	if inside {
-		c.quiet.Store(true)
+	c.cancelCtx()
+	if l != nil {
+		l.Shutdown()
 	}
-	if first {
-		if l != nil {
-			l.Shutdown()
-		}
-		go c.finishClose(l)
-	}
+	return nil
 }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
@@ -701,41 +759,56 @@ func (c *Client) beginClose(inside bool) {
 // ends. It returns what Close returns, or, when ctx ends first, an
 // [iec60870.ShutdownError] that counts the callbacks still running and
 // wraps ctx's error (also logged at Warn): the close goes on as Close
-// would and completes when those callbacks have returned. Called from a
-// callback it returns at once, as Close does.
+// would and completes, on the client's goroutine that ends last, when
+// those callbacks have returned. Called from a callback it returns at
+// once, as Close does.
 func (c *Client) Shutdown(ctx context.Context) error {
-	inside := c.inCallback()
-	if !inside {
-		// From a start handler: the close does not wait for it.
-		defer c.closingFromStart()()
-		c.beginClose(false)
+	stop := callback.Stop{Inside: c.inCallback(), Close: c.Close, Begin: c.closer.Begin, Done: c.tail.Done()}
+	var err error
+	shutdown := func() { err = c.running.Shutdown(ctx, c.log, stop) }
+	if h := c.boundHolding(); h != nil && !stop.Inside {
+		h.Outside(shutdown) // from a start handler: not waited for
+		return err
 	}
-	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: inside, Close: c.Close})
+	shutdown()
+	return err
 }
 
-// finishClose completes Close: the link has delivered its last callback,
-// every connect attempt has ended, and "disconnected" has been reported.
-func (c *Client) finishClose(l *link.Link) {
-	if l != nil {
-		<-l.Dispatched()
-		// The link's close notification has settled the client, unless the
-		// link was already detached from it.
-		c.mu.Lock()
-		var pending []*exchange
-		if c.link == l {
-			c.link = nil
-			pending, c.exchanges = c.exchanges, nil
-		}
-		c.mu.Unlock()
-		for _, x := range pending {
-			x.fail(iec104.ErrClosed)
-		}
+// finish completes the close of the client's goroutines, on the last of
+// them: what still waits for an answer fails, and the state handler is
+// told "disconnected". When another goroutine is delivering a notice to
+// the state handler (a caller of StartDT, say), "disconnected" is left to
+// it, behind that notice, and the close completes when it has been
+// delivered: finish does not wait for application code.
+func (c *Client) finish() {
+	c.tail.Close() // its last hold is released when "disconnected" is told
+	c.mu.Lock()
+	// The link's close has normally cleared these already (onLinkClose).
+	c.link = nil
+	pending := c.exchanges
+	c.exchanges = nil
+	c.phase = PhaseIdle
+	c.mu.Unlock()
+	for _, x := range pending {
+		x.fail(iec104.ErrClosed)
 	}
-	c.wg.Wait()
-	c.setPhase(PhaseIdle)
-	c.setState(context.Background(), iec104.StateDisconnected, c.failure())
-	c.flushNotices()
-	close(c.closeDone)
+	c.notifyMu.Lock()
+	c.mu.Lock()
+	same := c.state == iec104.StateDisconnected
+	c.state = iec104.StateDisconnected
+	c.mu.Unlock()
+	if !same {
+		c.notices = append(c.notices, notice{iec104.StateDisconnected, c.failure()})
+		c.queued++
+	}
+	if c.notifying {
+		// Not this goroutine: finish never runs inside notify.
+		c.final, c.finalAt = true, c.queued
+		c.notifyMu.Unlock()
+		return
+	}
+	c.notify(context.Background(), false, notice{})
+	c.tail.Release()
 }
 
 // stop closes the client after one of its callbacks did not return
@@ -751,7 +824,8 @@ func (c *Client) stop(err error) {
 		c.failed = fmt.Errorf("%w: %w", iec104.ErrClosed, err)
 	}
 	c.failMu.Unlock()
-	_ = c.Close()
+	c.quiet.Store(true)
+	c.closer.Begin()
 }
 
 // call runs the application callback name. One that does not return
@@ -784,7 +858,6 @@ func (c *Client) abort(err error) {
 		c.closed = true
 		close(c.closeCh)
 	}
-	l := c.last
 	c.mu.Unlock()
 	if !first {
 		return
@@ -795,10 +868,7 @@ func (c *Client) abort(err error) {
 	}
 	c.failMu.Unlock()
 	c.quiet.Store(true)
-	if l != nil {
-		l.Shutdown()
-	}
-	go c.finishClose(l)
+	c.closer.Begin()
 }
 
 // clientMetrics calls the metrics of the client through Client.call.
@@ -885,7 +955,7 @@ func (c *Client) failure() error {
 // client: on the goroutine that is delivering a state notification, or on
 // the dispatcher of its link, which calls the Handler.
 func (c *Client) inCallback() bool {
-	if c.notifier.Load() == goroutineID() {
+	if c.notifier.Load() == goroutineID() || c.workers.Finishing() {
 		return true
 	}
 	c.mu.Lock()
@@ -1132,7 +1202,8 @@ func (c *Client) deliverNotices() {
 // delivered, so that for example StartDT returns after "started" has been
 // reported, or until ctx ends: the notice then stays queued and is
 // delivered behind the call in progress, and the caller does not wait for
-// application code running on another goroutine past its own context. Two
+// application code running on another goroutine past its own context, or
+// once the client is closed. Two
 // callers do not wait at all: the goroutine that is delivering (the state
 // handler called back into the client) and the dispatcher of the link
 // (which must stay free to deliver what the handler may be waiting for).
@@ -1152,6 +1223,8 @@ func (c *Client) notify(ctx context.Context, add bool, n notice) {
 				case <-idle:
 				case <-ctx.Done():
 					return
+				case <-c.ctx.Done():
+					return // closed: the close tells what is queued
 				}
 				c.notifyMu.Lock()
 			}
@@ -1173,7 +1246,14 @@ func (c *Client) notify(ctx context.Context, add bool, n notice) {
 	c.notifying = false
 	c.notifier.Store(0)
 	c.wakeIdle()
+	final := c.final && c.delivered >= c.finalAt
+	if final {
+		c.final = false
+	}
 	c.notifyMu.Unlock()
+	if final {
+		c.tail.Release() // the close's "disconnected" is told: complete
+	}
 }
 
 // wakeIdle wakes every goroutine waiting in notify. The caller holds
@@ -1190,13 +1270,6 @@ func (c *Client) wakeIdle() {
 func (c *Client) onDispatcher() bool {
 	l := c.dispatching.Load()
 	return (l != nil && l.InCallback()) || c.handlers.has(goroutineID())
-}
-
-// flushNotices returns when every queued notice has been delivered.
-func (c *Client) flushNotices() {
-	c.notifyMu.Lock()
-	// Delivers what is queued, or waits for the goroutine that does.
-	c.notify(context.Background(), false, notice{})
 }
 
 // emit logs and reports a state change. One call at a time: see notify.
@@ -1255,7 +1328,9 @@ func (c *Client) onLinkClose(l *link.Link, remote net.Addr, err error) {
 	if reconnect {
 		c.dialing = true
 		c.phase = PhaseWaiting
-		c.wg.Add(1)
+		// Under the lock that guards closed; the caller (the link's
+		// dispatcher or the Handler's goroutine) holds workers.
+		c.workers.Hold()
 	} else if !dialing {
 		c.phase = PhaseIdle
 	}

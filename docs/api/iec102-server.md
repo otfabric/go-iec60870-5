@@ -258,6 +258,9 @@ type Server struct {
 
 	// largest ASDU one frame carries
 
+	// tail completes the close on the last of the server's goroutines:
+	// work and the link (until its OnStopped).
+
 	// With Config.PaceAnswers: room is signalled when a poll takes an ASDU
 	// of the queue or a reset of remote link empties it; resets counts the
 	// resets, under mu.
@@ -296,7 +299,7 @@ func (s *Server) Close() error
 
 Close stops the station. Close is safe to call more than once and from several goroutines: the first call closes the transport and returns its error; later calls return nil.
 
-Called from the Handler, the Clock or OnState, Close cannot wait for the goroutine it runs on: it stops the server and returns nil at once, and the close completes, StateClosed reported included, when that callback has returned.
+Called from a callback (the Handler, the Clock, OnState, the link's OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback: it stops the server and returns nil at once, and the close completes, StateClosed reported included, on the server's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
 
 #### func (Server) CommonAddr
 

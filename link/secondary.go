@@ -128,6 +128,14 @@ func NewSecondary(rw io.ReadWriter, cfg Config, addr uint16, h SecondaryHandler)
 // station is stopped, and that goroutine ends when the call has returned.
 func (s *Secondary) Close() error { return s.p.close() }
 
+// Shutdown stops the station as Close does, but waits for nothing: it
+// returns the error of the transport's Close (from the first Close or
+// Shutdown only, nil after), and the goroutines of the station end on
+// their own, the last one calling Config.OnStopped. One that runs a
+// callback ends when the callback has returned. Shutdown is safe to call
+// more than once and from several goroutines, also from a callback.
+func (s *Secondary) Shutdown() error { return s.p.stop() }
+
 // Done is closed when the station stops (see [Primary.Done]).
 func (s *Secondary) Done() <-chan struct{} { return s.p.readDone }
 

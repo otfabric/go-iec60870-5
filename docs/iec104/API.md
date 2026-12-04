@@ -169,8 +169,11 @@ func (c *Client) Addr() string
 - `Shutdown(ctx)` closes as `Close` does but waits for the application's
   callbacks only until `ctx` ends; it then returns an
   `*iec60870.ShutdownError` with the number still running (wrapping
-  `ctx.Err()`), and the close completes when they return. `Group.Shutdown`
-  and `Server.Shutdown` do the same.
+  `ctx.Err()`), and the close completes, on the goroutine of the callback
+  that returns last, when they return: no goroutine of the library is left
+  waiting. `Group.Shutdown` and `Server.Shutdown` do the same.
+- `StartHandlerSkipped()` counts the calls of the start handler that did
+  not run because the call for an earlier connection had not returned.
 
 ### Options
 
@@ -184,7 +187,7 @@ func (c *Client) Addr() string
 | `WithAutoStart(bool)` | true | Send STARTDT on connect and reconnect |
 | `WithReconnect(Reconnect)` | off | Re-dial after a loss; `MinDelay` 1s, `MaxDelay` 30s, exponential; each wait between half the delay and the delay (equal jitter) |
 | `WithRetry(Retry)` | off | Repeat idempotent requests on transient failure; `Attempts` 3, `Backoff` 500ms doubling up to `MaxBackoff` 10s; each wait between half the delay and the delay (equal jitter) |
-| `WithStartHandler(func(context.Context, *Client))` | none | Runs on its own goroutine after every connect and reconnect that started data transfer |
+| `WithStartHandler(func(context.Context, *Client))` | none | Runs on a goroutine of its own after every connect and reconnect that started data transfer; one call at a time: the newest connection's call waits for the running one, and does not run if its connection ended meanwhile (counted by `StartHandlerSkipped`) |
 | `WithSwitchHandler(func(*Client))` | none | `Group` only: the active connection changed |
 | `WithRequestTimeout(time.Duration)` | 10s | Bound for request methods when the context has no deadline, and for every attempt with `WithRetry`; ≤ 0 disables |
 | `WithAllowedTypes(...asdu.TypeID)` | all | Decision point for what the client sends: any other type fails with `iec104.ErrTypeNotAllowed` before anything is sent; no types allows nothing |
@@ -1091,9 +1094,12 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
   when it ends first, it returns an `*iec60870.ShutdownError` whose
   `Running` counts the callbacks above still running (the logger is not
   counted), logged at Warn; the close goes on as `Close` would and
-  completes when they return.
-- A start handler (`WithStartHandler`) runs on its own goroutine and may call
-  any method. A switch handler (`WithSwitchHandler`) is called one call at a
+  completes on the goroutine of the callback that returns last.
+- A start handler (`WithStartHandler`) runs on a goroutine of its own and may
+  call any method. One call runs at a time: a call for a newer connection
+  waits for it, replaces an older waiting call, and does not run if its
+  connection ended meanwhile; such calls are logged at Warn and counted by
+  `Client.StartHandlerSkipped`. A switch handler (`WithSwitchHandler`) is called one call at a
   time, in order, and may call the group, `Switchover` and `Close` included.
 - A client `Handler`, state handler, start handler, switch handler,
   `Dialer`, callback of the

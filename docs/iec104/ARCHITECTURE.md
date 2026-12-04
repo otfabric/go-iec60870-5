@@ -115,6 +115,58 @@ owns an established `net.Conn` and three goroutines:
   enormous `k`) reaches the second limit, where the loop stops reading and
   TCP pushes back. Memory per connection is bounded either way.
 
+### Closing
+
+No goroutine of the library waits for another one to complete a close
+(`internal/lifecycle.Tail`, as in the serial stations). A link ends on the
+last of its reader, loop and dispatcher (`OnEnded`); when it is closed with
+nothing left to deliver, the dispatcher exits and the link delivers the
+remaining notifications and `OnClose` on the goroutine that closes it. Each
+owner holds its tail for every goroutine it starts and for each link, and
+releases the link's hold in `OnEnded`:
+
+- **Server**: each `Serve`, each connection being admitted (released while
+  the accept filter, the TLS handshake and the observer run, which the
+  close does not wait for), each session's link, each event pump. A
+  session's end removes it from the server in `OnEnded`; there is no
+  watcher goroutine.
+- **Client**: an outer tail for the close and an inner one (workers) for
+  `Connect`, the reconnect loop, each link, each Handler goroutine and the
+  start handler's goroutine. The last worker runs the client's finish,
+  which fails what is pending and queues "disconnected"; the outer tail
+  completes when that notice has been told, on the goroutine that tells it.
+- **Group**: the supervisor, each switch handler call in progress, and one
+  hold per client, released by the client's finish.
+
+`Close` waits for the tail; called from a callback it returns at once and
+the callback's goroutine may be the last one. `Shutdown(ctx)` waits until
+`ctx` ends and leaves only the goroutines still inside application code.
+
+### Callbacks
+
+Requirement 9 of otfabric/engineering `standards/concurrency.md`. Every
+callback is counted while it runs, for `Shutdown`; one that does not
+return normally closes the client (or group), or ends the session or
+rejects the connection on the server; an observation only logs. `Close`
+and `Shutdown` may be called from any callback and return at once there.
+No callback runs under a lock of the station.
+
+| Callback | Goroutine | Overlap | Context, deadline | Capacity | Close waits; `Shutdown` abandons | Across reconnects |
+|---|---|---|---|---|---|---|
+| client Handler | one goroutine per connection, behind a queue of 256 | one call at a time, in wire order | none; a request from it returns `ErrInHandler` | when 256 ASDUs wait the dispatcher waits and the window stops the station | waits for the call in progress and for what was acknowledged before `Close`; from a callback, nothing more | "disconnected" follows its last call for the connection |
+| client state handler | the goroutine that caused the change, or the link's dispatcher | one at a time, in order | callers wait for it only within their context and until the close | not queued: callers stop waiting | "disconnected" is told last | one sequence of notices per client |
+| start handler | one goroutine per client | one call at a time; the call for a newer connection waits in one slot, replacing an older waiting one | ctx ends with its connection or the close | at most one call running; calls that did not run are counted (`StartHandlerSkipped`) | waits for the call in progress (its ctx cancelled) | a call whose connection ended while it waited does not run |
+| switch handler (Group) | the group's notifier | one at a time, in order | `Switchover` waits for it only within its context | not queued | waits for the call in progress | per group |
+| `Dialer`, `tls.Config` callbacks, `TLSCertPolicy` | `Connect` or the reconnect loop; the certificate watch | one connect at a time | the connect's context (bounded by t0) | one dial at a time | waits | each reconnect dials anew |
+| `Metrics`, frame hooks | the link's loop or reader | per connection | none | none: must return soon | waits; `Close` from a hook returns at once | per connection |
+| server Handler, state handler | the session's dispatcher | one at a time per session, in protocol order; sessions run concurrently | `Session.Context` ends with the session | 256 events, then the window | waits for every session's call in progress | n/a |
+| accept filter (`WithAccept`) | the connection's admission goroutine | one per pending connection, bounded by `WithMaxPendingConnections` and the share per source | none | the admission bounds | not waited for; counted; an allow after `Close` opens no session | n/a |
+| Authorizer, `Observer` | the session's dispatcher (rejections: the admission goroutine) | as the Handler | the authorizer's ctx ends with the session | as the Handler | as the Handler | n/a |
+| security endpoint factory (`WithSecurity`) | the session's goroutine, outside the group's lock | at most 8 calls per group, one per source | bounded wait | counted budget | not waited for past its bound; counted | n/a |
+| `sec.KeyStore.Save`, `sec.Config.Rand`, `OnEvent` | the goroutine that drives the endpoint | as the session | `SaveTimeout`, `RandTimeout` | abandoned calls counted (`SavesAbandoned`, `RandomAbandoned`) | as the session | n/a |
+| `FileServer` callbacks | the session's dispatcher; an `OnDone` after the session ended, the session's last goroutine | as the Handler | as the Handler | as the Handler | as the Handler | n/a |
+| Logger | the caller's goroutine | any | none | none | not counted; a call that does not return normally loses its entry | - |
+
 ### Security in the loop
 
 With an `Endpoint` the loop passes every received I frame's ASDU through

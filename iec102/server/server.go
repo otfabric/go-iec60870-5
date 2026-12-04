@@ -162,16 +162,16 @@ type Server struct {
 	in     chan []byte
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// tail completes the close on the last of the server's goroutines:
+	// work and the link (until its OnStopped).
+	tail   *lifecycle.Tail
+	closer lifecycle.Closer
 
 	// With Config.PaceAnswers: room is signalled when a poll takes an ASDU
 	// of the queue or a reset of remote link empties it; resets counts the
 	// resets, under mu.
 	room   chan struct{}
 	resets uint64
-
-	closeOnce sync.Once
-	closeErr  error
 
 	workID    atomic.Uint64 // the goroutine of work
 	notQueued atomic.Uint64 // answers cut short, "answer not queued"
@@ -223,34 +223,44 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
+	s.tail = lifecycle.NewTail(s.finish)
+	s.closer = lifecycle.Closer{Tail: s.tail, Stop: s.stopParts, Inside: s.own}
 	lc.OnFrame = callback.Counted(&s.running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(&s.running, lc.OnDiscard)
+	lc.OnStopped = s.linkStopped(callback.CountedFunc(&s.running, lc.OnStopped))
+	s.tail.Hold() // the link's, released when it has stopped
 	sec, err := link.NewSecondary(rw, lc, cfg.LinkAddr, (*linkUser)(s))
 	if err != nil {
 		s.cancel()
 		return nil, fmt.Errorf("%w: %w", iec102.ErrInvalidConfig, err)
 	}
 	s.sec = sec
-	s.wg.Add(1)
-	go s.work()
+	s.tail.Go(s.work)
 	return s, nil
+}
+
+// linkStopped returns the link's OnStopped: user, the application's, then
+// the release of the link's hold on the tail.
+func (s *Server) linkStopped(user func()) func() {
+	return func() {
+		defer s.tail.Release()
+		if user != nil {
+			user()
+		}
+	}
 }
 
 // Close stops the station. Close is safe to call more than once and from
 // several goroutines: the first call closes the transport and returns its
 // error; later calls return nil.
 //
-// Called from the Handler, the Clock or OnState, Close cannot wait for the
-// goroutine it runs on: it stops the server and returns nil at once, and
-// the close completes, StateClosed reported included, when that callback
-// has returned.
-func (s *Server) Close() error {
-	if callback.Goroutine() == s.workID.Load() {
-		s.closeAsync()
-		return nil
-	}
-	return s.close()
-}
+// Called from a callback (the Handler, the Clock, OnState, the link's
+// OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback:
+// it stops the server and returns nil at once, and the close completes,
+// StateClosed reported included, on the server's goroutine that ends
+// last, when the callback has returned. No goroutine is started to wait
+// for it.
+func (s *Server) Close() error { return s.closer.Close() }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
@@ -260,12 +270,26 @@ func (s *Server) Close() error {
 // close goes on as Close would and completes when those callbacks have
 // returned. Called from a callback it returns at once, as Close does.
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.running.Shutdown(ctx, s.log, callback.Stop{Inside: callback.Goroutine() == s.workID.Load(), Begin: s.cancel, Close: s.Close})
+	return s.running.Shutdown(ctx, s.log, s.closer.Shutdown(s.Close))
 }
 
-func (s *Server) closeAsync() {
+// own reports whether the caller runs on the goroutine of work, in a
+// callback of the link, or the end of the close.
+func (s *Server) own() bool {
+	return callback.Goroutine() == s.workID.Load() || s.running.Inside() || s.tail.Finishing()
+}
+
+// stopParts stops the server's parts without waiting for them, for the
+// first close.
+func (s *Server) stopParts() error {
 	s.cancel()
-	go func() { _ = s.close() }()
+	return s.sec.Shutdown()
+}
+
+// finish completes the close on the server's goroutine that ends last.
+func (s *Server) finish() {
+	s.tellUp() // a change the goroutine of work did not get to
+	s.setState(iec102.StateClosed, nil)
 }
 
 // stop ends the server after a callback did not return normally: Err
@@ -276,24 +300,7 @@ func (s *Server) stop(err error) {
 		s.failed = fmt.Errorf("%w: %w", iec102.ErrClosed, err)
 	}
 	s.failMu.Unlock()
-	s.closeAsync()
-}
-
-func (s *Server) close() error {
-	first := false
-	s.closeOnce.Do(func() {
-		first = true
-		s.cancel()
-		s.closeErr = s.sec.Close()
-		s.wg.Wait()
-	})
-	if !first {
-		return nil
-	}
-	s.tellUp() // a change the goroutine of work did not get to
-	// Outside the Once: OnState(StateClosed) may call Close.
-	s.setState(iec102.StateClosed, nil)
-	return s.closeErr
+	s.closer.Begin()
 }
 
 // Done is closed when the station stops: after Close, a transport
@@ -563,7 +570,6 @@ func (u *linkUser) Reset(user bool) {
 }
 
 func (s *Server) work() {
-	defer s.wg.Done()
 	// A Handler, Clock or Authorizer that ends this goroutine
 	// (runtime.Goexit) would leave the station without anyone to serve its
 	// requests: it is stopped instead.

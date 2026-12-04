@@ -31,6 +31,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 	"github.com/otfabric/go-iec60870-5/telecontrol"
@@ -143,7 +144,11 @@ type Client struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// tail completes the close on the last of the client's goroutines:
+	// deliver, the poller or supervisor, and the link (until its
+	// OnStopped).
+	tail   *lifecycle.Tail
+	closer lifecycle.Closer
 
 	// handlerID and superID are the goroutines of deliver and of the
 	// supervisor (poller), on which the callbacks run.
@@ -201,8 +206,12 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
+	c.tail = lifecycle.NewTail(c.finish)
+	c.closer = lifecycle.Closer{Tail: c.tail, Stop: c.stopParts, Inside: c.own}
 	lc.OnFrame = callback.Counted(&c.running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(&c.running, lc.OnDiscard)
+	lc.OnStopped = c.linkStopped(callback.CountedFunc(&c.running, lc.OnStopped))
+	c.tail.Hold() // the link's, released when it has stopped
 	if p.Mode == iec101.ModeBalanced {
 		c.bal, err = link.NewBalanced(rw, lc,
 			link.BalancedConfig{Addr: cfg.OwnAddr, Remote: cfg.LinkAddr, DIR: true}, balancedUser{c})
@@ -215,14 +224,24 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("%w: %w", iec101.ErrInvalidConfig, err)
 		}
 	}
-	c.wg.Add(2)
-	go c.deliver()
+	c.tail.Go(c.deliver)
 	if c.bal != nil {
-		go c.runBalanced()
+		c.tail.Go(c.runBalanced)
 	} else {
-		go c.runUnbalanced()
+		c.tail.Go(c.runUnbalanced)
 	}
 	return c, nil
+}
+
+// linkStopped returns the link's OnStopped: user, the application's, then
+// the release of the link's hold on the tail.
+func (c *Client) linkStopped(user func()) func() {
+	return func() {
+		defer c.tail.Release()
+		if user != nil {
+			user()
+		}
+	}
 }
 
 // Done is closed when the link station stops: after Close, or when the
@@ -294,17 +313,13 @@ func (c *Client) WaitUp(ctx context.Context) error {
 // first call closes the transport and returns its error; later calls
 // return nil.
 //
-// Called from Config.Handler or Config.OnState on one of the client's
-// goroutines, Close cannot wait for that goroutine: it stops the client
-// and returns nil at once, and the close completes, StateClosed reported
-// included, when the callback has returned.
-func (c *Client) Close() error {
-	if c.own() {
-		c.closeAsync()
-		return nil
-	}
-	return c.close()
-}
+// Called from a callback (Config.Handler, Config.OnState, the link's
+// OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback:
+// it stops the client and returns nil at once, and the close completes,
+// StateClosed reported included, on the client's goroutine that ends
+// last, when the callback has returned. No goroutine is started to wait
+// for it.
+func (c *Client) Close() error { return c.closer.Close() }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
@@ -314,48 +329,33 @@ func (c *Client) Close() error {
 // close goes on as Close would and completes when those callbacks have
 // returned. Called from a callback it returns at once, as Close does.
 func (c *Client) Shutdown(ctx context.Context) error {
-	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: c.own(), Begin: func() {
-		c.cancel()
-		c.req.FailAll(iec101.ErrClosed)
-	}, Close: c.Close})
+	return c.running.Shutdown(ctx, c.log, c.closer.Shutdown(c.Close))
 }
 
-func (c *Client) close() error {
-	c.mu.Lock()
-	if c.state == iec101.StateClosed {
-		c.mu.Unlock()
-		return nil
-	}
-	c.mu.Unlock()
+// stopParts stops the client's parts without waiting for them, for the
+// first close. A request waiting for an answer learns at once that none
+// will come.
+func (c *Client) stopParts() error {
 	c.cancel()
-	// Before the goroutines are joined: a request waiting for an answer
-	// learns at once that none will come.
 	c.req.FailAll(iec101.ErrClosed)
-	var err error
 	if c.bal != nil {
-		err = c.bal.Close()
-	} else {
-		err = c.pri.Close()
+		return c.bal.Shutdown()
 	}
-	c.wg.Wait()
+	return c.pri.Shutdown()
+}
+
+// finish completes the close on the client's goroutine that ends last.
+func (c *Client) finish() {
 	c.setState(iec101.StateClosed, nil)
 	c.req.FailAll(iec101.ErrClosed)
-	return err
 }
 
-// closeAsync stops the client from one of its own goroutines and completes
-// the close on a new one.
-func (c *Client) closeAsync() {
-	c.cancel()
-	c.req.FailAll(iec101.ErrClosed)
-	go func() { _ = c.close() }()
-}
-
-// own reports whether the caller runs on one of the client's goroutines:
-// the Handler's or the supervisor's.
+// own reports whether the caller runs on one of the client's goroutines
+// (the Handler's or the supervisor's), in a callback of the link, or the
+// end of the close.
 func (c *Client) own() bool {
 	id := callback.Goroutine()
-	return id == c.handlerID.Load() || id == c.superID.Load()
+	return id == c.handlerID.Load() || id == c.superID.Load() || c.running.Inside() || c.tail.Finishing()
 }
 
 // stop ends the client after a callback did not return normally: Err
@@ -366,7 +366,7 @@ func (c *Client) stop(err error) {
 		c.failed = fmt.Errorf("%w: %w", iec101.ErrClosed, err)
 	}
 	c.failMu.Unlock()
-	c.closeAsync()
+	c.closer.Begin()
 }
 
 // inHandler returns [iec101.ErrInHandler] for a request made on one of the
@@ -484,7 +484,6 @@ func (c *Client) NoReplyDropped() uint64 {
 }
 
 func (c *Client) deliver() {
-	defer c.wg.Done()
 	c.guarded("handler", c.deliverLoop)
 }
 
@@ -604,7 +603,6 @@ func (c *Client) sleep(d time.Duration) bool {
 }
 
 func (c *Client) runUnbalanced() {
-	defer c.wg.Done()
 	c.guarded("poller", c.pollUnbalanced)
 }
 
@@ -698,7 +696,6 @@ func (c *Client) pollUnbalanced() {
 // context, so a request whose context ends does not abandon an exchange
 // half way.
 func (c *Client) runBalanced() {
-	defer c.wg.Done()
 	c.guarded("supervisor", c.superviseBalanced)
 }
 

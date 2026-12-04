@@ -11,9 +11,10 @@ import (
 
 // reconnectLoop re-establishes a lost connection with exponential backoff
 // and equal jitter. It runs until a connection is established or the client
-// is closed. The caller has set c.dialing and added to c.wg.
+// is closed. The caller has set c.dialing and taken its hold on
+// c.workers.
 func (c *Client) reconnectLoop() {
-	defer c.wg.Done()
+	defer c.workers.Release()
 
 	delay := c.opts.reconnect.MinDelay
 	timer := time.NewTimer(c.opts.jitter(delay))

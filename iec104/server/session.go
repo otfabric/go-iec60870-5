@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +51,11 @@ type Session struct {
 	ready  chan struct{}
 	ctx    context.Context
 	cancel context.CancelFunc
+	// atEnd are called when every goroutine of the session has ended
+	// (runEnded), under endMu; ended is set then.
+	endMu  sync.Mutex
+	atEnd  []func()
+	isOver bool
 }
 
 // newSession starts the protocol machine on conn. The callbacks wait for
@@ -115,6 +121,11 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 		OnClose: func(err error) {
 			s.onClose(err)
 		},
+		// The context ends with the link, not only when the dispatcher
+		// reports the end: a callback that blocks on the dispatcher is
+		// told at once.
+		OnDone:  cancel,
+		OnEnded: func() { srv.sessionEnded(s) },
 	}
 	if grp.assoc != nil {
 		src, _ := sourceOf(conn.RemoteAddr())
@@ -124,16 +135,32 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 	}
 	s.link = link.New(conn, cfg)
 	s.lk.CompareAndSwap(nil, s.link)
-	// The context ends with the link, not only when the dispatcher reports
-	// the end: a callback that blocks on the dispatcher is told at once.
-	go func() {
-		select {
-		case <-s.link.Done():
-		case <-ctx.Done():
-		}
-		cancel()
-	}()
 	return s
+}
+
+// whenEnded calls f once every goroutine of the session has ended: at
+// once when they have.
+func (s *Session) whenEnded(f func()) {
+	s.endMu.Lock()
+	if !s.isOver {
+		s.atEnd = append(s.atEnd, f)
+		s.endMu.Unlock()
+		return
+	}
+	s.endMu.Unlock()
+	f()
+}
+
+// runEnded calls what waits for the end of the session.
+func (s *Session) runEnded() {
+	s.endMu.Lock()
+	s.isOver = true
+	fs := s.atEnd
+	s.atEnd = nil
+	s.endMu.Unlock()
+	for _, f := range fs {
+		f()
+	}
 }
 
 // ended reports whether the session has ended or is ending: its link
@@ -325,10 +352,6 @@ func (s *Session) LocalAddr() net.Addr { return s.conn.LocalAddr() }
 // certificate of a *tls.Conn. It must not be read from, written to or
 // closed.
 func (s *Session) Conn() net.Conn { return s.conn }
-
-// dispatched is closed when the session has made its last call of the
-// Handler and the state handler.
-func (s *Session) dispatched() <-chan struct{} { return s.link.Dispatched() }
 
 // Context returns a context that is cancelled when the session ends. Use it
 // to bound the work a handler does on behalf of the session.

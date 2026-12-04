@@ -141,7 +141,11 @@ type Server struct {
 	in     chan received // received requests for the handler goroutine
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// tail completes the close on the last of the station's goroutines:
+	// the handler goroutine, the balanced supervisor and the link (until
+	// its OnStopped).
+	tail   *lifecycle.Tail
+	closer lifecycle.Closer
 
 	// inMu orders receive against the close: once inClosed is set,
 	// nothing more is put into in, and what it holds is reported dropped.
@@ -155,11 +159,6 @@ type Server struct {
 	up chan struct{}
 	// upPending is set with the signal and cleared by the call that tells.
 	upPending atomic.Bool
-
-	// closeOnce makes the close happen once; closeErr is the transport's
-	// error, returned by the first Close.
-	closeOnce sync.Once
-	closeErr  error
 
 	// handlerID and superID are the goroutines of handle and of the
 	// balanced supervisor.
@@ -195,12 +194,16 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		notifying: make(chan struct{}, 1),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.tail = lifecycle.NewTail(s.finish)
+	s.closer = lifecycle.Closer{Tail: s.tail, Stop: s.stopParts, Inside: s.own}
 	lc := p.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
 	lc.OnFrame = callback.Counted(&s.running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(&s.running, lc.OnDiscard)
+	lc.OnStopped = s.linkStopped(callback.CountedFunc(&s.running, lc.OnStopped))
+	s.tail.Hold() // the link's, released when it has stopped
 	if p.Mode == iec101.ModeBalanced {
 		s.out = make(chan []byte, cfg.QueueSize)
 		s.bal, err = link.NewBalanced(rw, lc, link.BalancedConfig{Addr: cfg.LinkAddr, Remote: cfg.Remote}, balancedUser{s})
@@ -210,31 +213,35 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", iec101.ErrInvalidConfig, err)
 	}
-	s.wg.Add(1)
-	go s.handle()
+	s.tail.Go(s.handle)
 	if s.bal != nil {
-		s.wg.Add(1)
-		go s.runBalanced()
+		s.tail.Go(s.runBalanced)
 	}
 	return s, nil
+}
+
+// linkStopped returns the link's OnStopped: user, the application's, then
+// the release of the link's hold on the tail.
+func (s *Server) linkStopped(user func()) func() {
+	return func() {
+		defer s.tail.Release()
+		if user != nil {
+			user()
+		}
+	}
 }
 
 // Close stops the station and waits for its goroutines. Close is safe to
 // call more than once and from several goroutines: the first call closes
 // the transport and returns its error; later calls return nil.
 //
-// Called from the Handler or Config.OnState on one of the server's
-// goroutines, Close cannot wait for that goroutine: it stops the server
-// and returns nil at once, and the close completes, StateClosed reported
-// included, when the callback has returned.
-func (s *Server) Close() error {
-	if s.own() {
-		s.cancel()
-		go func() { _ = s.close() }()
-		return nil
-	}
-	return s.close()
-}
+// Called from a callback (the Handler, Config.OnState, the link's
+// OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback:
+// it stops the server and returns nil at once, and the close completes,
+// StateClosed reported included, on the station's goroutine that ends
+// last, when the callback has returned. No goroutine is started to wait
+// for it.
+func (s *Server) Close() error { return s.closer.Close() }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
@@ -244,14 +251,33 @@ func (s *Server) Close() error {
 // close goes on as Close would and completes when those callbacks have
 // returned. Called from a callback it returns at once, as Close does.
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.running.Shutdown(ctx, s.log, callback.Stop{Inside: s.own(), Begin: s.cancel, Close: s.Close})
+	return s.running.Shutdown(ctx, s.log, s.closer.Shutdown(s.Close))
 }
 
-// own reports whether the caller runs on one of the server's goroutines:
-// the Handler's or the supervisor's.
+// own reports whether the caller runs on one of the server's goroutines
+// (the Handler's or the supervisor's), in a callback of the link, or the
+// end of the close.
 func (s *Server) own() bool {
 	id := callback.Goroutine()
-	return id == s.handlerID.Load() || id == s.superID.Load()
+	return id == s.handlerID.Load() || id == s.superID.Load() || s.running.Inside() || s.tail.Finishing()
+}
+
+// stopParts stops the station's parts without waiting for them, for the
+// first close: the handler goroutine and the supervisor end with ctx, the
+// link with its Shutdown.
+func (s *Server) stopParts() error {
+	s.cancel()
+	if s.bal != nil {
+		return s.bal.Shutdown()
+	}
+	return s.sec.Shutdown()
+}
+
+// finish completes the close on the station's goroutine that ends last:
+// what was accepted and never handled is reported, then StateClosed.
+func (s *Server) finish() {
+	s.reportDropped()
+	s.setState(iec101.StateClosed, nil)
 }
 
 // stop ends the server after a callback did not return normally: Err
@@ -262,29 +288,7 @@ func (s *Server) stop(err error) {
 		s.failed = fmt.Errorf("%w: %w", iec101.ErrClosed, err)
 	}
 	s.failMu.Unlock()
-	s.cancel()
-	go func() { _ = s.close() }()
-}
-
-func (s *Server) close() error {
-	first := false
-	s.closeOnce.Do(func() {
-		first = true
-		s.cancel()
-		if s.bal != nil {
-			s.closeErr = s.bal.Close()
-		} else {
-			s.closeErr = s.sec.Close()
-		}
-		s.wg.Wait()
-	})
-	if !first {
-		return nil
-	}
-	s.reportDropped()
-	// Outside the Once: OnState(StateClosed) may call Close.
-	s.setState(iec101.StateClosed, nil)
-	return s.closeErr
+	s.closer.Begin()
 }
 
 // Done is closed when the station stops: after Close, or when the
@@ -568,7 +572,6 @@ func (s *Server) reportDropped() {
 }
 
 func (s *Server) handle() {
-	defer s.wg.Done()
 	// A Handler or Authorizer that ends this goroutine (runtime.Goexit)
 	// would leave the station without anyone to take its requests: it is
 	// stopped instead.
@@ -742,7 +745,6 @@ func (u balancedUser) Reset(user bool) {
 }
 
 func (s *Server) runBalanced() {
-	defer s.wg.Done()
 	normal := false
 	defer func() {
 		if !normal {

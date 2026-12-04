@@ -12,6 +12,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 )
 
@@ -75,11 +76,15 @@ type Group struct {
 	switching  bool
 	switcher   atomic.Uint64 // goroutine calling the switch handler, 0 when idle
 
-	kick      chan struct{}
-	pending   chan struct{} // callbacks are due: see tell
-	closeCh   chan struct{}
-	closeDone chan struct{}
-	wg        sync.WaitGroup
+	kick    chan struct{}
+	pending chan struct{} // callbacks are due: see tell
+	closeCh chan struct{}
+	// tail completes the close when the last of the group's parts has
+	// ended: the supervisor, the goroutine that tells, each dial, each
+	// connection (until its own close is complete), and the switch
+	// handler while it runs. No goroutine waits for another.
+	tail   *lifecycle.Tail
+	closer lifecycle.Closer
 }
 
 // switched reports a change of the active connection to the switch handler.
@@ -128,7 +133,6 @@ func (g *Group) later() {
 // goroutine of its own: a callback that is slow, or that calls the group,
 // must not keep the supervisor from its work.
 func (g *Group) tell() {
-	defer g.wg.Done()
 	for {
 		select {
 		case <-g.closeCh:
@@ -163,6 +167,21 @@ func (g *Group) tellSwitches(ctx context.Context, wait bool) {
 		}
 		g.switchMu.Lock()
 	}
+	if len(g.switches) == 0 {
+		return
+	}
+	// The call is held in tail: Close waits for it. After the close it is
+	// not made.
+	if g.isClosed() || !g.tail.Hold() {
+		g.switches = nil
+		return
+	}
+	defer func() {
+		// After switchMu is let go of (deferred first, run last).
+		g.switchMu.Unlock()
+		g.tail.Release()
+		g.switchMu.Lock()
+	}()
 	g.switching = true
 	g.switcher.Store(goroutineID())
 	for len(g.switches) > 0 {
@@ -198,7 +217,7 @@ func (g *Group) wake() {
 // inCallback reports whether the caller is inside the switch handler or a
 // callback of one of the group's connections.
 func (g *Group) inCallback() bool {
-	if g.switcher.Load() == goroutineID() {
+	if g.switcher.Load() == goroutineID() || g.tail.Finishing() {
 		return true
 	}
 	for _, c := range g.clients {
@@ -219,14 +238,15 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		return nil, fmt.Errorf("%w: a group needs at least one address", iec104.ErrInvalidOption)
 	}
 	g := &Group{
-		dialing:   make([]bool, len(addrs)),
-		delay:     make([]time.Duration, len(addrs)),
-		notYet:    make([]time.Time, len(addrs)),
-		kick:      make(chan struct{}, 1),
-		pending:   make(chan struct{}, 1),
-		closeCh:   make(chan struct{}),
-		closeDone: make(chan struct{}),
+		dialing: make([]bool, len(addrs)),
+		delay:   make([]time.Duration, len(addrs)),
+		notYet:  make([]time.Time, len(addrs)),
+		kick:    make(chan struct{}, 1),
+		pending: make(chan struct{}, 1),
+		closeCh: make(chan struct{}),
 	}
+	g.tail = lifecycle.NewTail(g.finish)
+	g.closer = lifecycle.Closer{Tail: g.tail, Stop: g.stop, Inside: g.inCallback, FinishInline: true}
 	g.switchIdle = make(chan struct{})
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	for _, addr := range addrs {
@@ -234,9 +254,13 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		all = append(all, WithAutoStart(false), func(o *options) { o.stateTap = g.wake })
 		c, err := New(addr, all...)
 		if err != nil {
+			// Every address has the same options, so only the first New
+			// fails; and New starts nothing that would need a Close.
 			g.cancel()
 			return nil, err
 		}
+		g.tail.Hold() // the connection's, released when its close is complete
+		c.closedHook = g.tail.Release
 		g.clients = append(g.clients, c)
 	}
 	first := g.clients[0].opts
@@ -279,9 +303,9 @@ func (g *Group) Connect(ctx context.Context) error {
 		return iec104.ErrClosed
 	case !g.started:
 		g.started = true
-		g.wg.Add(2)
-		go g.supervise()
-		go g.tell()
+		// Under the lock that guards closed: Close waits for them.
+		g.tail.Go(g.supervise)
+		g.tail.Go(g.tell)
 	}
 	g.stateMu.Unlock()
 
@@ -303,68 +327,46 @@ func (g *Group) Connect(ctx context.Context) error {
 // Close closes every connection of the group. When it returns the handlers,
 // the switch handler included, have been called for the last time, as for
 // [Client.Close]. Called from one of them it cannot wait for that call: it
-// returns at once and the close completes when the call has returned. Close
-// is idempotent; every caller outside a callback returns when the group is
+// returns at once and the close completes, on the group's goroutine or
+// callback that ends last, when the call has returned. Close is
+// idempotent; every caller outside a callback returns when the group is
 // closed.
 func (g *Group) Close() error {
-	inside := g.inCallback()
-	g.beginClose(inside)
-	if inside {
-		return nil
-	}
-	<-g.closeDone
-	return nil
-}
-
-// beginClose stops the group without waiting: it closes the clients and
-// waits for the switch handler on a goroutine that closes g.closeDone.
-// From inside a callback, what the clients received and did not handle
-// yet is discarded.
-func (g *Group) beginClose(inside bool) {
-	g.stateMu.Lock()
-	first := !g.closed
-	if first {
-		g.closed = true
-		close(g.closeCh)
-		// Gives up a STARTDT or STOPDT the group is waiting for.
-		g.cancel()
-	}
-	g.stateMu.Unlock()
-
-	if inside {
+	if g.inCallback() {
+		// What the clients received and did not handle yet is discarded.
 		for _, c := range g.clients {
 			c.quiet.Store(true)
 		}
 	}
-	if first {
-		go func() {
-			g.wg.Wait()
-			var wg sync.WaitGroup
-			for _, c := range g.clients {
-				wg.Go(func() {
-					_ = c.Close()
-				})
-			}
-			wg.Wait()
-			// Under mu: a Switchover that was under way has finished, and
-			// another one finds the group closed.
-			g.mu.Lock()
-			g.active.Store(nil)
-			g.mu.Unlock()
-			// The switch handler: not called again, and a call in progress
-			// has returned.
-			g.switchMu.Lock()
-			g.switches = nil
-			for g.switching {
-				idle := g.switchIdle
-				g.switchMu.Unlock()
-				<-idle
-				g.switchMu.Lock()
-			}
-			g.switchMu.Unlock()
-			close(g.closeDone)
-		}()
+	return g.closer.Close()
+}
+
+// stop stops the group without waiting, for the first close: the
+// supervisor and the dials end, a STARTDT or STOPDT the group waits for is
+// given up, and every connection begins its close.
+func (g *Group) stop() error {
+	g.stateMu.Lock()
+	g.closed = true
+	close(g.closeCh)
+	g.stateMu.Unlock()
+	g.cancel()
+	for _, c := range g.clients {
+		c.closer.Begin()
 	}
+	return nil
+}
+
+// finish completes the close: every connection is closed, and the switch
+// handler is not called again.
+func (g *Group) finish() {
+	// Under mu: a Switchover that was under way has finished, and another
+	// one finds the group closed.
+	g.mu.Lock()
+	g.active.Store(nil)
+	g.mu.Unlock()
+	g.switchMu.Lock()
+	g.switches = nil
+	g.switchMu.Unlock()
 }
 
 // Shutdown closes the group as [Group.Close] does, but waits for the
@@ -375,11 +377,9 @@ func (g *Group) beginClose(inside bool) {
 // as Close would and completes when those callbacks have returned. Called
 // from a callback it returns at once, as Close does.
 func (g *Group) Shutdown(ctx context.Context) error {
-	inside := g.inCallback()
-	if !inside {
-		g.beginClose(false)
-	}
-	return g.running.Shutdown(ctx, g.log(), callback.Stop{Inside: inside, Close: g.Close, Count: g.runningCount})
+	stop := g.closer.Shutdown(g.Close)
+	stop.Count = g.runningCount
+	return g.running.Shutdown(ctx, g.log(), stop)
 }
 
 // runningCount counts the callbacks of the group and its connections in
@@ -393,7 +393,6 @@ func (g *Group) runningCount() int {
 }
 
 func (g *Group) supervise() {
-	defer g.wg.Done()
 	tick := time.NewTicker(g.interval)
 	defer tick.Stop()
 	for {
@@ -426,13 +425,13 @@ func (g *Group) dial(i int) {
 		g.dialMu.Unlock()
 		return
 	}
-	g.wg.Add(1)
+	g.tail.Hold() // under the lock that guards closed
 	g.stateMu.Unlock()
 	g.dialing[i] = true
 	g.dialMu.Unlock()
 
 	go func() {
-		defer g.wg.Done()
+		defer g.tail.Release()
 		ctx, cancel := context.WithTimeout(g.ctx, g.connectTimeout)
 		err := c.Connect(ctx) // the state change wakes the supervisor
 		cancel()

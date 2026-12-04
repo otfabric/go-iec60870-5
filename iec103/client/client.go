@@ -38,6 +38,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/ft12"
 	"github.com/otfabric/go-iec60870-5/iec103"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -166,10 +167,11 @@ type Client struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
-
-	closeOnce sync.Once
-	closeErr  error
+	// tail completes the close on the last of the client's goroutines:
+	// deliver, the link loop, the initialization after a reset, and the
+	// link (until its OnStopped).
+	tail   *lifecycle.Tail
+	closer lifecycle.Closer
 
 	handlerID atomic.Uint64 // the goroutine of deliver
 	runID     atomic.Uint64 // the goroutine of the link loop
@@ -209,17 +211,28 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		cfg.MaxResult = 0 // no bound
 	}
 	running := new(callback.Running)
+	var c *Client
+	tail := lifecycle.NewTail(func() { c.finish() })
 	lc := cfg.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
 	}
 	lc.OnFrame = callback.Counted(running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(running, lc.OnDiscard)
+	user := callback.CountedFunc(running, lc.OnStopped)
+	lc.OnStopped = func() {
+		defer tail.Release()
+		if user != nil {
+			user()
+		}
+	}
+	tail.Hold() // the link's, released when it has stopped
 	pri, err := link.NewPrimary(rw, lc)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", iec103.ErrInvalidConfig, err)
 	}
-	c := &Client{
+	c = &Client{
+		tail:    tail,
 		running: running,
 		cfg:     cfg,
 		ca:      cfg.CommonAddr,
@@ -237,9 +250,9 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		c.ca = cfg.LinkAddr
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
-	c.wg.Add(2)
-	go c.deliver()
-	go c.run()
+	c.closer = lifecycle.Closer{Tail: tail, Stop: c.stopParts, Inside: c.own}
+	tail.Go(c.deliver)
+	tail.Go(c.run)
 	return c, nil
 }
 
@@ -326,17 +339,12 @@ func (c *Client) IdentificationFor(cause iec103.Cause) *iec103.ASDU {
 // than once and from several goroutines: the first call closes the
 // transport and returns its error; later calls return nil.
 //
-// Called from the Handler or OnState, Close cannot wait for the goroutine
-// it runs on: it stops the client and returns nil at once, and the close
-// completes, StateClosed reported included, when that callback has
-// returned.
-func (c *Client) Close() error {
-	if c.own() {
-		c.closeAsync()
-		return nil
-	}
-	return c.close()
-}
+// Called from a callback (the Handler, OnState, the link's OnFrame,
+// OnDiscard and OnStopped), Close cannot wait for that callback: it stops
+// the client and returns nil at once, and the close completes, StateClosed
+// reported included, on the client's goroutine that ends last, when the
+// callback has returned. No goroutine is started to wait for it.
+func (c *Client) Close() error { return c.closer.Close() }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
@@ -346,20 +354,26 @@ func (c *Client) Close() error {
 // close goes on as Close would and completes when those callbacks have
 // returned. Called from a callback it returns at once, as Close does.
 func (c *Client) Shutdown(ctx context.Context) error {
-	return c.running.Shutdown(ctx, c.log, callback.Stop{Inside: c.own(), Begin: c.cancel, Close: c.Close})
+	return c.running.Shutdown(ctx, c.log, c.closer.Shutdown(c.Close))
 }
 
 // own reports whether the caller runs on the goroutine of the Handler or
-// of the link loop, which calls OnState.
+// of the link loop, which calls OnState, in a callback of the link, or the
+// end of the close.
 func (c *Client) own() bool {
 	id := callback.Goroutine()
-	return id == c.handlerID.Load() || id == c.runID.Load()
+	return id == c.handlerID.Load() || id == c.runID.Load() || c.running.Inside() || c.tail.Finishing()
 }
 
-func (c *Client) closeAsync() {
+// stopParts stops the client's parts without waiting for them, for the
+// first close.
+func (c *Client) stopParts() error {
 	c.cancel()
-	go func() { _ = c.close() }()
+	return c.pri.Shutdown()
 }
+
+// finish completes the close on the client's goroutine that ends last.
+func (c *Client) finish() { c.setState(iec103.StateClosed, nil) }
 
 // stop ends the client after a callback did not return normally: Err
 // reports err from now on, unless the client was closing already.
@@ -369,23 +383,7 @@ func (c *Client) stop(err error) {
 		c.failed = fmt.Errorf("%w: %w", iec103.ErrClosed, err)
 	}
 	c.failMu.Unlock()
-	c.closeAsync()
-}
-
-func (c *Client) close() error {
-	first := false
-	c.closeOnce.Do(func() {
-		first = true
-		c.cancel()
-		c.closeErr = c.pri.Close()
-		c.wg.Wait()
-	})
-	if !first {
-		return nil
-	}
-	// Outside the Once: OnState(StateClosed) may call Close.
-	c.setState(iec103.StateClosed, nil)
-	return c.closeErr
+	c.closer.Begin()
 }
 
 // inHandler returns [iec103.ErrClosed] after Close, and
@@ -503,7 +501,6 @@ func (c *Client) receive(data []byte) {
 }
 
 func (c *Client) deliver() {
-	defer c.wg.Done()
 	c.guarded("handler", c.deliverLoop)
 }
 
@@ -700,7 +697,6 @@ func (c *Client) initLink() (link.Status, error) {
 }
 
 func (c *Client) run() {
-	defer c.wg.Done()
 	c.guarded("link loop", c.runLoop)
 }
 
@@ -725,8 +721,7 @@ func (c *Client) runLoop() {
 			}
 			acd, dfc = st.ACD, st.DFC
 			c.setState(iec103.StateUp, nil)
-			c.wg.Add(1)
-			go c.afterInit()
+			c.tail.Go(c.afterInit)
 		}
 		// Broadcasts go out whatever DFC says (clause 6.3).
 		select {
@@ -801,7 +796,6 @@ func (c *Client) runLoop() {
 // afterInit runs the application part of clause 7.4.1: time
 // synchronization and general interrogation.
 func (c *Client) afterInit() {
-	defer c.wg.Done()
 	c.guarded("initialization", c.initApplication)
 }
 

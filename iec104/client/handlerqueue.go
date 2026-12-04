@@ -4,6 +4,7 @@ package client
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 )
@@ -17,9 +18,13 @@ const handlerQueueSize = 256
 // answers, matches an ASDU first and then queues it here: a slow Handler
 // does not hold the answers back while there is room in the queue.
 type handlerQueue struct {
-	c    *Client
-	ch   chan *asdu.ASDU
-	done chan struct{}
+	c  *Client
+	ch chan *asdu.ASDU
+	// parties counts the dispatcher (until finish) and the Handler's
+	// goroutine (until it has handled the rest of the queue); the last to
+	// arrive runs after, the end of the link.
+	parties atomic.Int32
+	after   func()
 }
 
 // handlerGoroutines are the goroutines that call the Handler, by id, for
@@ -51,8 +56,10 @@ func (c *Client) newHandlerQueue() *handlerQueue {
 	if c.opts.handler == nil {
 		return nil
 	}
-	q := &handlerQueue{c: c, ch: make(chan *asdu.ASDU, handlerQueueSize), done: make(chan struct{})}
+	q := &handlerQueue{c: c, ch: make(chan *asdu.ASDU, handlerQueueSize)}
+	q.parties.Store(2)
 	started := make(chan struct{})
+	c.workers.Hold() // the caller (connect) holds workers: it succeeds
 	go q.run(started)
 	// Registered before the link delivers anything: inCallback knows the
 	// goroutine before the Handler is first called.
@@ -65,8 +72,11 @@ func (q *handlerQueue) run(started chan<- struct{}) {
 	id := goroutineID()
 	c.handlers.set(id, true)
 	close(started)
-	defer close(q.done)
+	defer c.workers.Release()
 	defer c.handlers.set(id, false)
+	// Still registered: a state handler that the end of the link calls
+	// here may call Close, which returns at once.
+	defer q.arrive()
 	h := c.opts.handler
 	for a := range q.ch {
 		if c.quiet.Load() {
@@ -86,11 +96,23 @@ func (q *handlerQueue) put(a *asdu.ASDU) {
 	}
 }
 
-// finish returns when the Handler has been given everything queued and its
-// goroutine has ended. It is the dispatcher's last call for the link.
-func (q *handlerQueue) finish() {
-	if q != nil {
-		close(q.ch)
-		<-q.done
+// finish runs after once the Handler has been given everything queued:
+// on the dispatcher when it has, or on the Handler's goroutine when it has
+// handled the rest. It is the dispatcher's last call for the link, and it
+// does not wait. A nil q runs after at once.
+func (q *handlerQueue) finish(after func()) {
+	if q == nil {
+		after()
+		return
+	}
+	q.after = after
+	close(q.ch)
+	q.arrive()
+}
+
+// arrive counts one party; the last one runs after.
+func (q *handlerQueue) arrive() {
+	if q.parties.Add(-1) == 0 {
+		q.after()
 	}
 }

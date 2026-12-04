@@ -267,6 +267,10 @@ type Server struct {
 
 	// received requests for the handler goroutine
 
+	// tail completes the close on the last of the station's goroutines:
+	// the handler goroutine, the balanced supervisor and the link (until
+	// its OnStopped).
+
 	// inMu orders receive against the close: once inClosed is set,
 	// nothing more is put into in, and what it holds is reported dropped.
 
@@ -277,9 +281,6 @@ type Server struct {
 	// StateUp (unbalanced): the handler goroutine tells OnState.
 
 	// upPending is set with the signal and cleared by the call that tells.
-
-	// closeOnce makes the close happen once; closeErr is the transport's
-	// error, returned by the first Close.
 
 	// handlerID and superID are the goroutines of handle and of the
 	// balanced supervisor.
@@ -310,7 +311,7 @@ func (s *Server) Close() error
 
 Close stops the station and waits for its goroutines. Close is safe to call more than once and from several goroutines: the first call closes the transport and returns its error; later calls return nil.
 
-Called from the Handler or Config.OnState on one of the server's goroutines, Close cannot wait for that goroutine: it stops the server and returns nil at once, and the close completes, StateClosed reported included, when the callback has returned.
+Called from a callback (the Handler, Config.OnState, the link's OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback: it stops the server and returns nil at once, and the close completes, StateClosed reported included, on the station's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
 
 #### func (Server) Confirm
 

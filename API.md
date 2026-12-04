@@ -53,16 +53,20 @@ discarded).
 `SingleCharAck`, `SenderAddr` (balanced responses with the own address
 instead of the receiver's, IEC 60870-5-101:2003 6.2.1.2), `FrameGap` (an
 unfinished frame followed by a longer pause is discarded; default
-`Timeout`, negative disables), the `OnFrame`/`OnDiscard` hooks and a
-`Logger`. A hook or handler may call `Close`, which then does not wait for
-the goroutine the call runs on; one that does not return normally is
-logged with its stack and stops the station (`Err`).
+`Timeout`, negative disables), the `OnFrame`/`OnDiscard` hooks,
+`OnStopped` (called once, on the last of the station's reader and writer,
+when both have stopped) and a `Logger`. A hook or handler may call
+`Close`, which then does not wait for the goroutine the call runs on; one
+that does not return normally is logged with its stack and stops the
+station (`Err`). `Shutdown` stops the station as `Close` does without
+waiting for its goroutines and returns the error of the transport's
+`Close`; `OnStopped` tells when they have ended.
 
 | Type | Role | Methods |
 |---|---|---|
-| `Primary` | unbalanced primary (polling) | `Init`, `RequestStatus`, `ResetLink`, `ResetUser`, `ResetFCB`, `SendConfirm`, `SendNoReply`, `RequestData`, `Close`, `Done`, `Err` |
-| `Secondary` | unbalanced secondary | `Close`, `Done`, `Err`; user data and polls go to a `SecondaryHandler` (`UserData`, `Class1`, `Class2`, `HasClass1`, `Reset`) |
-| `Balanced` | balanced station | `Init`, `RequestStatus`, `ResetLink`, `Send`, `Test`, `Close`, `Done`, `Err`; peer data goes to a `BalancedHandler` |
+| `Primary` | unbalanced primary (polling) | `Init`, `RequestStatus`, `ResetLink`, `ResetUser`, `ResetFCB`, `SendConfirm`, `SendNoReply`, `RequestData`, `Close`, `Shutdown`, `Done`, `Err` |
+| `Secondary` | unbalanced secondary | `Close`, `Shutdown`, `Done`, `Err`; user data and polls go to a `SecondaryHandler` (`UserData`, `Class1`, `Class2`, `HasClass1`, `Reset`) |
+| `Balanced` | balanced station | `Init`, `RequestStatus`, `ResetLink`, `Send`, `Test`, `Close`, `Shutdown`, `Done`, `Err`; peer data goes to a `BalancedHandler` |
 
 `Control` builds and reads the control field (`PrimaryControl`,
 `SecondaryControl`, `PRM`, `FCB`, `FCV`, `ACD`, `DFC`, `DIR`, `Func`).

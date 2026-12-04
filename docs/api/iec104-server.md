@@ -806,10 +806,11 @@ type Server struct {
 	// reporting is set while the goroutine that reports them runs (one at
 	// most).
 
-	// watching holds the goroutines of the certificate policy
-	// (WithTLSCertPolicy), which Close waits for, unless it is called on
-	// one of them; one is added only under mu while the server is not
-	// closed.
+	// own holds the goroutines of the server that call application code
+	// outside a session's link: the admission goroutines (accept filter,
+	// tls.Config callbacks), the reports of refused connections (the
+	// observer) and the certificate policy's (WithTLSCertPolicy). Close
+	// called on one of them does not wait for the close to complete.
 
 	// weakTLS is set when the tls.Config of WithTLS verifies no client
 	// certificate for every connection (ClientAuth weaker than
@@ -818,14 +819,13 @@ type Server struct {
 	// WithRedundancyGroups.
 
 	// closed by Close
-	// pumps counts the goroutines of the event queues, which Close waits
-	// for; one is added only under mu while the server is not closed.
 
-	// closing is what Close took over: written under mu by the first
-	// Close, and err by the goroutine that finishes it, before it closes
-	// done.
-
-	// closed when Close has finished everything
+	// tail completes the close when the last of the server's goroutines
+	// has ended: each Serve, each admission goroutine, the report of
+	// refused connections, each session (until its link's goroutines have
+	// ended), each event queue's pump and each certificate policy's watch.
+	// A goroutine is added only while the server is not closed, or by one
+	// that is itself counted. No goroutine waits for another.
 
 }
 ```
@@ -872,7 +872,7 @@ ClearEvents removes the events a redundancy group holds that are not on their wa
 func (s *Server) Close() error
 ```
 
-Close stops listening and closes every session, as [Session.Close](#func-session-close) does: when it returns no handler is running or will run. The event queues of the redundancy groups ([Server.Enqueue](#func-server-enqueue)) stop sending at Close, and Close waits for the goroutine of each to end. Serve returns ErrServerClosed. Close is safe to call more than once and from several goroutines; called from a callback of a session it returns at once and the close completes when the callback has returned.
+Close stops listening and closes every session, as [Session.Close](#func-session-close) does: when it returns no handler is running or will run. The event queues of the redundancy groups ([Server.Enqueue](#func-server-enqueue)) stop sending at Close, and Close waits for the goroutine of each to end. Serve returns ErrServerClosed. Close is safe to call more than once and from several goroutines; called from a callback of the server it returns at once, and the close completes on the server's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
 
 #### func (Server) Dropped
 
@@ -960,6 +960,9 @@ type Session struct {
 	// nil without metrics.
 
 	// seq counts the ASDUs received, on the dispatcher only.
+
+	// atEnd are called when every goroutine of the session has ended
+	// (runEnded), under endMu; ended is set then.
 
 }
 ```

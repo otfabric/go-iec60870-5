@@ -35,29 +35,35 @@ func TestRunning(t *testing.T) {
 	}
 }
 
-// Shutdown returns what Close returns, from one Close however often it is
-// called; from a callback it is Close on the caller, without Begin; once
-// ctx ends it returns a ShutdownError with the count.
+// Shutdown begins the close and returns Err once Done is closed, whatever
+// ctx; from a callback it is Close on the caller, without Begin; once ctx
+// ends first it returns a ShutdownError with the count.
 func TestShutdown(t *testing.T) {
 	log := logx.New(nil, "test")
 	closeErr := errors.New("close")
 
 	var r Running
-	var closes, begins atomic.Int32
-	stop := Stop{Begin: func() { begins.Add(1) }, Close: func() error { closes.Add(1); return closeErr }}
+	var begins atomic.Int32
+	done := make(chan struct{})
+	close(done)
+	stop := Stop{Begin: func() { begins.Add(1) }, Done: done, Err: func() error { return closeErr }}
 	for range 3 {
 		if err := r.Shutdown(context.Background(), log, stop); err != closeErr {
-			t.Errorf("Shutdown = %v, want Close's error", err)
+			t.Errorf("Shutdown = %v, want the close's error", err)
 		}
 	}
-	// Close has returned: an ended context changes nothing.
+	// The close is complete: an ended context changes nothing.
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := r.Shutdown(ended, log, stop); err != closeErr {
-		t.Errorf("Shutdown after the close, ctx ended = %v, want Close's error", err)
+		t.Errorf("Shutdown after the close, ctx ended = %v, want the close's error", err)
 	}
-	if n, b := closes.Load(), begins.Load(); n != 1 || b != 4 {
-		t.Errorf("Close called %d times, Begin %d, want 1 and 4", n, b)
+	if b := begins.Load(); b != 4 {
+		t.Errorf("Begin called %d times, want 4", b)
+	}
+	stop.Err = nil
+	if err := r.Shutdown(ended, log, stop); err != nil {
+		t.Errorf("Shutdown without Err = %v", err)
 	}
 
 	var inside Running
@@ -68,8 +74,8 @@ func TestShutdown(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	for _, s := range []Stop{
-		{Close: func() error { <-release; return nil }},
-		{Close: func() error { <-release; return nil }, Count: func() int { return 2 }},
+		{Begin: func() {}, Done: release},
+		{Begin: func() {}, Done: release, Count: func() int { return 2 }},
 	} {
 		var r Running
 		entered := make(chan struct{})
@@ -101,5 +107,35 @@ func TestCounted(t *testing.T) {
 	f(1, 2)
 	if n := r.Count(); n != 0 {
 		t.Errorf("Count after = %d", n)
+	}
+}
+
+// Counted and CountedFunc report the goroutine of the call as inside while
+// it runs, nested calls included; a nil f stays nil.
+func TestInside(t *testing.T) {
+	var r Running
+	if r.Inside() {
+		t.Error("inside before any call")
+	}
+	if CountedFunc(&r, nil) != nil {
+		t.Error("CountedFunc(nil) is not nil")
+	}
+	var inner, outer bool
+	f := CountedFunc(&r, func() { inner = r.Inside() && r.Count() == 2 })
+	g := CountedFunc(&r, func() {
+		f()
+		outer = r.Inside()
+		done := make(chan bool)
+		go func() { done <- r.Inside() }()
+		if <-done {
+			t.Error("another goroutine is inside")
+		}
+	})
+	g()
+	if !inner || !outer {
+		t.Errorf("inside: inner %v, outer %v", inner, outer)
+	}
+	if r.Inside() || r.Count() != 0 {
+		t.Errorf("after: inside %v, count %d", r.Inside(), r.Count())
 	}
 }
