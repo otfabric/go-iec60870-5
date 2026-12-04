@@ -55,6 +55,24 @@ closes IEC104-2 of the policy 1.8 review, both its `KeyStore.Save` path and
 its `Config.Rand` path. Nothing else of that review is closed or mitigated
 here; the other findings stay open, and the policy pin stays at 1.7.
 
+IEC 104 controlled station (`iec104/server`): every accepted connection is
+counted as it is accepted, before the accept filter runs, and a connection
+beyond the bound is closed at once by the accept loop, without a goroutine
+of its own and without application code. The bound is the new
+`WithMaxPendingConnections` (default 64) for connections that have no
+session yet, and `WithMaxSessions` with them. `Close` closes the
+connections still in admission and returns without waiting for an accept
+filter or a `tls.Config` callback that blocks; they stay counted until
+they return. The API changes are additions; three behaviours change,
+below. See [docs/upgrading.md](docs/upgrading.md). The version and the
+previous release are provisional: they are set with the releases prepared
+beside this one when they are merged.
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+closes IEC104-5 of the policy 1.8 review. Nothing else of that review is
+closed or mitigated here; the other findings stay open, and the policy pin
+stays at 1.7.
+
 ### Breaking
 
 Behaviour only; no exported identifier changes or disappears.
@@ -124,6 +142,44 @@ Behaviour only; no exported identifier changes or disappears.
   `sec.TestC10ControllingRandomSourceFails`.
 - `sec.TestC12SecureDataAllocations`: the Secure Data path allocates no
   more than v0.12.2, with and without a configured `Config.Rand`.
+- **At most 64 accepted connections without a session, by default.** A
+  connection counts from accept until its session exists or it is
+  rejected: in the accept filter, the choice of the redundancy group, the
+  TLS handshake and the certificate policy. Before, only `WithMaxSessions`
+  bounded them, and only from the TLS handshake on. A connection accepted
+  while 64 are counted is closed at once. Set `WithMaxPendingConnections` for a station that
+  expects more controlling stations to connect at once.
+- **`WithMaxSessions` counts a connection from accept.** Before, a
+  connection counted from the start of its TLS handshake, or, without TLS,
+  only once its session existed; a connection the accept filter was still
+  deciding did not count. Now it counts before the filter, so a filter
+  that blocks holds a place within the limit.
+- **Connections closed at a limit are reported in batches.** A connection
+  closed at `WithMaxPendingConnections` or `WithMaxSessions` is not seen
+  by the accept filter, and is reported, with the others closed since the
+  last report, as one `ConnectionRejected` with the new
+  `RejectAdmissionLimit` or with `RejectSessionLimit`, whose `Err` says
+  how many, with `Remote` nil, and logged once per batch as `connections
+  rejected` with `reason`, `count` and `limit`. Before, each was reported
+  on its own, with its `Remote`, and logged as `connection rejected`. The
+  batches are reported by one goroutine of the server, which `Close` does
+  not wait for.
+
+### Added
+
+- `server.WithMaxPendingConnections` and
+  `server.DefaultMaxPendingConnections`.
+- `server.RejectAdmissionLimit`.
+
+### Tests
+
+- Admission (rows C1, C5, C7, C11 of the callback matrix):
+  `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter`
+  (`WithMaxPendingConnections` and `WithMaxSessions`: connections beyond
+  the bound are closed without the filter; `Close` with filters blocked;
+  an allow after `Close` opens no session; no goroutine is left),
+  `iec104/server.TestC1AdmissionSessionsBeyondABlockedFilter`,
+  `iec104/server.TestMaxPendingConnectionsOption`.
 
 ---
 

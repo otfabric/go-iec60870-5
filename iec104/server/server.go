@@ -59,8 +59,19 @@ type Server struct {
 	// live holds every session whose callbacks may still run: a session
 	// leaves sessions when it ends or is closed, and live only when its
 	// last callback has returned.
-	live    map[*Session]struct{}
-	pending map[net.Conn]struct{} // accepted, TLS handshake in progress
+	live map[*Session]struct{}
+	// admitting holds every accepted connection that has no session yet:
+	// counted in Serve before its goroutine starts (accept filter, group,
+	// TLS handshake, certificate policy) and released when that goroutine
+	// ends, also after Close, which closes these connections but does not
+	// wait for their goroutines.
+	admitting map[net.Conn]struct{}
+	// refusedPending and refusedSessions count the connections closed at
+	// the admission bound (WithMaxPendingConnections, WithMaxSessions)
+	// since the last report; reporting is set while the goroutine that
+	// reports them runs (one at most).
+	refusedPending, refusedSessions int
+	reporting                       bool
 	// watching holds the goroutines of the certificate policy
 	// (WithTLSCertPolicy), which Close waits for, unless it is called on
 	// one of them; one is added only under mu while the server is not
@@ -101,6 +112,12 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	if o.maxSessions < 0 {
 		return nil, fmt.Errorf("%w: max sessions %d, want >= 0", iec104.ErrInvalidOption, o.maxSessions)
 	}
+	if o.maxPending < 0 {
+		return nil, fmt.Errorf("%w: max pending connections %d, want >= 0", iec104.ErrInvalidOption, o.maxPending)
+	}
+	if o.maxPending == 0 {
+		o.maxPending = DefaultMaxPendingConnections
+	}
 	if h == nil {
 		h = NewMux()
 	}
@@ -111,7 +128,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		listeners: make(map[net.Listener]struct{}),
 		sessions:  make(map[*Session]struct{}),
 		live:      make(map[*Session]struct{}),
-		pending:   make(map[net.Conn]struct{}),
+		admitting: make(map[net.Conn]struct{}),
 		watching:  make(map[uint64]struct{}),
 		done:      make(chan struct{}),
 	}
@@ -204,11 +221,94 @@ func (s *Server) Serve(ln net.Listener) error {
 			continue
 		}
 		delay = 0
-		go s.accept(conn)
+		if s.admit(conn) {
+			go s.accept(conn)
+		}
 	}
 }
 
+// admit counts an accepted connection before any application code runs
+// for it, or closes it at once: after Close, or at the admission bound
+// (WithMaxPendingConnections, and WithMaxSessions with the sessions). A
+// connection closed at the bound is reported later, in a batch, by one
+// goroutine, so that the accept loop runs no application code.
+func (s *Server) admit(conn net.Conn) bool {
+	s.mu.Lock()
+	closed := s.closed
+	pendingFull := !closed && len(s.admitting) >= s.opts.maxPending
+	sessionsFull := !closed && !pendingFull &&
+		s.opts.maxSessions > 0 && len(s.sessions)+len(s.admitting) >= s.opts.maxSessions
+	switch {
+	case closed:
+	case pendingFull:
+		s.refusedPending++
+	case sessionsFull:
+		s.refusedSessions++
+	default:
+		s.admitting[conn] = struct{}{}
+	}
+	if (pendingFull || sessionsFull) && !s.reporting {
+		s.reporting = true
+		go s.reportRefused()
+	}
+	s.mu.Unlock()
+	if closed || pendingFull || sessionsFull {
+		_ = conn.Close()
+		return false
+	}
+	return true
+}
+
+// errAdmissionLimit is why connections are closed at the bound of
+// [WithMaxPendingConnections].
+var errAdmissionLimit = errors.New("admission limit reached")
+
+// reportRefused logs and observes the connections closed at the admission
+// bound, one event per reason for as many as there were since the last
+// report, until there are no more.
+func (s *Server) reportRefused() {
+	for {
+		s.mu.Lock()
+		pending, sessions := s.refusedPending, s.refusedSessions
+		s.refusedPending, s.refusedSessions = 0, 0
+		if pending == 0 && sessions == 0 {
+			s.reporting = false
+			s.mu.Unlock()
+			return
+		}
+		admitting, open := len(s.admitting), len(s.sessions)
+		s.mu.Unlock()
+		if pending > 0 {
+			err := fmt.Errorf("%w: %d connections closed (%d pending; limit %d)",
+				errAdmissionLimit, pending, admitting, s.opts.maxPending)
+			s.log.Warn("connections rejected", "reason", "admission limit reached", "count", pending,
+				"limit", s.opts.maxPending)
+			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAdmissionLimit, Err: err})
+		}
+		if sessions > 0 {
+			err := fmt.Errorf("%w: %d connections closed (%d sessions, %d pending; limit %d)",
+				errSessionLimit, sessions, open, admitting, s.opts.maxSessions)
+			s.log.Warn("connections rejected", "reason", "session limit reached", "count", sessions,
+				"limit", s.opts.maxSessions)
+			s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectSessionLimit, Err: err})
+		}
+	}
+}
+
+// admitted releases the admission count of conn: its session exists, or
+// it was rejected, or the goroutine that admitted it ended.
+func (s *Server) admitted(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.admitting, conn)
+	s.mu.Unlock()
+}
+
 func (s *Server) accept(conn net.Conn) {
+	// The count of Serve is released when this goroutine ends, whatever
+	// the application code on it does (including runtime.Goexit), and not
+	// before: Close closes the connection but does not release it.
+	raw := conn
+	defer s.admitted(raw)
 	remote := conn.RemoteAddr()
 	// A callback that ends this goroutine (runtime.Goexit) instead of
 	// returning, the accept filter or one of the tls.Config, must not
@@ -261,9 +361,6 @@ func (s *Server) accept(conn net.Conn) {
 		case errors.Is(err, errTLSCallback):
 			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "tls.Config callback did not return normally")
 			s.reject(conn, grp, RejectCallback, err)
-		case errors.Is(err, errSessionLimit):
-			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
-			s.reject(conn, grp, RejectSessionLimit, err)
 		case errors.Is(err, ErrServerClosed):
 			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
 			s.reject(conn, grp, RejectServerClosed, err)
@@ -277,21 +374,16 @@ func (s *Server) accept(conn net.Conn) {
 		return
 	}
 	s.mu.Lock()
-	switch {
-	case s.closed:
+	if s.closed {
 		s.mu.Unlock()
 		handed = true
 		s.reject(conn, grp, RejectServerClosed, ErrServerClosed)
 		return
-	case s.opts.maxSessions > 0 && len(s.sessions) >= s.opts.maxSessions:
-		s.mu.Unlock()
-		handed = true
-		s.log.Warn("connection rejected", "remote", remote.String(), "reason", "session limit reached",
-			"limit", s.opts.maxSessions)
-		s.reject(conn, grp, RejectSessionLimit, errSessionLimit)
-		return
 	}
+	// The session limit needs no check here: admit counted this
+	// connection within it, and it moves from admitting to sessions.
 	sess := newSession(s, conn, grp)
+	delete(s.admitting, raw)
 	s.sessions[sess] = struct{}{}
 	s.live[sess] = struct{}{}
 	watch := s.opts.tlsPolicy != nil
@@ -321,9 +413,8 @@ var errTLSCallback = errors.New("tls.Config callback did not return normally")
 
 // handshake completes the TLS handshake of an accepted connection, bounded
 // by t0, so that a peer that never speaks cannot hold a session. With
-// [WithMaxSessions], a handshake in progress counts as a session: a
-// connection beyond the limit is closed before its handshake starts. It is
-// a no-op for other connections.
+// [WithMaxSessions], a handshake in progress counts as a session (admit
+// counted it). It is a no-op for other connections.
 func (s *Server) handshake(conn net.Conn) error {
 	tc, ok := conn.(*tls.Conn)
 	if !ok {
@@ -332,22 +423,9 @@ func (s *Server) handshake(conn net.Conn) error {
 		}
 		return nil
 	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if s.isClosed() {
 		return ErrServerClosed
 	}
-	if s.opts.maxSessions > 0 && len(s.sessions)+len(s.pending) >= s.opts.maxSessions {
-		s.mu.Unlock()
-		return fmt.Errorf("%w (%d, TLS handshakes included)", errSessionLimit, s.opts.maxSessions)
-	}
-	s.pending[conn] = struct{}{}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.pending, conn)
-		s.mu.Unlock()
-	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.params.T0)
 	defer cancel()
@@ -502,7 +580,10 @@ func (s *Server) Close() error {
 		for sess := range s.live {
 			s.closing.sessions = append(s.closing.sessions, sess)
 		}
-		for conn := range s.pending {
+		// The connections still in admission: their goroutines may be in
+		// the accept filter or a tls.Config callback, which Close does
+		// not wait for; they stay counted until they end.
+		for conn := range s.admitting {
 			_ = conn.Close()
 		}
 	}

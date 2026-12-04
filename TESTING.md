@@ -177,6 +177,11 @@ they are covered so far. The other rows and types are open in the policy
 | C10 Panic or Goexit | `sec.TestC10SaveThatFails`, `sec.TestC10RandomSourceThatFails`, `sec.TestC10ControllingRandomSourceFails` |
 | C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWhileKeyStoreSaveIsHeld` |
 | C12 No callback configured | `sec.TestC12SecureDataAllocations`, `iec104/server.TestRequestPathAllocationsUnset` |
+| C1 A callback blocks | `iec104/server.TestC1AdmissionSessionsBeyondABlockedFilter` (`WithAccept`) |
+| C4 A callback calls Close | `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
+| C5 Bounded concurrency | `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (`WithMaxPendingConnections`, `WithMaxSessions`) |
+| C7 A late result | `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (an allow after `Close` opens no session) |
+| C11 Shutdown with an abandoned callback | `iec104/server.TestC5AdmissionBoundBeforeTheAcceptFilter` (`Close` with filters blocked; counted until they return) |
 
 ## Options
 

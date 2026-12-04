@@ -30,3 +30,20 @@ IEC 62351-5 (`sec`).
   with `sec.ErrRandomSource` and reports `RANDOM_SOURCE_ERR`; it no longer
   panics, and `crypto/rand` is never used in its place. A slow source (an
   HSM) sets `Settings.RandTimeout`. Without `Config.Rand` nothing changes.
+IEC 104 controlled station (`iec104/server`).
+
+- **At most 64 connections without a session.** A station that expects
+  more controlling stations to connect at the same moment, or whose
+  accept filter or TLS handshake takes long, sets
+  `WithMaxPendingConnections`. A connection beyond the bound is closed as
+  it is accepted; the controlling station connects again.
+- **`WithMaxSessions` counts connections in the accept filter.** A filter
+  that blocks (a lookup of an allow-list over the network, say) holds a
+  place within the limit until it returns. Choose the limit with the
+  connections in admission in mind, or keep the filter fast.
+- **Refusals at a limit come in batches.** An `Observer.Connection` that
+  counted `ConnectionRejected` events with `RejectSessionLimit` one per
+  connection reads the count from `Err` instead, and gets `Remote` nil;
+  `RejectAdmissionLimit` is new. A log query for `connection rejected`
+  with `reason` `session limit reached` looks for `connections rejected`,
+  whose `count` says how many.

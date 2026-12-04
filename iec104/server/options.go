@@ -26,6 +26,7 @@ type options struct {
 	logger      iec60870.Logger
 	metrics     iec104.Metrics
 	maxSessions int
+	maxPending  int
 	groups      []RedundancyGroup
 	queueSize   int
 	commonAddrs map[asdu.CommonAddr]struct{}
@@ -131,11 +132,34 @@ func WithMetrics(m iec104.Metrics) Option {
 }
 
 // WithMaxSessions limits the number of simultaneous connections. A
-// connection whose TLS handshake ([WithTLS]) is still in progress counts.
-// Further connections are closed immediately after accept. Zero, the
-// default, means no limit.
+// connection that has no session yet ([WithMaxPendingConnections]) counts
+// from the moment it is accepted, before the filter of [WithAccept] and the
+// TLS handshake. Further connections are closed immediately after accept,
+// reported in batches as [RejectSessionLimit]. Zero, the default, means no
+// limit.
 func WithMaxSessions(n int) Option {
 	return func(o *options) { o.maxSessions = n }
+}
+
+// DefaultMaxPendingConnections is the default of
+// [WithMaxPendingConnections].
+const DefaultMaxPendingConnections = 64
+
+// WithMaxPendingConnections limits the number of accepted connections that
+// have no session yet: in the filter of [WithAccept], the choice of the
+// redundancy group, the TLS handshake ([WithTLS]) or the certificate
+// policy ([WithTLSCertPolicy]). A connection is counted as it is
+// accepted, before any of these runs, and its count is released when the
+// goroutine that serves it until its session exists has ended, also when
+// [Server.Close] closed the connection meanwhile. A connection accepted
+// while n are counted is closed at once, before any application code runs
+// for it, and so is one that [WithMaxSessions] would exceed with the
+// counted ones; those are reported together, as one ConnectionRejected
+// per batch with [RejectAdmissionLimit] or [RejectSessionLimit], from a
+// goroutine of their own.
+// Zero means [DefaultMaxPendingConnections].
+func WithMaxPendingConnections(n int) Option {
+	return func(o *options) { o.maxPending = n }
 }
 
 // WithCommonAddrs declares the common addresses this station answers to.

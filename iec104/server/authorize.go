@@ -178,7 +178,10 @@ const (
 	RejectNotAccepted RejectReason = iota + 1
 	// RejectNoGroup: no redundancy group allows the address.
 	RejectNoGroup
-	// RejectSessionLimit: [WithMaxSessions] was reached.
+	// RejectSessionLimit: [WithMaxSessions] was reached; the connections
+	// were closed as they were accepted. One event reports every
+	// connection closed for it since the last one; Err says how many, and
+	// Remote is nil.
 	RejectSessionLimit
 	// RejectTLSHandshake: the TLS handshake failed or timed out (t0),
 	// including a refusal by a callback of the tls.Config such as
@@ -193,6 +196,11 @@ const (
 	// refused the connection after its handshake; Err wraps
 	// [iec104.ErrTLSCertificateRefused].
 	RejectTLSCertificate
+	// RejectAdmissionLimit: connections were closed as they were accepted
+	// because [WithMaxPendingConnections] was reached. One event reports
+	// every connection closed for it since the last one; Err says how
+	// many, and Remote is nil.
+	RejectAdmissionLimit
 )
 
 // String returns the name of the reason.
@@ -212,6 +220,8 @@ func (r RejectReason) String() string {
 		return "server closed"
 	case RejectTLSCertificate:
 		return "TLS certificate"
+	case RejectAdmissionLimit:
+		return "admission limit"
 	case 0:
 		return "none"
 	}
@@ -225,7 +235,9 @@ type ConnectionEvent struct {
 	// lifetime, and zero for a rejected connection. It identifies one
 	// connection and is not a metric label.
 	SessionID uint64
-	// Remote is the network address of the controlling station.
+	// Remote is the network address of the controlling station; nil for
+	// [RejectAdmissionLimit] and [RejectSessionLimit], which report many
+	// connections at once.
 	Remote net.Addr
 	// Group is the redundancy group, empty when none was chosen.
 	Group string
