@@ -182,7 +182,8 @@ func TestC3CallbacksCallTheOtherStation(t *testing.T) {
 			client.WithHandler(client.HandlerFunc(func(a *asdu.ASDU) {
 				if a.Cause == asdu.CauseSpontaneous {
 					_ = srv.Sessions()
-					_, _ = srv.Broadcast(context.Background(), asdu.New(asdu.CauseSpontaneous, 1, asdu.SinglePoint{IOA: 2}))
+					// background: the broadcast must not trigger another one
+					_, _ = srv.Broadcast(context.Background(), asdu.New(asdu.CauseBackground, 1, asdu.SinglePoint{IOA: 2}))
 				}
 				got <- struct{}{}
 			})))

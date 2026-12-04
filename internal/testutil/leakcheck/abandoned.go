@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"runtime"
 	"strings"
 	"sync"
@@ -47,13 +48,21 @@ func innermost(stack string) (fn, file string) {
 // not.
 func application(stack string) bool {
 	fn, file := innermost(stack)
-	if strings.HasPrefix(fn, self) {
-		return true // Held.Enter, called by a callback of the test
-	}
 	file, _, _ = strings.Cut(file, " ")
 	file = file[:max(0, strings.LastIndexByte(file, ':'))]
+	if strings.HasPrefix(fn, self) || path.Dir(file) == dir {
+		// Held.Enter, called by a callback of the test; inlined into the
+		// test, it is named after the test's function but keeps its file.
+		return true
+	}
 	return strings.HasSuffix(file, "_test.go")
 }
+
+// dir is the directory of this package's files, as stacks show it.
+var dir = func() string {
+	_, file, _, _ := runtime.Caller(0)
+	return path.Dir(file)
+}()
 
 // Abandoned fails t unless exactly n goroutines of this module started
 // since before are left, other than the caller, and each of them is
