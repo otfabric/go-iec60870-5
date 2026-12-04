@@ -85,3 +85,38 @@ func TestCloseFailsARequestLeftWithoutALink(t *testing.T) {
 		t.Errorf("the request failed with %v, want ErrClosed", x.err)
 	}
 }
+
+// A caller waiting for its notice to be delivered by another goroutine
+// stops waiting when the client is closed, also with a context that does
+// not end; the notice stays queued.
+func TestNotifyWaitEndsWithTheClose(t *testing.T) {
+	c, err := New("station:2404", WithParams(testutil.Params()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.notifyMu.Lock()
+	c.notifying = true // another goroutine is delivering
+	c.notifyMu.Unlock()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		c.notifyMu.Lock()
+		c.notify(context.Background(), true, notice{state: iec104.StateStarted})
+	}()
+	testutil.Eventually(t, "the notice is queued", func() bool {
+		c.notifyMu.Lock()
+		defer c.notifyMu.Unlock()
+		return c.queued == 1
+	})
+	c.cancelCtx() // the first step of the close
+	<-returned
+	c.notifyMu.Lock()
+	if len(c.notices) != 1 {
+		t.Errorf("%d notices queued, want the waiter's", len(c.notices))
+	}
+	c.notifying = false
+	c.notifyMu.Unlock()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

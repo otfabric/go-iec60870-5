@@ -114,6 +114,7 @@ ten start handler calls running.
   `iec104/server.TestCloseReturnsTheListenersError`, `TestWhenEndedRunsOnce`,
   `iec104/client.TestCloseFinishesBehindAnotherNotifier`,
   `TestCloseFailsARequestLeftWithoutALink`, `TestGoBoundAfterClose`,
+  `TestNotifyWaitEndsWithTheClose`,
   `iec104/internal/link.TestDispatcherGoexitWithTheEndQueued`;
   `internal/lifecycle.TestTailLastReleaseFinishes`, `TestTailGo`,
   `TestCloser`, `TestCloserBeginFinishesInline`;
