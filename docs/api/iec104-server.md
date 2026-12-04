@@ -561,7 +561,7 @@ The tls.Config is how an application admits controlling stations by their certif
 
 The server completes the handshake of each connection, within t0, on the goroutine that accepted it, and the callbacks of the tls.Config (GetCertificate, GetConfigForClient, VerifyPeerCertificate, VerifyConnection and the others) run there: of cfg, or of the TLS listener given to Serve. One that does not return normally is logged with its stack and rejects only that connection, logged as "connection rejected" with the reason "tls.Config callback did not return normally", as for [WithAccept](#func-withaccept); the server goes on serving the others.
 
-A TLS connection becomes the active connection of its redundancy group, declared ([WithRedundancyGroups](#func-withredundancygroups)) or "default", only when the tls.Config verified a client certificate on it (ConnectionState().VerifiedChains not empty): with tls.RequireAndVerifyClientCert, or with tls.VerifyClientCertIfGiven when the client sent one. A connection without one gets its STARTDT con and takes nothing over: the active connection is not closed, and the events of [Server.Enqueue](#func-server-enqueue) stay with it. TLS that authenticates the server only stays allowed; its connections never become active, and [New](#func-new) logs a warning once when WithRedundancyGroups is set and cfg.ClientAuth is not tls.RequireAndVerifyClientCert (and cfg has no GetConfigForClient). The same holds for the connections of a TLS listener given to Serve. It is this package's rule: IEC TS 60870-5-7:2025 7.3.2 makes the TLS connections of a redundancy group independent of each other and does not set it. [Server.Broadcast](#func-server-broadcast), [Session.Send](#func-session-send) and the answers to requests do not depend on it.
+A TLS connection becomes the active connection of its redundancy group, declared ([WithRedundancyGroups](#func-withredundancygroups)) or "default", only when the tls.Config verified a client certificate on it (ConnectionState().VerifiedChains not empty): with tls.RequireAndVerifyClientCert, or with tls.VerifyClientCertIfGiven when the client sent one. A connection without one gets its STARTDT con and takes nothing over: the active connection is not closed, and the events of [Server.Enqueue](#func-server-enqueue) stay with it. TLS that authenticates the server only stays allowed; its connections never become active. When cfg.ClientAuth is not tls.RequireAndVerifyClientCert and cfg has no GetConfigForClient, a warning is logged once: by [New](#func-new) when WithRedundancyGroups is set, and otherwise by the first [Server.Enqueue](#func-server-enqueue). The same holds for the connections of a TLS listener given to Serve. It is this package's rule: IEC TS 60870-5-7:2025 7.3.2 makes the TLS connections of a redundancy group independent of each other and does not set it. [Server.Broadcast](#func-server-broadcast), [Session.Send](#func-session-send) and the answers to requests do not depend on it.
 
 #### func WithTLSCertPolicy
 
@@ -808,6 +808,12 @@ type Server struct {
 	// one of them; one is added only under mu while the server is not
 	// closed.
 
+	// weakTLS is set when the tls.Config of WithTLS verifies no client
+	// certificate for every connection (ClientAuth weaker than
+	// RequireAndVerifyClientCert, no GetConfigForClient); enqueueWarn says
+	// so once, at the first Enqueue, for a station without
+	// WithRedundancyGroups.
+
 	// closed by Close
 	// pumps counts the goroutines of the event queues, which Close waits
 	// for; one is added only under mu while the server is not closed.
@@ -885,7 +891,7 @@ Enqueue queues an event (spontaneous or periodic data) for every redundancy grou
   - when the active connection is lost or stopped before it acknowledged an event, the event is sent again on the next active connection, so a controlling station may see an event twice across a switchover but does not miss one;
   - when the queue is full ([WithEventQueue](#func-witheventqueue)) the oldest event is dropped.
 
-In the "default" group with [WithSecurity](#func-withsecurity), only a connection bound to its association is given the queue, and with [WithTLS](#func-withtls), in every group, only a connection with a verified client certificate (see [WithRedundancyGroups](#func-withredundancygroups)).
+In the "default" group with [WithSecurity](#func-withsecurity), only a connection bound to its association is given the queue, and with [WithTLS](#func-withtls), in every group, only a connection with a verified client certificate (see [WithRedundancyGroups](#func-withredundancygroups)). Without WithRedundancyGroups, the first Enqueue logs a warning once when the tls.Config of WithTLS does not require and verify client certificates (and has no GetConfigForClient).
 
 Enqueue never blocks. Compare [Server.Broadcast](#func-server-broadcast), which sends immediately to every started session and buffers nothing.
 

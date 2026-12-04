@@ -22,11 +22,13 @@ IEC 104 controlled station (`iec104/server`).
   `VerifyClientCertIfGiven`, with every controlling station sending one).
   Until then its queued events wait, and the oldest are dropped when the
   queue is full. `Server.Broadcast`, `Session.Send` and the answers to
-  requests are unchanged. `server.New` logs a warning once (`redundancy
-  groups switch only to connections with a verified TLS client
-  certificate`) when `WithTLS` and `WithRedundancyGroups` are set and
-  `ClientAuth` is not `RequireAndVerifyClientCert`, unless the `tls.Config`
-  has `GetConfigForClient`. There is no option to restore the earlier
+  requests are unchanged. When `WithTLS` is set, `ClientAuth` is not
+  `RequireAndVerifyClientCert` and the `tls.Config` has no
+  `GetConfigForClient`, the server logs a warning once (`redundancy groups
+  switch only to connections with a verified TLS client certificate`):
+  `server.New` with `WithRedundancyGroups`, and otherwise the first
+  `Server.Enqueue`, so that a station that queues events for the
+  `default` group is told too. There is no option to restore the earlier
   behaviour.
 
 ## v0.14.0

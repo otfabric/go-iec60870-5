@@ -94,9 +94,10 @@ func WithASDUParams(p asdu.Params) Option {
 // without one gets its STARTDT con and takes nothing over: the active
 // connection is not closed, and the events of [Server.Enqueue] stay with
 // it. TLS that authenticates the server only stays allowed; its
-// connections never become active, and [New] logs a warning once when
-// WithRedundancyGroups is set and cfg.ClientAuth is not
-// tls.RequireAndVerifyClientCert (and cfg has no GetConfigForClient). The
+// connections never become active. When cfg.ClientAuth is not
+// tls.RequireAndVerifyClientCert and cfg has no GetConfigForClient, a
+// warning is logged once: by [New] when WithRedundancyGroups is set, and
+// otherwise by the first [Server.Enqueue]. The
 // same holds for the connections of a TLS listener given to Serve. It is
 // this package's rule: IEC TS 60870-5-7:2025 7.3.2 makes the TLS
 // connections of a redundancy group independent of each other and does

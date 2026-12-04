@@ -64,3 +64,49 @@ func TestNewWarnsOfGroupsWithoutVerifiedClientCertificates(t *testing.T) {
 		})
 	}
 }
+
+// Without WithRedundancyGroups the default group's queue goes only to a
+// connection with a verified client certificate: the first Enqueue warns
+// once, as New does for declared groups, under the same condition; a later
+// Enqueue does not, and a declared group is not warned about again.
+func TestEnqueueWarnsOnceWithoutVerifiedClientCertificates(t *testing.T) {
+	const msg = "redundancy groups switch only to connections with a verified TLS client certificate"
+	for _, tc := range []struct {
+		name   string
+		tls    *tls.Config
+		groups bool
+		want   int
+	}{
+		{"no client certificate", &tls.Config{ClientAuth: tls.NoClientCert}, false, 1},
+		{"verified if given", &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven}, false, 1},
+		{"required and verified", &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}, false, 0},
+		{"per client", &tls.Config{ClientAuth: tls.NoClientCert,
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }}, false, 0},
+		{"without TLS", nil, false, 0},
+		{"declared groups, warned by New", &tls.Config{ClientAuth: tls.NoClientCert}, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &syncBuffer{}
+			opts := []server.Option{server.WithLogger(iec60870.NewSlogLogger(slog.NewTextHandler(logs, nil)))}
+			if tc.tls != nil {
+				opts = append(opts, server.WithTLS(tc.tls))
+			}
+			if tc.groups {
+				opts = append(opts, server.WithRedundancyGroups(server.RedundancyGroup{Name: "scada"}))
+			}
+			srv := newServer(t, opts...)
+			for i := range 2 {
+				if err := srv.Enqueue(event(i)); err != nil {
+					t.Fatalf("Enqueue: %v", err)
+				}
+			}
+			out := logs.String()
+			if n := strings.Count(out, msg); n != tc.want {
+				t.Fatalf("%d warnings, want %d:\n%s", n, tc.want, out)
+			}
+			if tc.want == 1 && !strings.Contains(out, "level=WARN") {
+				t.Errorf("not logged as a warning:\n%s", out)
+			}
+		})
+	}
+}

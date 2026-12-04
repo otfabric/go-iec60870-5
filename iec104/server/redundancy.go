@@ -468,7 +468,9 @@ func (g *group) pending() int {
 // In the "default" group with [WithSecurity], only a connection bound to
 // its association is given the queue, and with [WithTLS], in every group,
 // only a connection with a verified client certificate (see
-// [WithRedundancyGroups]).
+// [WithRedundancyGroups]). Without WithRedundancyGroups, the first Enqueue
+// logs a warning once when the tls.Config of WithTLS does not require and
+// verify client certificates (and has no GetConfigForClient).
 //
 // Enqueue never blocks. Compare [Server.Broadcast], which sends immediately
 // to every started session and buffers nothing.
@@ -479,6 +481,11 @@ func (s *Server) Enqueue(a *asdu.ASDU) error {
 	}
 	if s.isClosed() {
 		return ErrServerClosed
+	}
+	if s.weakTLS && len(s.opts.groups) == 0 {
+		// The default group's queue goes only to a connection with a
+		// verified client certificate; New said so for declared groups.
+		s.enqueueWarn.Do(s.warnWeakTLS)
 	}
 	for _, g := range s.groups {
 		g.enqueue(raw)

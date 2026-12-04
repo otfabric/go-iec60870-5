@@ -85,7 +85,14 @@ type Server struct {
 	watches  sync.WaitGroup
 
 	groups []*group
-	done   chan struct{} // closed by Close
+	// weakTLS is set when the tls.Config of WithTLS verifies no client
+	// certificate for every connection (ClientAuth weaker than
+	// RequireAndVerifyClientCert, no GetConfigForClient); enqueueWarn says
+	// so once, at the first Enqueue, for a station without
+	// WithRedundancyGroups.
+	weakTLS     bool
+	enqueueWarn sync.Once
+	done        chan struct{} // closed by Close
 	// pumps counts the goroutines of the event queues, which Close waits
 	// for; one is added only under mu while the server is not closed.
 	pumps sync.WaitGroup
@@ -155,11 +162,14 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		}
 	}
 	srv.groups = groups
-	if c := o.tls; c != nil && len(o.groups) > 0 && c.GetConfigForClient == nil && c.ClientAuth != tls.RequireAndVerifyClientCert {
-		// Allowed, and said once: a connection without a verified client
-		// certificate never becomes the active connection of a group.
-		srv.log.Warn("redundancy groups switch only to connections with a verified TLS client certificate",
-			"client_auth", c.ClientAuth.String())
+	if c := o.tls; c != nil && c.GetConfigForClient == nil && c.ClientAuth != tls.RequireAndVerifyClientCert {
+		srv.weakTLS = true
+		if len(o.groups) > 0 {
+			// Allowed, and said once: a connection without a verified
+			// client certificate never becomes the active connection of a
+			// group.
+			srv.warnWeakTLS()
+		}
 	}
 	if o.metrics != nil {
 		// The optional interfaces are found by type assertion: say which.
@@ -167,6 +177,13 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		srv.log.Info("metrics configured", "handler_metrics", hm)
 	}
 	return srv, nil
+}
+
+// warnWeakTLS logs that redundancy groups, the default one included,
+// switch only to connections with a verified TLS client certificate.
+func (s *Server) warnWeakTLS() {
+	s.log.Warn("redundancy groups switch only to connections with a verified TLS client certificate",
+		"client_auth", s.opts.tls.ClientAuth.String())
 }
 
 // ListenAndServe listens on the TCP address addr and serves connections

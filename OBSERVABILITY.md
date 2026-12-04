@@ -114,7 +114,7 @@ identifiers. `NewSlogLogger` implements it through
 | Info | `redundancy group switched over` (server) | `group`, `session`, `previous` |
 | Debug | `session not made the active connection: no verified TLS client certificate` (server; its STARTDT took nothing over) | `group`, `session` |
 | Debug | `event queue not handed to a session that is not bound to its association` (server, `WithSecurity`, `default` group) | `group`, `session` |
-| Warn | `redundancy groups switch only to connections with a verified TLS client certificate` (server, once at construction: `WithTLS` and `WithRedundancyGroups` with a `ClientAuth` other than `RequireAndVerifyClientCert`) | `client_auth` |
+| Warn | `redundancy groups switch only to connections with a verified TLS client certificate` (server, once per server, when `WithTLS` has a `ClientAuth` other than `RequireAndVerifyClientCert` and no `GetConfigForClient`: at construction with `WithRedundancyGroups`, otherwise at the first `Server.Enqueue`) | `client_auth` |
 | Debug | `ignoring unsolicited confirmation`, `ignoring U frame from controlled station` | `function` |
 | Error | `handler panic` (server; the session is closed) | `asdu`, `panic`, `stack` |
 | Error | `logger did not return normally` (written through `Errorf`; the entry is lost) | `method`, `value`, `stack` |

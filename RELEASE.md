@@ -24,8 +24,8 @@ out on the connection before it is bound; the `default` group gives the
 queue only to a bound connection. With both profiles on, a connection
 needs the verified certificate to take a group over and the binding
 before it is sent any data. TLS that authenticates the station only stays
-allowed; `server.New` warns once when it is combined with
-`WithRedundancyGroups`.
+allowed; the server warns once: `server.New` when it is combined with
+`WithRedundancyGroups`, and otherwise the first `Server.Enqueue`.
 
 The rule for TLS is this library's. IEC TS 60870-5-7:2025 7.3.2 treats
 each TLS connection of a redundancy group as independent of the others,
@@ -68,11 +68,13 @@ Behaviour only; no exported identifier changes or disappears. See
 
 ### Changed
 
-- `server.New` logs the warning `redundancy groups switch only to
-  connections with a verified TLS client certificate` (field
-  `client_auth`) once when `WithTLS` and `WithRedundancyGroups` are set,
-  `ClientAuth` is not `RequireAndVerifyClientCert` and the `tls.Config`
-  has no `GetConfigForClient`. The configuration is not refused.
+- The warning `redundancy groups switch only to connections with a
+  verified TLS client certificate` (field `client_auth`) is logged once
+  per server when `WithTLS` is set, `ClientAuth` is not
+  `RequireAndVerifyClientCert` and the `tls.Config` has no
+  `GetConfigForClient`: by `server.New` when `WithRedundancyGroups` is
+  set, and otherwise by the first `Server.Enqueue` (the `default` group).
+  The configuration is not refused.
 - A STARTDT that takes nothing over because the connection has no
   verified client certificate is logged at Debug: `session not made the
   active connection: no verified TLS client certificate`.
@@ -104,7 +106,11 @@ Behaviour only; no exported identifier changes or disappears. See
   controlling station's next connection is bound to the same association
   with no new Station Association and gets the pending events): unchanged
   behaviour, pinned.
-- `iec104/server.TestNewWarnsOfGroupsWithoutVerifiedClientCertificates`.
+- `iec104/server.TestNewWarnsOfGroupsWithoutVerifiedClientCertificates`
+  and `TestEnqueueWarnsOnceWithoutVerifiedClientCertificates` (two
+  Enqueue calls give one warning; a verifying configuration, one with
+  `GetConfigForClient` and one without TLS give none; declared groups are
+  warned about by New only).
 - The `tls` and `secure-gcm-tls` variants of the e2e station scenarios
   use client certificates (`RequireAndVerifyClientCert`), so that their
   event queue has a connection to go to.
