@@ -487,6 +487,26 @@ func (c *Client) receive(data []byte) {
 
 func (c *Client) deliver() {
 	defer c.wg.Done()
+	c.guarded("handler", c.deliverLoop)
+}
+
+// guarded runs loop, the body of one of the client's goroutines. A callback
+// that ends that goroutine (runtime.Goexit) would leave the client without
+// it: the client is stopped instead, and Err reports
+// [iec103.ErrCallbackExited].
+func (c *Client) guarded(goroutine string, loop func()) {
+	normal := false
+	defer func() {
+		if !normal {
+			c.log.Error("callback ended its goroutine", "goroutine", goroutine)
+			c.stop(iec103.ErrCallbackExited)
+		}
+	}()
+	loop()
+	normal = true
+}
+
+func (c *Client) deliverLoop() {
 	c.handlerID.Store(callback.Goroutine())
 	for {
 		select {
@@ -664,6 +684,10 @@ func (c *Client) initLink() (link.Status, error) {
 
 func (c *Client) run() {
 	defer c.wg.Done()
+	c.guarded("link loop", c.runLoop)
+}
+
+func (c *Client) runLoop() {
 	c.runID.Store(callback.Goroutine())
 	addr := uint16(c.cfg.LinkAddr)
 	var acd, dfc bool
@@ -761,6 +785,10 @@ func (c *Client) run() {
 // synchronization and general interrogation.
 func (c *Client) afterInit() {
 	defer c.wg.Done()
+	c.guarded("initialization", c.initApplication)
+}
+
+func (c *Client) initApplication() {
 	if !c.cfg.NoInitTimeSync {
 		if _, err := c.ClockSync(c.ctx, time.Now()); err != nil {
 			c.log.Warn("time synchronization after initialization failed", "error", err)

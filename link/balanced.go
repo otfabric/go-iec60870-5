@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
 )
@@ -64,6 +65,8 @@ type Balanced struct {
 	mu    sync.Mutex // secondary state
 	reset bool
 	rx    fcbState
+
+	dropped atomic.Uint64 // user data without reply the handler refused
 }
 
 // NewBalanced starts a balanced station on rw. Close stops it; rw is
@@ -91,6 +94,11 @@ func (b *Balanced) Close() error { return b.p.close() }
 
 // Done is closed when the station stops (see [Primary.Done]).
 func (b *Balanced) Done() <-chan struct{} { return b.p.readDone }
+
+// NoReplyDropped returns how many messages of user data without reply
+// (function 4) the handler refused since the station started: no answer
+// tells the peer, so they are lost.
+func (b *Balanced) NoReplyDropped() uint64 { return b.dropped.Load() }
 
 // Err returns the error that stopped the station, if any (see
 // [Primary.Err]).
@@ -142,8 +150,10 @@ func (b *Balanced) receive(f ft12.Frame) {
 			r = b.reply(FuncNack, true)
 		}
 	case FuncUserDataNoRepl:
-		if f.Kind == ft12.KindVariable {
-			b.h.UserData(f.Data)
+		// No answer is expected: what the handler refuses is lost, and
+		// counted (NoReplyDropped).
+		if f.Kind == ft12.KindVariable && !b.h.UserData(f.Data) {
+			b.dropped.Add(1)
 		}
 		return
 	default:

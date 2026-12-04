@@ -3,6 +3,42 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.16.0
+
+Serial stations (`link`, `iec101`, `iec102`, `iec103`).
+
+- **OnState for StateUp runs on the goroutine that calls the Handler** in
+  the serial servers (iec101 unbalanced, iec102, iec103), after the reset
+  of remote link is acknowledged and before the Handler gets anything
+  received after it. An OnState that did work the link layer's first
+  answers relied on does it elsewhere; a slow OnState delays the Handler,
+  not the link. An OnState that ends its goroutine stops the server with
+  the standard's `ErrCallbackExited` instead of `link.ErrCallbackExited`.
+- **An undecodable ASDU is reported from the goroutine that calls the
+  Handler** (iec101 and iec103 servers), in the order received, and it
+  is refused like any user data while the queue to that goroutine is full.
+- **`Send` of a serial server whose transport failed returns an error**
+  wrapping `ErrClosed`. Check it; the station sends nothing any more.
+- **iec101 client, unbalanced: `Send` and `SetDelay` from the Handler
+  return `iec101.ErrInHandler`.** Call them from another goroutine.
+- **A serial client whose Handler or OnState calls `runtime.Goexit` is
+  stopped**, with `Err` wrapping `ErrCallbackExited`.
+- **iec101 balanced client: user data that finds the Handler's queue full
+  is refused** (NACK with DFC), or lost and counted (`NoReplyDropped`)
+  for user data without reply. Keep the Handler fast or hand its work on.
+- **iec101 server: `Close` reports what it drops.** `OnRequest` gets
+  `OutcomeDropped` for each command acknowledged and not handled; a
+  switch over `Outcome` without a default handles it. A link
+  acknowledgement never meant execution: wait for ACT_CON.
+- **`link`: OnFrame for a sent frame runs without the station's lock**,
+  and a frame stopped by `Close` meanwhile is reported and not written.
+  A transport whose `Read` or `Write` panics stops the station instead of
+  the process.
+- **iec102 client: `undecodable ASDU dropped` and `handler queue full,
+  ASDU dropped` are logged once per request, after it, with `count`.**
+- **iec103 server: a disturbance data order received before a reset is
+  dropped** (Debug `disturbance order received before a reset dropped`).
+
 ## v0.15.0
 
 IEC 104 controlled station (`iec104/server`).

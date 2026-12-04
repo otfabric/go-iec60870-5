@@ -51,6 +51,9 @@ type Client struct {
 	// mu). The notifier goroutine tells them; notified is closed when it
 	// has told StateClosed and ended.
 
+	// handlerDropped counts the ASDUs of other common addresses dropped
+	// because the Handler's queue was full.
+
 	// the goroutine of deliver
 	// the goroutine of notify
 
@@ -102,6 +105,14 @@ func (c *Client) Err() error
 ```
 
 Err returns the error that stopped the station: the transport's, or that of a callback that did not return normally (wrapping [iec102.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrClosed)); nil while it runs or after Close.
+
+#### func (Client) HandlerDropped
+
+```go
+func (c *Client) HandlerDropped() uint64
+```
+
+HandlerDropped returns how many ASDUs for the Handler were dropped since the client started because its queue was full: ASDUs of other common addresses that came with the answers to requests (each is also logged, as "handler queue full, ASDU dropped", once the request ended).
 
 #### func (Client) Init
 

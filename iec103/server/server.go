@@ -160,16 +160,18 @@ type Config struct {
 	// rules as the Handler.
 	OnTimeSync func(t time.Time, broadcast bool)
 
-	// OnState is called with each change of the link state: from the
-	// station's link goroutine on a reset, and from Close for
-	// StateClosed. The calls come one at a time and in the order of the
-	// changes, StateClosed last: Close waits for a call in progress before
-	// it reports StateClosed. It must return quickly: OnState for StateUp
-	// runs on the link's reader under the lock of the secondary station
-	// (link.Secondary), before the reset is acknowledged, so a slow OnState
-	// delays the link's answers. It may call Close, which then does not
-	// wait for the link goroutine. An OnState that does not return normally
-	// is logged and closes the server, as for the Handler.
+	// OnState is called with each change of the link state: on the
+	// goroutine that calls the Handler for the change to StateUp that a
+	// reset makes (after the link layer has acknowledged the reset, and
+	// before the Handler gets the ASDUs received after it), and on the
+	// goroutine that completes Close for StateClosed. The calls come one
+	// at a time and in the order of the changes, StateClosed last: Close
+	// waits for a call in progress before it reports StateClosed. No lock
+	// of the server or of its link is held while it runs, and a slow
+	// OnState does not delay the link layer's answers; it delays the
+	// ASDUs, as a slow Handler does. It may call Close, which then does
+	// not wait for the goroutine it runs on. An OnState that does not
+	// return normally is logged and closes the server, as for the Handler.
 	OnState func(s iec103.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
@@ -211,6 +213,7 @@ type Server struct {
 	offset     time.Duration
 	synced     time.Time
 	dist       *distState
+	resets     uint64 // resets of the CU or the FCB since start
 
 	in     chan inbound
 	ctx    context.Context
@@ -221,9 +224,12 @@ type Server struct {
 	closeErr  error
 
 	handleID atomic.Uint64 // the goroutine of handle
-	onReader atomic.Uint64 // the link goroutine, while it calls OnState
 	failMu   sync.Mutex
 	failed   error // why a callback stopped the server
+
+	// up is signalled when a reset changed the state to StateUp: the
+	// handler goroutine tells OnState.
+	up chan struct{}
 
 	// room is signalled, with Config.PaceChannels, when a poll takes an
 	// ASDU of class 1 or a reset ends the disturbance data transfer.
@@ -252,9 +258,11 @@ const (
 
 type inbound struct {
 	a         *iec103.ASDU
+	err       error  // why the user data did not decode; a is nil
 	raw       []byte // what a was decoded from
 	broadcast bool
 	at        time.Time
+	resets    uint64 // the station's resets when it was received
 }
 
 // New starts a protection equipment station on rw. Close stops it and
@@ -297,6 +305,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		log:       logx.New(cfg.Logger, "iec103.server", "link", cfg.LinkAddr),
 		in:        make(chan inbound, 64),
 		notifying: make(chan struct{}, 1),
+		up:        make(chan struct{}, 1),
 		room:      make(chan struct{}, 1),
 	}
 	if s.ca == 0 {
@@ -326,7 +335,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 // returns nil at once, and the close completes, StateClosed reported
 // included, when that callback has returned.
 func (s *Server) Close() error {
-	if id := callback.Goroutine(); id == s.handleID.Load() || id == s.onReader.Load() {
+	if callback.Goroutine() == s.handleID.Load() {
 		s.closeAsync()
 		return nil
 	}
@@ -360,6 +369,7 @@ func (s *Server) close() error {
 	if !first {
 		return nil
 	}
+	s.tellUp() // a change the handler goroutine did not get to
 	// Outside the Once: OnState(StateClosed) may call Close.
 	s.setState(iec103.StateClosed, nil)
 	return s.closeErr
@@ -394,8 +404,7 @@ func (s *Server) State() iec103.State {
 func (s *Server) CommonAddr() uint8 { return s.ca }
 
 // setState records a change of the link state and tells OnState, one change
-// at a time: StateClosed waits for a call in progress on the link's reader,
-// which Close does not wait for on a transport that is not an io.Closer.
+// at a time.
 func (s *Server) setState(st iec103.State, err error) {
 	s.notifying <- struct{}{}
 	defer func() { <-s.notifying }()
@@ -406,6 +415,28 @@ func (s *Server) setState(st iec103.State, err error) {
 	}
 	s.state = st
 	s.mu.Unlock()
+	s.report(st, err)
+}
+
+// tellUp tells OnState of the change to StateUp that reset recorded, if one
+// waits.
+func (s *Server) tellUp() {
+	select {
+	case <-s.up:
+		s.reportUp()
+	default:
+	}
+}
+
+// reportUp tells OnState of the change to StateUp that reset recorded.
+func (s *Server) reportUp() {
+	s.notifying <- struct{}{}
+	defer func() { <-s.notifying }()
+	s.report(iec103.StateUp, nil)
+}
+
+// report logs a change of the link state and tells OnState.
+func (s *Server) report(st iec103.State, err error) {
 	s.log.Info("link state", "state", st.String(), "error", err)
 	if f := s.cfg.OnState; f != nil {
 		if cerr := callback.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
@@ -424,7 +455,9 @@ func (s *Server) Now() cp.Timestamp {
 	return cp.Timestamp{Time: now.Add(s.offset), Invalid: s.synced.IsZero() || now.Sub(s.synced) > s.cfg.SyncTimeout}
 }
 
-// Send queues a monitor-direction ASDU as class 1 or class 2 data.
+// Send queues a monitor-direction ASDU as class 1 or class 2 data. After
+// Close, or once the transport failed, it returns an error wrapping
+// [iec103.ErrClosed].
 func (s *Server) Send(a *iec103.ASDU, c Class) error { return s.send(a, c, noCycle) }
 
 func (s *Server) send(a *iec103.ASDU, c Class, cy cycle) error {
@@ -438,22 +471,26 @@ func (s *Server) send(a *iec103.ASDU, c Class, cy cycle) error {
 // purge drops the queued answers of an interrupted interrogation cycle.
 func (s *Server) purge(cy cycle) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var q []queued
 	for _, x := range s.class[0] {
 		if x.cycle != cy {
 			q = append(q, x)
 		}
 	}
-	if n := len(s.class[0]) - len(q); n > 0 {
+	n := len(s.class[0]) - len(q)
+	s.class[0] = q
+	s.mu.Unlock()
+	if n > 0 {
 		s.log.Debug("interrogation cycle aborted", "dropped", n)
 	}
-	s.class[0] = q
 }
 
 func (s *Server) queue(raw queued, c Class, front bool) error {
 	if s.ctx.Err() != nil {
 		return iec103.ErrClosed
+	}
+	if err := s.ended(); err != nil {
+		return err
 	}
 	i := 0
 	if c == Class2 {
@@ -471,6 +508,31 @@ func (s *Server) queue(raw queued, c Class, front bool) error {
 	}
 	return nil
 }
+
+// ended returns nil while the station runs. Once its transport failed it
+// returns iec103.ErrClosed wrapping the transport's error: nothing queued
+// then would be sent.
+func (s *Server) ended() error {
+	select {
+	case <-s.Done():
+	default:
+		return nil
+	}
+	err := s.Err()
+	switch {
+	case err == nil:
+		return iec103.ErrClosed
+	case errors.Is(err, iec103.ErrClosed):
+		return err
+	}
+	return fmt.Errorf("%w: %w", iec103.ErrClosed, err)
+}
+
+// NoReplyDropped returns how many messages of user data without reply
+// (function 4, addressed or broadcast, a broadcast time synchronization
+// among them) the station lost since it started because its queue to the
+// Handler was full: no answer tells the controlling system.
+func (s *Server) NoReplyDropped() uint64 { return s.sec.NoReplyDropped() }
 
 // Pending returns the number of queued ASDUs of class c.
 func (s *Server) Pending(c Class) int {
@@ -648,14 +710,14 @@ func (s *Server) receive(data []byte, broadcast bool) bool {
 	if !broadcast && s.busy() {
 		return false
 	}
+	// An ASDU that does not decode is accepted too: the handler goroutine
+	// logs it and tells OnRequest, off the link's reader.
 	a, err := iec103.DecodeIn(data, s.cfg.Location)
-	if err != nil {
-		s.log.Warn("undecodable ASDU dropped", "error", err)
-		s.observe(0, nil, OutcomeUndecodable, err)
-		return true // the link layer accepted the frame
-	}
+	s.mu.Lock()
+	resets := s.resets
+	s.mu.Unlock()
 	select {
-	case s.in <- inbound{a: a, raw: data, broadcast: broadcast, at: time.Now()}:
+	case s.in <- inbound{a: a, err: err, raw: data, broadcast: broadcast, at: time.Now(), resets: resets}:
 		return true
 	default:
 		return false // busy: NACK with DFC (clause 6.3)
@@ -683,9 +745,17 @@ func (s *Server) handleLoop() {
 	var seq uint64
 	for {
 		select {
+		case <-s.up:
+			s.reportUp()
 		case m := <-s.in:
+			s.tellUp() // the change comes before what was received after it
 			if s.ctx.Err() != nil {
 				return // Close from a callback came first
+			}
+			if m.err != nil {
+				s.log.Warn("undecodable ASDU dropped", "error", m.err)
+				s.observe(0, nil, OutcomeUndecodable, m.err)
+				continue
 			}
 			seq++
 			if !s.decide(seq, &m) {
@@ -757,6 +827,15 @@ func (s *Server) dispatch(m inbound) {
 		}
 	case iec103.DisturbanceOrder:
 		if s.cfg.Disturbances != nil && a.Cause == iec103.CauseDisturbanceData {
+			s.mu.Lock()
+			stale := m.resets != s.resets
+			s.mu.Unlock()
+			if stale {
+				// Received before a reset, which ended the disturbance
+				// data transfer it belongs to (clause 7.4.1).
+				s.log.Debug("disturbance order received before a reset dropped", "asdu", a.String())
+				return
+			}
 			s.disturbance(a, b)
 			return
 		}
@@ -851,11 +930,22 @@ func (s *Server) reset(clear bool) {
 	s.started = true
 	s.dist = nil
 	s.cmdPending = false
+	s.resets++
+	// The change to StateUp is recorded here, on the link's reader under
+	// the lock of the secondary station; the handler goroutine tells
+	// OnState, ahead of the ASDUs received after the reset.
+	up := s.state != iec103.StateUp && s.state != iec103.StateClosed
+	if up {
+		s.state = iec103.StateUp
+	}
 	s.mu.Unlock()
 	s.roomMade()
-	s.onReader.Store(callback.Goroutine())
-	s.setState(iec103.StateUp, nil)
-	s.onReader.Store(0)
+	if up {
+		select {
+		case s.up <- struct{}{}:
+		default: // already pending
+		}
+	}
 	if first {
 		s.identify(s.cfg.StartCause, true)
 	}

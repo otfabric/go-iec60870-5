@@ -119,6 +119,8 @@ type Balanced struct {
 
 	// secondary state
 
+	// user data without reply the handler refused
+
 }
 ```
 
@@ -165,6 +167,14 @@ func (b *Balanced) Init(ctx context.Context) error
 ```
 
 Init brings up this station's direction of the link: request status of link until the peer answers with DFC = 0, then reset of remote link (IEC 60870-5-101:2003 figure 8). See [Primary.Init](#func-primary-init) for the repetition.
+
+#### func (Balanced) NoReplyDropped
+
+```go
+func (b *Balanced) NoReplyDropped() uint64
+```
+
+NoReplyDropped returns how many messages of user data without reply (function 4) the handler refused since the station started: no answer tells the peer, so they are lost.
 
 #### func (Balanced) RequestStatus
 
@@ -301,7 +311,10 @@ type Config struct {
 	// OnFrame, when set, is called for every frame sent (tx true) and
 	// received. It runs on the station's goroutines and must not block.
 	// It may call Close, which then does not wait for the goroutine the
-	// call runs on (see [Primary.Close]). f.Data of a sent frame is the
+	// call runs on (see [Primary.Close]). A frame sent is reported just
+	// before it is written, with no lock of the station held; one that
+	// Close stops while OnFrame runs is reported and not written. f.Data
+	// of a sent frame is the
 	// caller's data, of a received one the copy the station delivers:
 	// neither may be modified.
 	OnFrame func(tx bool, f ft12.Frame)
@@ -316,7 +329,8 @@ type Config struct {
 	// Logger receives the log entries of the station. A callback (OnFrame,
 	// OnDiscard, the station's handler) that does not return normally is
 	// logged as an error with its stack, and stops the station: Done is
-	// closed and Err reports it, wrapping [ErrClosed]. Nil is silent.
+	// closed and Err reports it, wrapping [ErrClosed]. A Read or Write of
+	// the transport that panics is handled the same way. Nil is silent.
 	Logger iec60870.Logger
 }
 ```
@@ -570,6 +584,8 @@ type Secondary struct {
 
 	// the primary reset the link since the station started
 
+	// user data without reply the handler refused
+
 }
 ```
 
@@ -606,6 +622,14 @@ func (s *Secondary) Err() error
 ```
 
 Err returns the error that stopped the station, if any (see [Primary.Err](#func-primary-err)).
+
+#### func (Secondary) NoReplyDropped
+
+```go
+func (s *Secondary) NoReplyDropped() uint64
+```
+
+NoReplyDropped returns how many messages of user data without reply (function 4, addressed or broadcast) the handler refused since the station started: no answer tells the primary, so they are lost.
 
 ### type SecondaryHandler
 

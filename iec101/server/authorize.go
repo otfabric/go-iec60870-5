@@ -107,6 +107,12 @@ const (
 	// OutcomeEnded: the Authorizer returned nil after the station stopped;
 	// Err is [iec101.ErrDecisionEnded] and nothing was handled.
 	OutcomeEnded
+	// OutcomeDropped: the link layer accepted it (acknowledged the frame
+	// that carried it), and the station was closed before the Handler
+	// got it: it was not handled and nothing was answered. Err is
+	// [iec101.ErrClosed], and Seq is zero. Reported by Close, after the
+	// station's goroutines ended and before OnState(StateClosed).
+	OutcomeDropped
 )
 
 // String returns the name of the outcome.
@@ -126,6 +132,8 @@ func (o Outcome) String() string {
 		return "failed"
 	case OutcomeEnded:
 		return "ended"
+	case OutcomeDropped:
+		return "dropped"
 	}
 	return "unknown"
 }
@@ -133,8 +141,10 @@ func (o Outcome) String() string {
 // RequestEvent is the outcome of one ASDU, reported to [Config.OnRequest].
 //
 // OnRequest is called synchronously: for an undecodable ASDU on the link's
-// reader, which delays the answers of the link layer, and otherwise on the
-// goroutine that calls the Handler, before it. It must return at once. One
+// reader, which delays the answers of the link layer, for
+// [OutcomeDropped] on the goroutine that completes Close, and otherwise
+// on the goroutine that calls the Handler, before it. It must return at
+// once. One
 // that panics is logged and changes nothing; the values are copies.
 type RequestEvent struct {
 	// Seq is [Request.Seq], zero for an undecodable ASDU. It keys one

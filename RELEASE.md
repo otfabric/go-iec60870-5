@@ -1,5 +1,177 @@
 # Release notes
 
+## v0.16.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.15.0
+
+A minor release of the serial stations (`link`, `iec101`, `iec102`,
+`iec103`): application callbacks no longer run on the link's reader or
+under a lock of the station, a callback that ends its goroutine stops a
+client as it already stopped a server, and a command that the link layer
+acknowledged but the station never handled is reported at `Close`. The API
+changes are additions; behaviours change as listed under Breaking. See
+[docs/upgrading.md](docs/upgrading.md).
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+closes IEC104-10, IEC104-11, IEC104-12, IEC104-14, IEC104-15(b),
+IEC104-15(c) and IEC104-16(a, b) of the policy 1.8 review, the serial part
+of IEC104-4 (OnFrame under the writer's lock) and of IEC104-8 (the reader of
+a balanced iec101 client waiting for the Handler), and the reporting of
+iec101 commands dropped at `Close`. The IEC 104 items of that review and
+IEC104-6 stay open and are worked on; the policy pin stays at 1.7.
+
+A link acknowledgement means that the controlled station's link layer
+accepted the frame, not that the command was executed: only the
+confirmation (ACT_CON) says that the station took it. This was so before;
+it is now documented (API.md, LIMITATIONS.md) and an iec101 server reports
+what it acknowledged and dropped.
+
+### Breaking
+
+Behaviour only; no exported identifier changes or disappears. See
+[docs/upgrading.md](docs/upgrading.md).
+
+- **Serial servers call OnState for StateUp on the goroutine that calls
+  the Handler** (`iec101/server` in unbalanced transmission,
+  `iec102/server`, `iec103/server`). Before, it ran on the link's reader,
+  under the lock of `link.Secondary`, before the reset of remote link was
+  acknowledged, so a slow OnState held every answer of the link. Now the
+  reset is acknowledged at once, `State` reports StateUp, and OnState is
+  called after it, before the Handler gets anything received after the
+  reset; a slow OnState delays the Handler instead of the link. An
+  OnState that ends its goroutine (`runtime.Goexit`) now stops the server
+  with `ErrCallbackExited` of its standard (before: `link.ErrCallbackExited`
+  of the link). Who notices: an application whose OnState(StateUp) set
+  something up that the link's first answers depended on; none of the
+  stations' own answers do. Nothing to restore.
+- **An ASDU that does not decode is reported off the link's reader**
+  (`iec101/server`, `iec103/server`). Its Warn entry and its
+  `OutcomeUndecodable` event come from the goroutine that calls the
+  Handler, in the order received, and it takes a place in the queue to
+  that goroutine: while the queue is full it is refused (NACK with DFC)
+  as any user data, where before it was acknowledged. Who notices: an
+  `OnRequest` that relied on running on the reader; a peer that sends
+  undecodable ASDUs while the station is busy, which now repeats them.
+- **`Send` after a transport failure returns an error** (`iec101/server`
+  `Send`/`SendClass` and the confirmation helpers, `iec102/server` `Send`
+  and the answers, `iec103/server` `Send`). Once the transport failed
+  under a server that was not closed, the call returns an error wrapping
+  `ErrClosed` (and the transport's error). Before, it returned nil and
+  queued for a station that sends nothing any more. Who notices: code that
+  checks the error of `Send`; it now learns that the event was not sent.
+- **iec101 client: `Send` and `SetDelay` from the Handler return
+  `iec101.ErrInHandler` in unbalanced transmission.** The poller that would
+  send them waits for room in the Handler's queue, so the call could wait
+  for good once 256 ASDUs waited. Before, the call was made and usually
+  returned. In balanced transmission nothing changes. What to do: send
+  from another goroutine, as the request methods already require.
+- **A serial client whose Handler or OnState ends its goroutine
+  (`runtime.Goexit`) is stopped** (`iec101/client`, `iec102/client`,
+  `iec103/client`): Done is closed and Err wraps `ErrClosed` and
+  `ErrCallbackExited`, as for a panic. Before, the goroutine ended and the
+  client went on without it: no more ASDUs reached the Handler (or, for
+  the poller, nothing was polled), and Err was nil.
+- **iec101 balanced client: user data that finds the Handler's queue full
+  is refused.** The link's reader, which also takes the answers of the
+  requests, no longer waits for room in that queue: user data with
+  confirmation is answered NACK with DFC (the station sends it again),
+  and user data without reply (function 4) is lost and counted
+  (`NoReplyDropped`). Before, the reader waited, and with it every answer
+  and every acknowledgement of the link. Unbalanced transmission is
+  unchanged (the poller waits, and polls nothing meanwhile).
+- **iec101 server: commands acknowledged and not handled are reported at
+  `Close`.** Each control-direction ASDU the link layer acknowledged and
+  the Handler did not get before `Close` is told to `OnRequest` with the
+  new `OutcomeDropped` (`Err` `iec101.ErrClosed`, `Seq` 0), once, before
+  OnState(StateClosed), and `Close` logs one Warn entry `ASDUs dropped at
+  close` with the numbers `received` and `queued` (monitor-direction ASDUs
+  still queued, discarded as before). Close does not hand them to the
+  Handler: their confirmations could no longer be sent. Who notices: an
+  `OnRequest` with a switch over `Outcome` that has no default.
+- **`link`: OnFrame for a sent frame runs with no lock of the station
+  held.** Before, it ran under the writer's lock, which `Close` takes for
+  a transport that is not an `io.Closer`, so such a `Close` waited for it.
+  A frame that `Close` stops while OnFrame reports it is now reported and
+  not written.
+- **`link`: a `Read` or `Write` of the transport that panics stops the
+  station** (logged with its stack as `transport Read` or `transport
+  Write`; Done closed, Err wraps `link.ErrClosed`), as a callback that does
+  not return normally does. Before, the panic ended the process.
+- **iec102 client: two log entries are written once per request, after
+  it.** `undecodable ASDU dropped` (now with `count`, and the last
+  `error`) and `handler queue full, ASDU dropped` (now with `count`, and
+  the last `asdu`) are logged after the request gave the request slot up,
+  so that a logger that blocks does not hold the next request. Before,
+  each was logged when it happened, with the slot held.
+- **iec103 server: a selection of a fault received before a reset is not
+  acted on.** A disturbance data order (selection of a fault, or any
+  order of a transfer) that was received before a reset of the CU or the
+  FCB and reaches the handler goroutine after it is dropped and logged at
+  Debug (`disturbance order received before a reset dropped`): the reset
+  ended the transfer it belonged to (IEC 60870-5-103 clause 7.4.1).
+  Before, it set the transfer up again after the reset.
+
+### Added
+
+- `iec101/server.OutcomeDropped`.
+- `link.Secondary.NoReplyDropped`, `link.Balanced.NoReplyDropped`,
+  `iec101/client.Client.NoReplyDropped`,
+  `iec101/server.Server.NoReplyDropped`,
+  `iec102/server.Server.NoReplyDropped`,
+  `iec103/server.Server.NoReplyDropped`: user data without reply that the
+  station refused, so lost, since it started.
+- `iec102/server.Server.NotQueued`: answers not queued whole, each also
+  logged as `answer not queued`.
+- `iec102/client.Client.HandlerDropped`: ASDUs for the Handler dropped
+  because its queue was full.
+
+### Changed
+
+- iec103 server: the Debug entry `interrogation cycle aborted` is logged
+  after the queue's lock is released.
+
+### Tests
+
+Each fails at v0.15.0 (a test of a new identifier does not build there)
+and is listed in TESTING.md by row of the callback matrix.
+
+- C1: `iec101/e2e.TestC1OnStateUpDoesNotHoldTheLink`,
+  `iec102/server.TestC1OnStateUpDoesNotHoldTheLink`,
+  `iec103/server.TestC1OnStateUpDoesNotHoldTheLink`,
+  `iec101/e2e.TestC1UndecodableObserverDoesNotHoldTheLink` (both modes),
+  `iec103/server.TestC1UndecodableObserverDoesNotHoldTheLink`.
+- C2: `iec101/e2e.TestC2SendFromTheClientHandler` (both modes).
+- C3: `iec102/client.TestC3LoggerDoesNotHoldTheRequestSlot`.
+- C4: `link.TestC4CloseWhileOnFrameReportsASentFrame`.
+- C5: `iec101/client.TestC5BalancedReaderDoesNotWaitForTheHandler`,
+  `link.TestSecondaryCountsRefusedNoReplyData`,
+  `link.TestBalancedCountsRefusedNoReplyData`,
+  `iec102/client.TestHandlerQueueFull` (`HandlerDropped`).
+- C7: `iec103/server.TestC7FaultSelectionBeforeAReset`,
+  `TestSendAfterTheTransportFailed` in `iec102/server` and
+  `iec103/server`, `iec101/e2e.TestServerSendAfterTheTransportFailed`.
+- C10: `iec101/e2e.TestC10ClientCallbackGoexit` (Handler and OnState,
+  both modes), `TestC10CallbackGoexitStopsTheClient` in `iec102/client`
+  and `iec103/client`, `link.TestC10TransportThatPanics`;
+  `TestCallbackGoexitStopsServer` in `iec102/server` and `iec103/server`
+  now expect the server's `ErrCallbackExited` for OnState.
+- C11: `iec101/e2e.TestCloseReportsAcceptedCommandsAsDropped` (both
+  modes): N commands acknowledged behind a Handler that holds the first,
+  then `Close`: N `OutcomeDropped` events, one Warn entry, no ACT_CON,
+  no goroutine left once the Handler is released.
+
+### Documentation
+
+- API.md, LIMITATIONS.md (a link acknowledgement is not an execution;
+  requests from the Handler), ERRORS.md (`ErrInHandler`,
+  `ErrCallbackExited` of the clients), OBSERVABILITY.md (`OutcomeDropped`,
+  `ASDUs dropped at close`, the transport entries, the clients'
+  `callback ended its goroutine`), TESTING.md (callback matrix),
+  docs/upgrading.md, docs/api and the godoc of every changed callback.
+
+---
+
 ## v0.15.0
 
 **Date:** 2026-12-04

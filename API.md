@@ -109,13 +109,14 @@ data, err := c.Interrogate(ctx, ca, asdu.QOIStation)
 err = c.Command(ctx, ca, asdu.SingleCommand{IOA: 500, Value: true, Select: true})
 ```
 
-Client methods: `WaitUp`, `State`, `Close`, `Done`, `Err`, `Send`,
+Client methods: `WaitUp`, `State`, `Close`, `Done`, `Err`, `NoReplyDropped`, `Send`,
 `Interrogate`, `CounterInterrogate`, `Read`, `Command`, `Deactivate`,
 `Parameter` (P_ME_NA/NB/NC_1, P_AC_NA_1), `ClockSync`, `TestCommand` (C_TS_NA_1), `ResetProcess`, `MeasureDelay`,
 `SetDelay` (C_CD_NA_1). `WaitUp` returns after `Config.OnState` for the
 change to `StateUp` has returned; a request returns at its context
 deadline even while the link layer is still repeating it. A request from
-`Config.Handler` or `OnState` returns `iec101.ErrInHandler` at once; an
+`Config.Handler` or `OnState` returns `iec101.ErrInHandler` at once (in
+unbalanced transmission `Send` and `SetDelay` from the Handler too); an
 interrogation collects at most `Config.MaxResult` ASDUs
 (`DefaultMaxResult`, 65536) and then ends with an error wrapping
 `telecontrol.ErrResultLimit`. Requests in flight at Close and after it
@@ -129,7 +130,8 @@ err = s.Send(asdu.New(asdu.CauseSpontaneous, 1, asdu.SinglePoint{IOA: 100, Value
 
 Server methods: `Send` (class 1), `SendClass`, `Pending`, `Reply`,
 `Confirm`, `Negative`, `Terminate`, `Reject`, `State`, `Params`, `Close`,
-`Done`, `Err`.
+`Done`, `Err`, `NoReplyDropped`. After a transport failure `Send` and
+`SendClass` return an error wrapping `iec101.ErrClosed`, as after `Close`.
 
 `server.Config.Authorizer` (`func(ctx, server.Request) error`) decides every
 control-direction ASDU before the Handler: nil allows, an error refuses with
@@ -138,8 +140,19 @@ panic refuses that ASDU, and a nil returned after Close refuses
 (`iec101.ErrDecisionEnded`). `server.Config.OnRequest` receives a
 `server.RequestEvent` with the `Outcome` of every ASDU, keyed by `Seq`. A
 Handler or Authorizer that ends its goroutine (`runtime.Goexit`) stops the
-server with `iec101.ErrCallbackExited`. See
+server with `iec101.ErrCallbackExited`, as a client Handler or `OnState`
+that does stops the client. See
 [SECURITY.md](SECURITY.md#decision-points-sec-r02).
+
+A link acknowledgement (ACK, or the client's `Send` returning nil) means
+only that the server's link layer accepted the frame: the ASDU waits in a
+queue of 64 for the Handler. Only the confirmation the Handler sends
+(ACT_CON, `Confirm`) says that the station took the command. An ASDU still
+in that queue when the server is closed is not handled and not answered;
+`Close` reports each one to `OnRequest` as `server.OutcomeDropped` (with
+`iec101.ErrClosed`) and logs one Warn entry, `ASDUs dropped at close`,
+with the number received and the number of monitor-direction ASDUs still
+queued for transmission, which are discarded too.
 
 ## Packages `iec102` and `iec103`
 

@@ -9,7 +9,7 @@ import "errors"
 var (
 	// ErrClosed reports an operation on a closed client or server.
 	ErrClosed = errors.New("iec103: closed")
-	// ErrCallbackExited reports a server stopped because an application
+	// ErrCallbackExited reports a client or server stopped because an application
 	// callback ended the goroutine it ran on (runtime.Goexit) instead of
 	// returning; Err reports it wrapped in ErrClosed.
 	ErrCallbackExited = errors.New("iec103: callback ended its goroutine")

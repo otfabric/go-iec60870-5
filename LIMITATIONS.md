@@ -124,13 +124,22 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   refuses; the station's own answer then reaches only the Handler.
   Identical requests at the same time are refused with
   `telecontrol.ErrBusy`.
+- **A link acknowledgement is not an execution.** The server's link layer
+  acknowledges a frame when its ASDU is queued for the Handler; a command
+  still queued when the server is closed is never handled or answered.
+  `Close` reports each such ASDU (`server.OutcomeDropped` to `OnRequest`,
+  and one Warn entry with the counts), but the controlling station learns
+  only from the missing confirmation: only ACT_CON confirms that the
+  station took a command. Close does not hand queued commands to the
+  Handler, whose confirmations could no longer be sent.
 - **Requests from the Handler.** `client.Config.Handler` runs behind a
   queue of 256 ASDUs that nothing empties while it runs, so a request
   made from it (or from `OnState` on a client goroutine) returns
   `iec101.ErrInHandler` at once and is not sent. Issue requests from
-  another goroutine. `Send` and `SetDelay` from the Handler are still
-  sent; in unbalanced transmission they wait for the poller, which waits
-  for room in that queue.
+  another goroutine. In unbalanced transmission `Send` and `SetDelay`
+  from the Handler return `iec101.ErrInHandler` too: the poller that
+  would send them waits for room in that queue. In balanced transmission
+  they are still sent, by the supervisor, and wait for the link layer.
 - **Open deviations from IEC 60870-5-101:2003:**
   - While busy, reset of remote link (0) is still acknowledged, where
     figures 6 and 9 show NACK with DFC = 1.

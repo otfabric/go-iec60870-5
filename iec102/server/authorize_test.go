@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/iec102"
-	"github.com/otfabric/go-iec60870-5/link"
 )
 
 // outcomes records what OnRequest is told.
@@ -248,9 +247,9 @@ func privateASDU(t *testing.T) []byte {
 }
 
 // A callback on the goroutine that serves the requests (the Authorizer,
-// the Handler, the Clock) that ends it with runtime.Goexit stops the
-// server with ErrCallbackExited; OnState, on the link's reader, ends the
-// link with link.ErrCallbackExited.
+// the Handler, the Clock, and OnState for StateUp) that ends it with
+// runtime.Goexit stops the server with ErrCallbackExited. Before, OnState
+// ran on the link's reader and ended the link with link.ErrCallbackExited.
 func TestCallbackGoexitStopsServer(t *testing.T) {
 	cases := []struct {
 		name string
@@ -291,7 +290,7 @@ func TestCallbackGoexitStopsServer(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the server did not stop")
 		}
-		if err := srv.Err(); !errors.Is(err, link.ErrCallbackExited) {
+		if err := srv.Err(); !errors.Is(err, iec102.ErrCallbackExited) || !errors.Is(err, iec102.ErrClosed) {
 			t.Fatalf("Err = %v", err)
 		}
 		_ = srv.Close()

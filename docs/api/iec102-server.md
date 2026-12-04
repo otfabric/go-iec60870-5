@@ -83,16 +83,19 @@ type Config struct {
 	// rest of it, the termination included, is dropped and logged as
 	// "answer not queued".
 	PaceAnswers bool
-	// OnState is called with each change of the link state: from the
-	// station's link goroutine on a reset of remote link, and from Close
-	// for StateClosed. The calls come one at a time and in the order of
-	// the changes, StateClosed last: Close waits for a call in progress
-	// before it reports StateClosed. It must return quickly: OnState for
-	// StateUp runs on the link's reader under the lock of the secondary
-	// station (link.Secondary), before the reset is acknowledged, so a
-	// slow OnState delays the link's answers. It may call Close, which then
-	// does not wait for the link goroutine. An OnState that does not return
-	// normally is logged and closes the server, as for the Handler.
+	// OnState is called with each change of the link state: on the
+	// goroutine that serves the requests for the change to StateUp that a
+	// reset of remote link makes (after the link layer has acknowledged
+	// the reset, and before the requests received after it are served),
+	// and on the goroutine that completes Close for StateClosed. The calls
+	// come one at a time and in the order of the changes, StateClosed
+	// last: Close waits for a call in progress before it reports
+	// StateClosed. No lock of the server or of its link is held while it
+	// runs, and a slow OnState does not delay the link layer's answers; it
+	// delays the requests, as a slow Handler does. It may call Close, which
+	// then does not wait for the goroutine it runs on. An OnState that does
+	// not return normally is logged and closes the server, as for the
+	// Handler.
 	OnState func(s iec102.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
@@ -259,9 +262,12 @@ type Server struct {
 	// resets, under mu.
 
 	// the goroutine of work
-	// the link goroutine, while it calls OnState
+	// answers cut short, "answer not queued"
 
 	// why a callback stopped the server
+
+	// up is signalled when a reset of remote link changed the state to
+	// StateUp: the goroutine of work tells OnState.
 
 	// notifying is held while a change of the link state is made and told,
 	// so that OnState is called one change at a time and in their order.
@@ -321,6 +327,22 @@ func (s *Server) Mirror(req *iec102.ASDU, c iec102.Cause) error
 
 Mirror queues the request req with cause c: a confirmation (7), a termination (10) or a refusal (13..18, or with the P/N bit).
 
+#### func (Server) NoReplyDropped
+
+```go
+func (s *Server) NoReplyDropped() uint64
+```
+
+NoReplyDropped returns how many messages of user data without reply (function 4) the station lost since it started because its queue of requests was full: no answer tells the controlling station.
+
+#### func (Server) NotQueued
+
+```go
+func (s *Server) NotQueued() uint64
+```
+
+NotQueued returns how many answers were not queued whole since the server started (each also logged as "answer not queued"): the queue was full, without Config.PaceAnswers, or the server stopped.
+
 #### func (Server) Now
 
 ```go
@@ -343,7 +365,7 @@ Params returns the codec parameters.
 func (s *Server) Send(a *iec102.ASDU) error
 ```
 
-Send queues a monitor-direction ASDU as class 2 data.
+Send queues a monitor-direction ASDU as class 2 data. After Close, or once the transport failed, it returns an error wrapping [iec102.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrClosed).
 
 #### func (Server) State
 

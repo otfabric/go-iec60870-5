@@ -81,16 +81,17 @@ type Config struct {
 	// initialization: [asdu.InitLocalPowerOn] by default.
 	InitCause uint8
 
-	// OnState is called with each change of the link state, from the
-	// goroutine that changed it: the link's reader (unbalanced), the
-	// server's supervisor (balanced), or Close. The calls come one at a
-	// time and in the order of the changes, StateClosed last: Close waits
-	// for a call in progress before it reports StateClosed. In unbalanced
-	// mode OnState for StateUp runs on the link's reader under the lock of
-	// the secondary station (link.Secondary), before the reset of remote
-	// link is acknowledged, so a slow OnState delays the link's answers. It
-	// may call Close, as the Handler may; one that does not return normally
-	// closes the server, as for the Handler.
+	// OnState is called with each change of the link state: on the
+	// goroutine that calls the Handler (unbalanced: the change to StateUp
+	// that the reset of remote link makes, after the link layer has
+	// acknowledged it and before the Handler gets the ASDUs received after
+	// it), on the server's supervisor (balanced), or on the goroutine that
+	// completes Close (StateClosed). The calls come one at a time and in
+	// the order of the changes, StateClosed last: Close waits for a call in
+	// progress before it reports StateClosed. No lock of the server or of
+	// its link is held while it runs, and a slow OnState does not delay the
+	// link layer's answers. It may call Close, as the Handler may; one
+	// that does not return normally closes the server, as for the Handler.
 	OnState func(s iec101.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
@@ -163,6 +164,12 @@ const (
 	// OutcomeEnded: the Authorizer returned nil after the station stopped;
 	// Err is [iec101.ErrDecisionEnded] and nothing was handled.
 	OutcomeEnded
+	// OutcomeDropped: the link layer accepted it (acknowledged the frame
+	// that carried it), and the station was closed before the Handler
+	// got it: it was not handled and nothing was answered. Err is
+	// [iec101.ErrClosed], and Seq is zero. Reported by Close, after the
+	// station's goroutines ended and before OnState(StateClosed).
+	OutcomeDropped
 )
 ```
 
@@ -244,7 +251,7 @@ type RequestEvent struct {
 
 RequestEvent is the outcome of one ASDU, reported to [Config.OnRequest](#func-config-onrequest).
 
-OnRequest is called synchronously: for an undecodable ASDU on the link's reader, which delays the answers of the link layer, and otherwise on the goroutine that calls the Handler, before it. It must return at once. One that panics is logged and changes nothing; the values are copies.
+OnRequest is called synchronously: for an undecodable ASDU on the link's reader, which delays the answers of the link layer, for OutcomeDropped on the goroutine that completes Close, and otherwise on the goroutine that calls the Handler, before it. It must return at once. One that panics is logged and changes nothing; the values are copies.
 
 ### type Server
 
@@ -259,12 +266,20 @@ type Server struct {
 
 	// received requests for the handler goroutine
 
+	// inMu orders receive against the close: once inClosed is set,
+	// nothing more is put into in, and what it holds is reported dropped.
+
+	// dropped holds the requests the handler goroutine took from in after
+	// the station was closed; close reports them.
+
+	// up is signalled when the reset of remote link changed the state to
+	// StateUp (unbalanced): the handler goroutine tells OnState.
+
 	// closeOnce makes the close happen once; closeErr is the transport's
 	// error, returned by the first Close.
 
 	// handlerID and superID are the goroutines of handle and of the
-	// balanced supervisor; onReader is the reader goroutine of the link
-	// while it calls OnState.
+	// balanced supervisor.
 
 	// why a callback stopped the server
 
@@ -326,6 +341,14 @@ func (s *Server) Negative(req *asdu.ASDU) error
 
 Negative sends the negative (de)activation confirmation of req.
 
+#### func (Server) NoReplyDropped
+
+```go
+func (s *Server) NoReplyDropped() uint64
+```
+
+NoReplyDropped returns how many messages of user data without reply (function 4, addressed or broadcast) the station lost since it started because its queue to the Handler was full: no answer tells the controlling station.
+
 #### func (Server) Params
 
 ```go
@@ -372,7 +395,7 @@ Send queues a monitor-direction ASDU: as class 1 data in unbalanced transmission
 func (s *Server) SendClass(a *asdu.ASDU, c Class) error
 ```
 
-SendClass queues a monitor-direction ASDU as class 1 or class 2 data. In balanced transmission the class is ignored.
+SendClass queues a monitor-direction ASDU as class 1 or class 2 data. In balanced transmission the class is ignored. After Close, or once the transport failed, it returns an error wrapping [iec101.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec101#ErrClosed).
 
 #### func (Server) State
 

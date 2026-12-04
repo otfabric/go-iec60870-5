@@ -84,7 +84,8 @@ type Config struct {
 	// interrogation or read (also returned by those calls). It runs on a
 	// goroutine of its own, in order, and the ASDUs wait for it in a queue
 	// of 256 (in balanced transmission the link refuses user data, DFC
-	// set, while more than half of them wait).
+	// set, while more than half of them wait; user data without reply
+	// that finds the queue full is lost and counted, NoReplyDropped).
 	//
 	// The Handler must not wait for the station: while it runs nothing
 	// empties the queue, and the answers a request waits for go through
@@ -92,8 +93,10 @@ type Config struct {
 	// CounterInterrogate, Read, Command, Deactivate, ClockSync,
 	// TestCommand, ResetProcess, MeasureDelay) called from the Handler
 	// returns [iec101.ErrInHandler] at once. Send and SetDelay wait only
-	// for the link layer; in unbalanced transmission that is the poller,
-	// which waits for room in the queue, so they too are best made from
+	// for the link layer. In unbalanced transmission that is the poller,
+	// which waits for room in the queue, so called from the Handler they
+	// too return [iec101.ErrInHandler] at once; in balanced transmission
+	// the supervisor sends them, and they are still best made from
 	// another goroutine. The Handler may call Close, which then does not
 	// wait for the Handler's goroutine: it returns at once, the Handler is
 	// not called again, and the client completes the close when the
@@ -400,22 +403,13 @@ func (c *Client) setState(s iec101.State, err error) {
 	}
 }
 
-// receive decodes user data from the controlled station and routes it.
+// receive decodes user data from the controlled station and routes it:
+// answers to the requests, then the rest to the Handler's queue. The
+// poller (unbalanced) waits for room in that queue, and polls nothing
+// meanwhile.
 func (c *Client) receive(data []byte) {
-	a, err := asdu.Decode(data, c.cfg.ASDU)
-	if err != nil {
-		c.log.Warn("undecodable ASDU dropped", "error", err)
-		return
-	}
-	if c.cfg.Strict {
-		if err := iec101.Validate(a, c.cfg.ASDU); err != nil {
-			// IEC 60870-5-101:2003 7.2.3: the controlling station may log
-			// such ASDUs; they do not affect the following messages.
-			c.log.Warn("ASDU dropped by the IEC 60870-5-101 profile", "asdu", a.String(), "error", err)
-			return
-		}
-	}
-	if c.req.Dispatch(a) {
+	a := c.decode(data)
+	if a == nil || c.req.Dispatch(a) {
 		return
 	}
 	select {
@@ -424,8 +418,75 @@ func (c *Client) receive(data []byte) {
 	}
 }
 
+// receiveBalanced is receive on the reader of a balanced link, which
+// serves the answers of the requests too: it never waits for room in the
+// Handler's queue. User data that finds it full is refused, NACK with
+// DFC set for a message with confirmation, which the station sends again,
+// and counted as lost for one without (NoReplyDropped).
+func (c *Client) receiveBalanced(data []byte) bool {
+	a := c.decode(data)
+	if a == nil || c.req.Dispatch(a) {
+		return true
+	}
+	select {
+	case c.handled <- a:
+		return true
+	default:
+		return false
+	}
+}
+
+// decode decodes user data, or logs why it is dropped and returns nil.
+func (c *Client) decode(data []byte) *asdu.ASDU {
+	a, err := asdu.Decode(data, c.cfg.ASDU)
+	if err != nil {
+		c.log.Warn("undecodable ASDU dropped", "error", err)
+		return nil
+	}
+	if c.cfg.Strict {
+		if err := iec101.Validate(a, c.cfg.ASDU); err != nil {
+			// IEC 60870-5-101:2003 7.2.3: the controlling station may log
+			// such ASDUs; they do not affect the following messages.
+			c.log.Warn("ASDU dropped by the IEC 60870-5-101 profile", "asdu", a.String(), "error", err)
+			return nil
+		}
+	}
+	return a
+}
+
+// NoReplyDropped returns how many messages of user data without reply the
+// station sent in balanced transmission (function 4) were lost since the
+// client started, because the Handler's queue was full; 0 in unbalanced
+// transmission.
+func (c *Client) NoReplyDropped() uint64 {
+	if c.bal == nil {
+		return 0
+	}
+	return c.bal.NoReplyDropped()
+}
+
 func (c *Client) deliver() {
 	defer c.wg.Done()
+	c.guarded("handler", c.deliverLoop)
+}
+
+// guarded runs loop, the body of one of the client's goroutines. A callback
+// that ends that goroutine (runtime.Goexit) would leave the client without
+// it: the client is stopped instead, and Err reports
+// [iec101.ErrCallbackExited].
+func (c *Client) guarded(goroutine string, loop func()) {
+	normal := false
+	defer func() {
+		if !normal {
+			c.log.Error("callback ended its goroutine", "goroutine", goroutine)
+			c.stop(iec101.ErrCallbackExited)
+		}
+	}()
+	loop()
+	normal = true
+}
+
+func (c *Client) deliverLoop() {
 	c.handlerID.Store(callback.Goroutine())
 	for {
 		select {
@@ -449,8 +510,13 @@ func (c *Client) send(ctx context.Context, a *asdu.ASDU) error {
 	if c.ctx.Err() != nil {
 		return iec101.ErrClosed
 	}
-	if c.superID.Load() == callback.Goroutine() {
+	switch id := callback.Goroutine(); {
+	case id == c.superID.Load():
 		// The supervisor is the goroutine that would send it.
+		return fmt.Errorf("%w: %s", iec101.ErrInHandler, a.Type)
+	case c.pri != nil && id == c.handlerID.Load():
+		// Unbalanced: the poller that would send it may be waiting for
+		// room in the Handler's queue, which this Handler empties.
 		return fmt.Errorf("%w: %s", iec101.ErrInHandler, a.Type)
 	}
 	if c.State() != iec101.StateUp {
@@ -521,6 +587,10 @@ func (c *Client) sleep(d time.Duration) bool {
 
 func (c *Client) runUnbalanced() {
 	defer c.wg.Done()
+	c.guarded("poller", c.pollUnbalanced)
+}
+
+func (c *Client) pollUnbalanced() {
 	c.superID.Store(callback.Goroutine())
 	addr := c.cfg.LinkAddr
 	var acd, dfc bool
@@ -611,6 +681,10 @@ func (c *Client) runUnbalanced() {
 // half way.
 func (c *Client) runBalanced() {
 	defer c.wg.Done()
+	c.guarded("supervisor", c.superviseBalanced)
+}
+
+func (c *Client) superviseBalanced() {
 	c.superID.Store(callback.Goroutine())
 	var test *time.Timer
 	var testC <-chan time.Time
@@ -659,10 +733,7 @@ func (c *Client) runBalanced() {
 
 type balancedUser struct{ c *Client }
 
-func (u balancedUser) UserData(data []byte) bool {
-	u.c.receive(data)
-	return true
-}
+func (u balancedUser) UserData(data []byte) bool { return u.c.receiveBalanced(data) }
 
 func (u balancedUser) Reset(bool) {}
 

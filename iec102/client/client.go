@@ -171,10 +171,13 @@ type Client struct {
 	wake     chan struct{}
 	notified chan struct{}
 
-	handlerID  atomic.Uint64 // the goroutine of deliver
-	notifierID atomic.Uint64 // the goroutine of notify
-	failMu     sync.Mutex
-	failed     error // why a callback stopped the client
+	// handlerDropped counts the ASDUs of other common addresses dropped
+	// because the Handler's queue was full.
+	handlerDropped atomic.Uint64
+	handlerID      atomic.Uint64 // the goroutine of deliver
+	notifierID     atomic.Uint64 // the goroutine of notify
+	failMu         sync.Mutex
+	failed         error // why a callback stopped the client
 }
 
 // note is a change of the link state for OnState; told is closed once
@@ -234,6 +237,12 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	go c.notify()
 	return c, nil
 }
+
+// HandlerDropped returns how many ASDUs for the Handler were dropped since
+// the client started because its queue was full: ASDUs of other common
+// addresses that came with the answers to requests (each is also logged,
+// as "handler queue full, ASDU dropped", once the request ended).
+func (c *Client) HandlerDropped() uint64 { return c.handlerDropped.Load() }
 
 // State returns the link state.
 func (c *Client) State() iec102.State {
@@ -340,6 +349,26 @@ func (c *Client) setState(s iec102.State, err error) {
 // order, outside the request slot, and ends after StateClosed.
 func (c *Client) notify() {
 	defer close(c.notified)
+	c.guarded("notifier", c.notifyLoop)
+}
+
+// guarded runs loop, the body of one of the client's goroutines. A callback
+// that ends that goroutine (runtime.Goexit) would leave the client without
+// it: the client is stopped instead, and Err reports
+// [iec102.ErrCallbackExited].
+func (c *Client) guarded(goroutine string, loop func()) {
+	normal := false
+	defer func() {
+		if !normal {
+			c.log.Error("callback ended its goroutine", "goroutine", goroutine)
+			c.stop(iec102.ErrCallbackExited)
+		}
+	}()
+	loop()
+	normal = true
+}
+
+func (c *Client) notifyLoop() {
 	c.notifierID.Store(callback.Goroutine())
 	for {
 		<-c.wake
@@ -369,6 +398,10 @@ func (c *Client) notify() {
 
 func (c *Client) deliver() {
 	defer c.wg.Done()
+	c.guarded("handler", c.deliverLoop)
+}
+
+func (c *Client) deliverLoop() {
 	c.handlerID.Store(callback.Goroutine())
 	for {
 		select {
@@ -491,14 +524,20 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	// What the request has to log is logged after it gave the slot up, so
+	// that the logger does not hold the next request.
+	var notes requestNotes
+	defer func() {
+		release()
+		notes.log(c.log)
+	}()
 	if c.State() != iec102.StateUp {
 		if err := c.init(ctx); err != nil {
 			return nil, err
 		}
 	}
 	if ca, dirty := c.isDirty(); dirty {
-		if err := c.drain(ctx, ca); err != nil {
+		if err := c.drain(ctx, ca, &notes); err != nil {
 			return nil, err
 		}
 	}
@@ -547,11 +586,11 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 		}
 		r, err := iec102.Decode(data, c.cfg.Params)
 		if err != nil {
-			c.log.Warn("undecodable ASDU dropped", "error", err)
+			notes.undecodable(err)
 			continue
 		}
 		if r.CommonAddr != a.CommonAddr {
-			c.handoff(r)
+			c.handoff(r, &notes)
 			continue
 		}
 		if c.cfg.MaxResult > 0 && len(out) >= c.cfg.MaxResult {
@@ -593,9 +632,8 @@ func (c *Client) mirrors(r, a *iec102.ASDU, obj []byte) bool {
 // common address ca that ended before its answer was complete. ASDUs of
 // other common addresses go to the Handler; those of ca are the rest of
 // that answer and are dropped.
-func (c *Client) drain(ctx context.Context, ca uint16) error {
+func (c *Client) drain(ctx context.Context, ca uint16, notes *requestNotes) error {
 	addr := c.cfg.LinkAddr
-	dropped := 0
 	for {
 		class := link.Class2
 		if c.getACD() {
@@ -611,21 +649,47 @@ func (c *Client) drain(ctx context.Context, ca uint16) error {
 				continue
 			}
 			c.setDirty(false, 0)
-			if dropped > 0 {
-				c.log.Debug("rest of an unfinished answer dropped", "asdus", dropped)
-			}
 			return nil
 		}
 		r, err := iec102.Decode(data, c.cfg.Params)
 		if err != nil {
-			c.log.Warn("undecodable ASDU dropped", "error", err)
+			notes.undecodable(err)
 			continue
 		}
 		if r.CommonAddr != ca {
-			c.handoff(r)
+			c.handoff(r, notes)
 			continue
 		}
-		dropped++
+		notes.restDropped++
+	}
+}
+
+// requestNotes collects what a request logs, to be logged once it has
+// given the request slot up: counts, so that what it holds stays bounded
+// whatever the station sends.
+type requestNotes struct {
+	undecodableN   int
+	undecodableErr error // the last
+	restDropped    int   // ASDUs of an unfinished earlier answer
+	handlerDropped int   // ASDUs the Handler's full queue did not take
+	handlerLast    string
+}
+
+func (n *requestNotes) undecodable(err error) {
+	n.undecodableN++
+	n.undecodableErr = err
+}
+
+// log writes the entries the request collected.
+func (n *requestNotes) log(l *logx.Logger) {
+	if n.undecodableN > 0 {
+		l.Warn("undecodable ASDU dropped", "error", n.undecodableErr, "count", n.undecodableN)
+	}
+	if n.restDropped > 0 {
+		l.Debug("rest of an unfinished answer dropped", "asdus", n.restDropped)
+	}
+	if n.handlerDropped > 0 {
+		l.Warn("handler queue full, ASDU dropped", "asdu", n.handlerLast, "count", n.handlerDropped)
 	}
 }
 
@@ -641,11 +705,15 @@ func (c *Client) setDirty(v bool, ca uint16) {
 	c.mu.Unlock()
 }
 
-func (c *Client) handoff(a *iec102.ASDU) {
+// handoff queues a for the Handler; when the queue is full a is dropped
+// and counted, in notes and in Stats.
+func (c *Client) handoff(a *iec102.ASDU, notes *requestNotes) {
 	select {
 	case c.handled <- a:
 	default:
-		c.log.Warn("handler queue full, ASDU dropped", "asdu", a.String())
+		c.handlerDropped.Add(1)
+		notes.handlerDropped++
+		notes.handlerLast = a.String()
 	}
 }
 

@@ -84,16 +84,17 @@ type Config struct {
 	// initialization: [asdu.InitLocalPowerOn] by default.
 	InitCause uint8
 
-	// OnState is called with each change of the link state, from the
-	// goroutine that changed it: the link's reader (unbalanced), the
-	// server's supervisor (balanced), or Close. The calls come one at a
-	// time and in the order of the changes, StateClosed last: Close waits
-	// for a call in progress before it reports StateClosed. In unbalanced
-	// mode OnState for StateUp runs on the link's reader under the lock of
-	// the secondary station (link.Secondary), before the reset of remote
-	// link is acknowledged, so a slow OnState delays the link's answers. It
-	// may call Close, as the Handler may; one that does not return normally
-	// closes the server, as for the Handler.
+	// OnState is called with each change of the link state: on the
+	// goroutine that calls the Handler (unbalanced: the change to StateUp
+	// that the reset of remote link makes, after the link layer has
+	// acknowledged it and before the Handler gets the ASDUs received after
+	// it), on the server's supervisor (balanced), or on the goroutine that
+	// completes Close (StateClosed). The calls come one at a time and in
+	// the order of the changes, StateClosed last: Close waits for a call in
+	// progress before it reports StateClosed. No lock of the server or of
+	// its link is held while it runs, and a slow OnState does not delay the
+	// link layer's answers. It may call Close, as the Handler may; one
+	// that does not return normally closes the server, as for the Handler.
 	OnState func(s iec101.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
@@ -134,10 +135,21 @@ type Server struct {
 	state    iec101.State
 	initSent bool
 
-	in     chan *asdu.ASDU // received requests for the handler goroutine
+	in     chan received // received requests for the handler goroutine
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// inMu orders receive against the close: once inClosed is set,
+	// nothing more is put into in, and what it holds is reported dropped.
+	inMu     sync.Mutex
+	inClosed bool
+	// dropped holds the requests the handler goroutine took from in after
+	// the station was closed; close reports them.
+	dropped []*asdu.ASDU
+	// up is signalled when the reset of remote link changed the state to
+	// StateUp (unbalanced): the handler goroutine tells OnState.
+	up chan struct{}
 
 	// closeOnce makes the close happen once; closeErr is the transport's
 	// error, returned by the first Close.
@@ -145,11 +157,10 @@ type Server struct {
 	closeErr  error
 
 	// handlerID and superID are the goroutines of handle and of the
-	// balanced supervisor; onReader is the reader goroutine of the link
-	// while it calls OnState.
-	handlerID, superID, onReader atomic.Uint64
-	failMu                       sync.Mutex
-	failed                       error // why a callback stopped the server
+	// balanced supervisor.
+	handlerID, superID atomic.Uint64
+	failMu             sync.Mutex
+	failed             error // why a callback stopped the server
 
 	// notifying is held while a change of the link state is made and told,
 	// so that OnState is called one change at a time and in their order.
@@ -174,7 +185,8 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg:       cfg,
 		log:       logx.New(cfg.Logger, "iec101.server", "link", cfg.LinkAddr),
-		in:        make(chan *asdu.ASDU, 64),
+		in:        make(chan received, 64),
+		up:        make(chan struct{}, 1),
 		notifying: make(chan struct{}, 1),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -218,10 +230,10 @@ func (s *Server) Close() error {
 }
 
 // own reports whether the caller runs on one of the server's goroutines:
-// the Handler's, the supervisor's, or the link's reader inside OnState.
+// the Handler's or the supervisor's.
 func (s *Server) own() bool {
 	id := callback.Goroutine()
-	return id == s.handlerID.Load() || id == s.superID.Load() || id == s.onReader.Load()
+	return id == s.handlerID.Load() || id == s.superID.Load()
 }
 
 // stop ends the server after a callback did not return normally: Err
@@ -251,6 +263,7 @@ func (s *Server) close() error {
 	if !first {
 		return nil
 	}
+	s.reportDropped()
 	// Outside the Once: OnState(StateClosed) may call Close.
 	s.setState(iec101.StateClosed, nil)
 	return s.closeErr
@@ -291,8 +304,7 @@ func (s *Server) State() iec101.State {
 }
 
 // setState records a change of the link state and tells OnState, one change
-// at a time: StateClosed waits for a call in progress on the link's reader,
-// which Close does not wait for on a transport that is not an io.Closer.
+// at a time.
 func (s *Server) setState(st iec101.State, err error) {
 	s.notifying <- struct{}{}
 	defer func() { <-s.notifying }()
@@ -303,6 +315,46 @@ func (s *Server) setState(st iec101.State, err error) {
 	}
 	s.state = st
 	s.mu.Unlock()
+	s.report(st, err)
+}
+
+// linkUp records the change to StateUp that the reset of remote link makes
+// (unbalanced). It runs on the link's reader, under the lock of the
+// secondary station, so OnState is not called here: the handler goroutine
+// tells it (tellUp), ahead of the ASDUs received after the reset.
+func (s *Server) linkUp() {
+	s.mu.Lock()
+	changed := s.state != iec101.StateUp && s.state != iec101.StateClosed
+	if changed {
+		s.state = iec101.StateUp
+	}
+	s.mu.Unlock()
+	if changed {
+		select {
+		case s.up <- struct{}{}:
+		default: // told already pending
+		}
+	}
+}
+
+// tellUp tells OnState of the change linkUp recorded, if one waits.
+func (s *Server) tellUp() {
+	select {
+	case <-s.up:
+		s.reportUp()
+	default:
+	}
+}
+
+// reportUp tells OnState of the change to StateUp that linkUp recorded.
+func (s *Server) reportUp() {
+	s.notifying <- struct{}{}
+	defer func() { <-s.notifying }()
+	s.report(iec101.StateUp, nil)
+}
+
+// report logs a change of the link state and tells OnState.
+func (s *Server) report(st iec101.State, err error) {
 	s.log.Info("link state", "state", st.String(), "error", err)
 	if f := s.cfg.OnState; f != nil {
 		if cerr := callback.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
@@ -320,7 +372,8 @@ func (s *Server) Params() iec101.Params { return s.cfg.Params }
 func (s *Server) Send(a *asdu.ASDU) error { return s.SendClass(a, Class1) }
 
 // SendClass queues a monitor-direction ASDU as class 1 or class 2 data.
-// In balanced transmission the class is ignored.
+// In balanced transmission the class is ignored. After Close, or once the
+// transport failed, it returns an error wrapping [iec101.ErrClosed].
 func (s *Server) SendClass(a *asdu.ASDU, c Class) error {
 	if s.cfg.Strict {
 		if err := iec101.Validate(a, s.cfg.ASDU); err != nil {
@@ -338,6 +391,9 @@ func (s *Server) SendClass(a *asdu.ASDU, c Class) error {
 func (s *Server) queue(raw []byte, c Class) error {
 	if s.ctx.Err() != nil {
 		return iec101.ErrClosed
+	}
+	if err := s.ended(); err != nil {
+		return err
 	}
 	if s.bal != nil {
 		select {
@@ -358,6 +414,36 @@ func (s *Server) queue(raw []byte, c Class) error {
 	}
 	s.class[i] = append(s.class[i], raw)
 	return nil
+}
+
+// ended returns nil while the station runs. Once its transport failed it
+// returns iec101.ErrClosed wrapping the transport's error: nothing queued
+// then would be sent.
+func (s *Server) ended() error {
+	select {
+	case <-s.Done():
+	default:
+		return nil
+	}
+	err := s.Err()
+	switch {
+	case err == nil:
+		return iec101.ErrClosed
+	case errors.Is(err, iec101.ErrClosed):
+		return err
+	}
+	return fmt.Errorf("%w: %w", iec101.ErrClosed, err)
+}
+
+// NoReplyDropped returns how many messages of user data without reply
+// (function 4, addressed or broadcast) the station lost since it started
+// because its queue to the Handler was full: no answer tells the
+// controlling station.
+func (s *Server) NoReplyDropped() uint64 {
+	if s.bal != nil {
+		return s.bal.NoReplyDropped()
+	}
+	return s.sec.NoReplyDropped()
 }
 
 // Pending returns the number of queued ASDUs of class c (unbalanced) or
@@ -399,18 +485,78 @@ func (s *Server) Reject(req *asdu.ASDU, cause asdu.Cause) error {
 	return s.Reply(req, cause, true)
 }
 
+// received is what the link's reader hands to the handler goroutine: a
+// decoded ASDU, or why one did not decode.
+type received struct {
+	a   *asdu.ASDU
+	err error
+}
+
+// receive takes user data from the link, on its reader. An ASDU that does
+// not decode is accepted too: the handler goroutine logs it and tells
+// OnRequest, off the reader.
 func (s *Server) receive(data []byte) bool {
 	a, err := asdu.Decode(data, s.cfg.ASDU)
-	if err != nil {
-		s.log.Warn("undecodable ASDU dropped", "error", err)
-		s.observe(0, nil, OutcomeUndecodable, err)
-		return true // the link layer accepted the frame
+	s.inMu.Lock()
+	defer s.inMu.Unlock()
+	if s.inClosed {
+		return false // closed: not accepted
 	}
 	select {
-	case s.in <- a:
+	case s.in <- received{a: a, err: err}:
 		return true
 	default:
 		return false // busy: NACK with DFC
+	}
+}
+
+// undecodable reports an ASDU that did not decode, on the handler
+// goroutine.
+func (s *Server) undecodable(err error) {
+	s.log.Warn("undecodable ASDU dropped", "error", err)
+	s.observe(0, nil, OutcomeUndecodable, err)
+}
+
+// reportDropped reports what the station accepted or queued and will never
+// handle or send, once its goroutines have ended: each control-direction
+// ASDU the link layer acknowledged that the Handler did not get, to
+// OnRequest as [OutcomeDropped], and in one Warn entry together with the
+// monitor-direction ASDUs still queued.
+func (s *Server) reportDropped() {
+	s.inMu.Lock()
+	s.inClosed = true
+	dropped := s.dropped
+	s.dropped = nil
+	var bad []error
+	for len(s.in) > 0 {
+		r := <-s.in
+		if r.err != nil {
+			bad = append(bad, r.err)
+			continue
+		}
+		dropped = append(dropped, r.a)
+	}
+	s.inMu.Unlock()
+	s.tellUp() // a change the handler goroutine did not get to
+	for _, err := range bad {
+		s.undecodable(err)
+	}
+	s.mu.Lock()
+	queued := len(s.class[0]) + len(s.class[1])
+	s.class = [2][][]byte{}
+	s.mu.Unlock()
+	if s.out != nil {
+		for len(s.out) > 0 {
+			<-s.out
+			queued++
+		}
+	}
+	if len(dropped) == 0 && queued == 0 {
+		return
+	}
+	s.log.Warn("ASDUs dropped at close", "received", len(dropped), "queued", queued)
+	for _, a := range dropped {
+		s.observe(0, a, OutcomeDropped, iec101.ErrClosed)
 	}
 }
 
@@ -435,10 +581,23 @@ func (s *Server) handleLoop() {
 	var seq uint64
 	for {
 		select {
-		case a := <-s.in:
+		case <-s.up:
+			s.reportUp()
+		case r := <-s.in:
+			s.tellUp() // the change comes before what was received after it
 			if s.ctx.Err() != nil {
+				if r.err == nil {
+					s.inMu.Lock()
+					s.dropped = append(s.dropped, r.a) // reported by close
+					s.inMu.Unlock()
+				}
 				return // closed from a callback
 			}
+			if r.err != nil {
+				s.undecodable(r.err)
+				continue
+			}
+			a := r.a
 			seq++
 			if s.cfg.Strict && !s.admit(a) {
 				s.observe(seq, a, OutcomeProfileRefused, iec101.ErrProfile)
@@ -529,11 +688,7 @@ func (u secondaryUser) Reset(user bool) {
 		s.endOfInit(asdu.InitRemoteReset)
 		return
 	}
-	// OnState runs on the link's reader here: Close from it must not wait
-	// for that goroutine.
-	s.onReader.Store(callback.Goroutine())
-	s.setState(iec101.StateUp, nil)
-	s.onReader.Store(0)
+	s.linkUp()
 	s.mu.Lock()
 	first := !s.initSent
 	s.initSent = true

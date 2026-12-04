@@ -108,7 +108,10 @@ type Config struct {
 	// OnFrame, when set, is called for every frame sent (tx true) and
 	// received. It runs on the station's goroutines and must not block.
 	// It may call Close, which then does not wait for the goroutine the
-	// call runs on (see [Primary.Close]). f.Data of a sent frame is the
+	// call runs on (see [Primary.Close]). A frame sent is reported just
+	// before it is written, with no lock of the station held; one that
+	// Close stops while OnFrame runs is reported and not written. f.Data
+	// of a sent frame is the
 	// caller's data, of a received one the copy the station delivers:
 	// neither may be modified.
 	OnFrame func(tx bool, f ft12.Frame)
@@ -123,7 +126,8 @@ type Config struct {
 	// Logger receives the log entries of the station. A callback (OnFrame,
 	// OnDiscard, the station's handler) that does not return normally is
 	// logged as an error with its stack, and stops the station: Done is
-	// closed and Err reports it, wrapping [ErrClosed]. Nil is silent.
+	// closed and Err reports it, wrapping [ErrClosed]. A Read or Write of
+	// the transport that panics is handled the same way. Nil is silent.
 	Logger iec60870.Logger
 }
 
@@ -188,11 +192,14 @@ type port struct {
 	// writeDone is closed when the writer goroutine has returned: close
 	// waits for it, so no frame is written or traced after Close.
 	writeDone chan struct{}
-	// wmu is held by the writer from its check of done until it calls
-	// Write; writing tells close, for a transport that is not an
-	// io.Closer, that the writer is inside a Write it cannot interrupt.
+	// wmu is held by the writer from its last check of done until it
+	// calls Write; writing tells close, for a transport that is not an
+	// io.Closer, that the writer is inside a Write it cannot interrupt,
+	// and tracing that it is inside OnFrame, after which it checks done
+	// again before it writes.
 	wmu     sync.Mutex
 	writing bool
+	tracing bool
 }
 
 func newPort(rw io.ReadWriter, cfg Config, component string) *port {
@@ -227,27 +234,40 @@ func (p *port) writeLoop() {
 		case f := <-p.tx:
 			// select picks at random among ready cases: a frame queued
 			// before the station stopped is not sent after it.
-			p.wmu.Lock()
-			select {
-			case <-p.done:
-				p.wmu.Unlock()
+			if p.stopped() {
 				return
-			default:
 			}
 			buf, _ = f.Append(buf[:0], p.cfg.FT12) // validated by write
 			if p.cfg.OnFrame != nil {
-				if err := callback.Call(p.log, "OnFrame", func() { p.cfg.OnFrame(true, f) }); err != nil {
-					p.wmu.Unlock()
+				// Outside wmu: a Close waits for neither the call nor
+				// the write that follows it (see close).
+				p.wmu.Lock()
+				p.tracing = true
+				p.wmu.Unlock()
+				err := callback.Call(p.log, "OnFrame", func() { p.cfg.OnFrame(true, f) })
+				p.wmu.Lock()
+				p.tracing = false
+				p.wmu.Unlock()
+				if err != nil {
 					p.fail(err)
 					return
 				}
 			}
+			p.wmu.Lock()
+			if p.stopped() {
+				p.wmu.Unlock()
+				return // reported to OnFrame, not written
+			}
 			p.writing = true
 			p.wmu.Unlock()
-			_, err := p.rw.Write(buf)
+			err := p.writeTransport(buf)
 			p.wmu.Lock()
 			p.writing = false
 			p.wmu.Unlock()
+			if errors.Is(err, errTransportPanic) {
+				p.fail(err)
+				return
+			}
 			if err != nil {
 				select {
 				case <-p.done:
@@ -260,6 +280,40 @@ func (p *port) writeLoop() {
 			}
 		}
 	}
+}
+
+// stopped reports whether the port was closed or stopped.
+func (p *port) stopped() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// errTransportPanic marks the error of a transport Read or Write that
+// panicked: the station stops as for a callback that did not return
+// normally.
+var errTransportPanic = errors.New("link: the transport failed")
+
+// writeTransport writes b to the transport. A Write that panics is logged with its
+// stack and returned as an error wrapping errTransportPanic.
+func (p *port) writeTransport(b []byte) (err error) {
+	if cerr := callback.Call(p.log, "transport Write", func() { _, err = p.rw.Write(b) }); cerr != nil {
+		return fmt.Errorf("%w: %w", errTransportPanic, cerr)
+	}
+	return err
+}
+
+// readFrame reads the next frame from d. A transport Read that panics is
+// logged with its stack and returned as an error wrapping
+// errTransportPanic.
+func (p *port) readFrame(d *ft12.Decoder) (f ft12.Frame, err error) {
+	if cerr := callback.Call(p.log, "transport Read", func() { f, err = d.Next() }); cerr != nil {
+		return ft12.Frame{}, fmt.Errorf("%w: %w", errTransportPanic, cerr)
+	}
+	return f, err
 }
 
 // run reads frames until the transport fails or the port is closed, and
@@ -293,7 +347,11 @@ func (p *port) readLoop(handler string, deliver func(ft12.Frame)) {
 	}
 	d.Gap = p.cfg.FrameGap
 	for {
-		f, err := d.Next()
+		f, err := p.readFrame(d)
+		if errors.Is(err, errTransportPanic) {
+			p.fail(err)
+			return
+		}
 		if err != nil {
 			select {
 			case <-p.done:
@@ -405,11 +463,11 @@ func (p *port) close() error {
 	}
 	if id != p.writerID.Load() {
 		if !closer {
-			// Holding wmu, the writer is either inside Write or past
-			// its last check of done: in both cases it starts no
+			// Holding wmu, the writer is either inside OnFrame or Write,
+			// or past its last check of done: in each case it starts no
 			// further write.
 			p.wmu.Lock()
-			inWrite := p.writing
+			inWrite := p.writing || p.tracing
 			p.wmu.Unlock()
 			if inWrite {
 				return err

@@ -185,6 +185,11 @@ func TestHandlerQueueFull(t *testing.T) {
 	if _, err := c.ReadTime(tctx(t)); err != nil {
 		t.Fatal(err)
 	}
+	// 70 ASDUs for a queue of 64, one of them perhaps taken by the
+	// Handler before it blocked: 5 or 6 dropped, each counted.
+	if d := c.HandlerDropped(); d < 5 || d > 6 {
+		t.Errorf("HandlerDropped = %d, want 5 or 6", d)
+	}
 	close(block)
 }
 

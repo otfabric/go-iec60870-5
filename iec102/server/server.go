@@ -119,16 +119,19 @@ type Config struct {
 	// rest of it, the termination included, is dropped and logged as
 	// "answer not queued".
 	PaceAnswers bool
-	// OnState is called with each change of the link state: from the
-	// station's link goroutine on a reset of remote link, and from Close
-	// for StateClosed. The calls come one at a time and in the order of
-	// the changes, StateClosed last: Close waits for a call in progress
-	// before it reports StateClosed. It must return quickly: OnState for
-	// StateUp runs on the link's reader under the lock of the secondary
-	// station (link.Secondary), before the reset is acknowledged, so a
-	// slow OnState delays the link's answers. It may call Close, which then
-	// does not wait for the link goroutine. An OnState that does not return
-	// normally is logged and closes the server, as for the Handler.
+	// OnState is called with each change of the link state: on the
+	// goroutine that serves the requests for the change to StateUp that a
+	// reset of remote link makes (after the link layer has acknowledged
+	// the reset, and before the requests received after it are served),
+	// and on the goroutine that completes Close for StateClosed. The calls
+	// come one at a time and in the order of the changes, StateClosed
+	// last: Close waits for a call in progress before it reports
+	// StateClosed. No lock of the server or of its link is held while it
+	// runs, and a slow OnState does not delay the link layer's answers; it
+	// delays the requests, as a slow Handler does. It may call Close, which
+	// then does not wait for the goroutine it runs on. An OnState that does
+	// not return normally is logged and closes the server, as for the
+	// Handler.
 	OnState func(s iec102.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
@@ -167,10 +170,14 @@ type Server struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	workID   atomic.Uint64 // the goroutine of work
-	onReader atomic.Uint64 // the link goroutine, while it calls OnState
-	failMu   sync.Mutex
-	failed   error // why a callback stopped the server
+	workID    atomic.Uint64 // the goroutine of work
+	notQueued atomic.Uint64 // answers cut short, "answer not queued"
+	failMu    sync.Mutex
+	failed    error // why a callback stopped the server
+
+	// up is signalled when a reset of remote link changed the state to
+	// StateUp: the goroutine of work tells OnState.
+	up chan struct{}
 
 	// notifying is held while a change of the link state is made and told,
 	// so that OnState is called one change at a time and in their order.
@@ -204,6 +211,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		in:        make(chan []byte, 16),
 		notifying: make(chan struct{}, 1),
 		room:      make(chan struct{}, 1),
+		up:        make(chan struct{}, 1),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	lc := cfg.Link
@@ -230,7 +238,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 // the close completes, StateClosed reported included, when that callback
 // has returned.
 func (s *Server) Close() error {
-	if id := callback.Goroutine(); id == s.workID.Load() || id == s.onReader.Load() {
+	if callback.Goroutine() == s.workID.Load() {
 		s.closeAsync()
 		return nil
 	}
@@ -264,6 +272,7 @@ func (s *Server) close() error {
 	if !first {
 		return nil
 	}
+	s.tellUp() // a change the goroutine of work did not get to
 	// Outside the Once: OnState(StateClosed) may call Close.
 	s.setState(iec102.StateClosed, nil)
 	return s.closeErr
@@ -272,6 +281,16 @@ func (s *Server) close() error {
 // Done is closed when the station stops: after Close, a transport
 // failure, or a callback that did not return normally. Err tells which.
 func (s *Server) Done() <-chan struct{} { return s.sec.Done() }
+
+// NotQueued returns how many answers were not queued whole since the
+// server started (each also logged as "answer not queued"): the queue was
+// full, without Config.PaceAnswers, or the server stopped.
+func (s *Server) NotQueued() uint64 { return s.notQueued.Load() }
+
+// NoReplyDropped returns how many messages of user data without reply
+// (function 4) the station lost since it started because its queue of
+// requests was full: no answer tells the controlling station.
+func (s *Server) NoReplyDropped() uint64 { return s.sec.NoReplyDropped() }
 
 // Err returns the error that stopped the station: the transport's, or that
 // of a callback that did not return normally (wrapping
@@ -306,8 +325,7 @@ func (s *Server) Now() time.Time { return s.cfg.Clock() }
 func (s *Server) Store() *Store { return s.cfg.Store }
 
 // setState records a change of the link state and tells OnState, one change
-// at a time: StateClosed waits for a call in progress on the link's reader,
-// which Close does not wait for on a transport that is not an io.Closer.
+// at a time.
 func (s *Server) setState(st iec102.State, err error) {
 	s.notifying <- struct{}{}
 	defer func() { <-s.notifying }()
@@ -318,6 +336,46 @@ func (s *Server) setState(st iec102.State, err error) {
 	}
 	s.state = st
 	s.mu.Unlock()
+	s.report(st, err)
+}
+
+// linkUp records the change to StateUp that a reset of remote link makes.
+// It runs on the link's reader, under the lock of the secondary station,
+// so OnState is not called here: the goroutine of work tells it (tellUp),
+// ahead of the requests received after the reset.
+func (s *Server) linkUp() {
+	s.mu.Lock()
+	changed := s.state != iec102.StateUp && s.state != iec102.StateClosed
+	if changed {
+		s.state = iec102.StateUp
+	}
+	s.mu.Unlock()
+	if changed {
+		select {
+		case s.up <- struct{}{}:
+		default: // already pending
+		}
+	}
+}
+
+// tellUp tells OnState of the change linkUp recorded, if one waits.
+func (s *Server) tellUp() {
+	select {
+	case <-s.up:
+		s.reportUp()
+	default:
+	}
+}
+
+// reportUp tells OnState of the change to StateUp that linkUp recorded.
+func (s *Server) reportUp() {
+	s.notifying <- struct{}{}
+	defer func() { <-s.notifying }()
+	s.report(iec102.StateUp, nil)
+}
+
+// report logs a change of the link state and tells OnState.
+func (s *Server) report(st iec102.State, err error) {
 	s.log.Info("link state", "state", st.String(), "error", err)
 	if f := s.cfg.OnState; f != nil {
 		if cerr := callback.Call(s.log, "OnState", func() { f(st, err) }); cerr != nil {
@@ -326,10 +384,15 @@ func (s *Server) setState(st iec102.State, err error) {
 	}
 }
 
-// Send queues a monitor-direction ASDU as class 2 data.
+// Send queues a monitor-direction ASDU as class 2 data. After Close, or
+// once the transport failed, it returns an error wrapping
+// [iec102.ErrClosed].
 func (s *Server) Send(a *iec102.ASDU) error {
 	raw, err := s.encode(a)
 	if err != nil {
+		return err
+	}
+	if err := s.ended(); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -374,6 +437,25 @@ type answer struct {
 	resets uint64 // the resets of remote link when the request was taken
 }
 
+// ended returns nil while the station runs. Once its transport failed it
+// returns iec102.ErrClosed wrapping the transport's error: nothing queued
+// then would be sent.
+func (s *Server) ended() error {
+	select {
+	case <-s.Done():
+	default:
+		return nil
+	}
+	err := s.Err()
+	switch {
+	case err == nil:
+		return iec102.ErrClosed
+	case errors.Is(err, iec102.ErrClosed):
+		return err
+	}
+	return fmt.Errorf("%w: %w", iec102.ErrClosed, err)
+}
+
 func (s *Server) newAnswer() answer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -389,6 +471,9 @@ func (w answer) send(a *iec102.ASDU) error {
 	}
 	raw, err := s.encode(a)
 	if err != nil {
+		return err
+	}
+	if err := s.ended(); err != nil {
 		return err
 	}
 	for {
@@ -466,9 +551,7 @@ func (u *linkUser) Reset(user bool) {
 		s.resets++
 		s.mu.Unlock()
 		s.roomMade()
-		s.onReader.Store(callback.Goroutine())
-		s.setState(iec102.StateUp, nil)
-		s.onReader.Store(0)
+		s.linkUp()
 	}
 }
 
@@ -493,7 +576,10 @@ func (s *Server) workLoop() {
 	var seq uint64
 	for {
 		select {
+		case <-s.up:
+			s.reportUp()
 		case data := <-s.in:
+			s.tellUp() // the change comes before what was received after it
 			if s.ctx.Err() != nil {
 				return // Close from a callback came first
 			}
@@ -518,6 +604,7 @@ func (s *Server) workLoop() {
 				return
 			}
 			if serr != nil {
+				s.notQueued.Add(1)
 				s.log.Warn("answer not queued", "asdu", a.String(), "error", serr)
 			}
 		case <-s.ctx.Done():

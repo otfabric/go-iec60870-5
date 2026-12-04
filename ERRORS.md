@@ -334,10 +334,10 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 |---|---|
 | `iec101.ErrLinkDown` | a request while the link is not initialized; outstanding requests fail with it (wrapping the link error) when the link is lost |
 | `iec101.ErrClosed` | an operation on a closed client or server: a request in flight at Close and every request after it, in both modes; `Err` wraps it when a Handler or OnState did not return normally |
-| `iec101.ErrInHandler` | a client request that waits for an answer, called from `Config.Handler` or `Config.OnState` on one of the client's goroutines (and `Send` or `SetDelay` from OnState there): it is not sent |
+| `iec101.ErrInHandler` | a client request that waits for an answer, called from `Config.Handler` or `Config.OnState` on one of the client's goroutines (and `Send` or `SetDelay` from OnState there, or from the Handler in unbalanced transmission): it is not sent |
 | `iec101.ErrInvalidConfig` | invalid parameters (wraps the `ft12`, `asdu` or `link` error) |
 | `server.ErrQueueFull` | a class 1 or class 2 queue (or the balanced send queue) is full |
-| `iec101.ErrCallbackExited` | the Handler, `Config.Authorizer` or a callback of the balanced supervisor ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec101.ErrClosed` |
+| `iec101.ErrCallbackExited` | the Handler, `Config.Authorizer` or a callback of the balanced supervisor ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec101.ErrClosed`; for the client, its Handler or OnState did: the client stopped, the same way |
 | `iec101.ErrDecisionEnded` | `Config.Authorizer` allowed a request after the server was closed or stopped: it was refused and not handled (`RequestEvent.Err`) |
 | `iec101.ErrProfile` | with `Params.Strict`: an ASDU the IEC 60870-5-101 profile does not allow (`*iec101.ProfileError` says why); it was not sent |
 
@@ -382,7 +382,7 @@ transmission, is not an error: it decodes as `iec103.Raw`.
 | `iec103.ErrNegative` | negative acknowledgement of a command (cause 21), of a generic write (cause 41; the result is returned too), or a disturbance transfer the client acknowledged negatively: tags or a channel aborted by the equipment (TOO 40, 37), incomplete, initial tag states not at position 0, fewer channels than NOC (the record is returned too) |
 | `iec103.ErrAborted` | the protection equipment ended a disturbance transfer with TOO 34 (acknowledged with TOO 65 first) |
 | `server.ErrQueueFull` (`iec103/server`) | a class 1 or class 2 queue is full |
-| `iec103.ErrCallbackExited` | the Handler, `OnTimeSync`, the `DisturbanceSource` or `Config.Authorizer` ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec103.ErrClosed` |
+| `iec103.ErrCallbackExited` | the Handler, `OnTimeSync`, the `DisturbanceSource` or `Config.Authorizer` ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec103.ErrClosed`; for the client, its Handler or OnState did: the client stopped, the same way |
 | `iec103.ErrDecisionEnded` | `Config.Authorizer` allowed a request after the server was closed or stopped: it was refused and nothing was done (`RequestEvent.Err`) |
 
 Requests wrap `context.DeadlineExceeded` when no answer arrives within the
@@ -419,7 +419,7 @@ type.
 | `iec102.ErrInvalidConfig` | invalid configuration: a link address size other than 1, 2 or `iec102.NoLinkAddr`, a link address that does not fit it, invalid codec parameters or `link.Config` |
 | `iec102.ErrNegative` | the station refused the request: it mirrored it with the P/N bit or a cause 13..18; the error is an `*iec102.RefusedError` with the refusal ASDU and its cause |
 | `server.ErrQueueFull` (`iec102/server`) | the class 2 queue is full |
-| `iec102.ErrCallbackExited` | the Handler, the Clock or `Config.Authorizer` ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec102.ErrClosed` |
+| `iec102.ErrCallbackExited` | the Handler, the Clock or `Config.Authorizer` ended its goroutine (`runtime.Goexit`): the server stopped and `Err` wraps it in `iec102.ErrClosed`; for the client, its Handler or OnState did: the client stopped, the same way |
 | `iec102.ErrDecisionEnded` | `Config.Authorizer` allowed a request after the server was closed or stopped: it was refused and not served (`RequestEvent.Err`) |
 
 Requests wrap `context.DeadlineExceeded` when the answer is not complete

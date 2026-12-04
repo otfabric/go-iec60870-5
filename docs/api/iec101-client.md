@@ -137,6 +137,14 @@ func (c *Client) MeasureDelay(ctx context.Context, ca asdu.CommonAddr) (time.Dur
 
 MeasureDelay measures the transmission delay with the delay acquisition procedure (C\_CD\_NA\_1, cause activation). See [telecontrol.Requester.MeasureDelay](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#Requester.MeasureDelay).
 
+#### func (Client) NoReplyDropped
+
+```go
+func (c *Client) NoReplyDropped() uint64
+```
+
+NoReplyDropped returns how many messages of user data without reply the station sent in balanced transmission (function 4) were lost since the client started, because the Handler's queue was full; 0 in unbalanced transmission.
+
 #### func (Client) Parameter
 
 ```go
@@ -239,7 +247,8 @@ type Config struct {
 	// interrogation or read (also returned by those calls). It runs on a
 	// goroutine of its own, in order, and the ASDUs wait for it in a queue
 	// of 256 (in balanced transmission the link refuses user data, DFC
-	// set, while more than half of them wait).
+	// set, while more than half of them wait; user data without reply
+	// that finds the queue full is lost and counted, NoReplyDropped).
 	//
 	// The Handler must not wait for the station: while it runs nothing
 	// empties the queue, and the answers a request waits for go through
@@ -247,8 +256,10 @@ type Config struct {
 	// CounterInterrogate, Read, Command, Deactivate, ClockSync,
 	// TestCommand, ResetProcess, MeasureDelay) called from the Handler
 	// returns [iec101.ErrInHandler] at once. Send and SetDelay wait only
-	// for the link layer; in unbalanced transmission that is the poller,
-	// which waits for room in the queue, so they too are best made from
+	// for the link layer. In unbalanced transmission that is the poller,
+	// which waits for room in the queue, so called from the Handler they
+	// too return [iec101.ErrInHandler] at once; in balanced transmission
+	// the supervisor sends them, and they are still best made from
 	// another goroutine. The Handler may call Close, which then does not
 	// wait for the Handler's goroutine: it returns at once, the Handler is
 	// not called again, and the client completes the close when the

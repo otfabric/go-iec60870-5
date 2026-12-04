@@ -13,7 +13,6 @@ import (
 
 	"github.com/otfabric/go-iec60870-5/cp"
 	"github.com/otfabric/go-iec60870-5/iec103"
-	"github.com/otfabric/go-iec60870-5/link"
 )
 
 // outcomes records what OnRequest is told.
@@ -248,9 +247,10 @@ func TestAuthorizerClosedWhileDeciding(t *testing.T) {
 	}
 }
 
-// A callback on the handler goroutine that ends it with runtime.Goexit
-// stops the server with ErrCallbackExited; OnState, on the link's reader,
-// ends the link with link.ErrCallbackExited.
+// A callback on the handler goroutine (OnState for StateUp included) that
+// ends it with runtime.Goexit stops the server with ErrCallbackExited.
+// Before, OnState ran on the link's reader and ended the link with
+// link.ErrCallbackExited.
 func TestCallbackGoexitStopsServer(t *testing.T) {
 	exit := func() { runtime.Goexit() }
 	cases := []struct {
@@ -294,7 +294,7 @@ func TestCallbackGoexitStopsServer(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the server did not stop")
 		}
-		if err := s.Err(); !errors.Is(err, link.ErrCallbackExited) {
+		if err := s.Err(); !errors.Is(err, iec103.ErrCallbackExited) || !errors.Is(err, iec103.ErrClosed) {
 			t.Fatalf("Err = %v", err)
 		}
 		_ = s.Close()

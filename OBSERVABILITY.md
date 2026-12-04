@@ -316,7 +316,7 @@ The serial servers report a `RequestEvent` for every ASDU to
 
 | Server | Outcomes | Also carries | Goroutine |
 |---|---|---|---|
-| `iec101/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeProfileRefused` (`Params.Strict`), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | type, cause, common address, first IOA, P/N, test | the link's reader for an undecodable ASDU, the handler goroutine otherwise |
+| `iec101/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeProfileRefused` (`Params.Strict`), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded`, `OutcomeDropped` (`Seq` 0: acknowledged by the link layer, not handled before Close) | type, cause, common address, first IOA, P/N, test | the link's reader for an undecodable ASDU, the goroutine that completes Close for a dropped one, the handler goroutine otherwise |
 | `iec102/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeUnknownCommonAddr` (refused with cause 16), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | type, cause, common address, record address | the goroutine that serves the requests |
 | `iec103/server` | `OutcomeUndecodable` (`Seq` 0), `OutcomeOtherCommonAddr` (dropped), `OutcomePassed`, `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | type, cause, common address, FUN, INF, broadcast | the link's reader for an undecodable ASDU, the handler goroutine otherwise |
 
@@ -378,6 +378,7 @@ through `Config.Logger`; nil is silent. They have no metrics interface.
 | Warn | `ASDU dropped by the IEC 60870-5-101 profile` (client), `ASDU refused by the IEC 60870-5-101 profile` (server); only with `Params.Strict` | `error` |
 | Debug | `controlling station busy, sending again` (IEC 101 balanced server) | - |
 | Warn | `send failed` (IEC 101 server) | `error` |
+| Warn | `ASDUs dropped at close` (IEC 101 server: control-direction ASDUs the link layer acknowledged that the Handler did not get, each also reported to `OnRequest` as `OutcomeDropped`, and monitor-direction ASDUs still queued; once per Close, only when either is not zero) | `received`, `queued` |
 | Warn | `handler queue full, ASDU dropped` (IEC 102 client), `answer not queued` (IEC 102 server) | - |
 | Warn | `identification not queued`, `disturbance data not queued` (IEC 103 server) | - |
 | Warn | `disturbance channel not queued` (IEC 103 server; the channel ends with TOO 37) | `fan`, `acc`, `asdus`, `error` |
@@ -386,8 +387,8 @@ through `Config.Logger`; nil is silent. They have no metrics interface.
 | Debug | `interrogation cycle aborted`, `ASDU for another common address dropped` (IEC 103 server) | - |
 | Debug | `unexpected ASDU in disturbance data transfer`, `end of transmission of another fault in disturbance data transfer` (IEC 103 client) | `asdu` |
 | Warn | `time synchronization after initialization failed`, `general interrogation after initialization failed` (IEC 103 client) | `error` |
-| Error | `callback did not return normally` (every client and server, and the `link` stations with `link.Config.Logger`; the station stops and `Err` reports it. Not the servers' `OnRequest`, which changes nothing, nor the `Authorizer`, which refuses that request) | `callback`, `value`, `stack` |
-| Error | `callback ended its goroutine` (IEC 101, 102 and 103 servers, and the `link` stations: a callback called `runtime.Goexit`; the station stops with `ErrCallbackExited`) | `goroutine` |
+| Error | `callback did not return normally` (every client and server, and the `link` stations with `link.Config.Logger`, also for a `Read` or `Write` of the transport that panics, named `transport Read`, `transport Write`; the station stops and `Err` reports it. Not the servers' `OnRequest`, which changes nothing, nor the `Authorizer`, which refuses that request) | `callback`, `value`, `stack` |
+| Error | `callback ended its goroutine` (IEC 101, 102 and 103 clients and servers, and the `link` stations: a callback called `runtime.Goexit`; the station stops with `ErrCallbackExited`) | `goroutine` |
 | Info | `request refused by the authorizer` (IEC 101, 102 and 103 servers) | `asdu`, `error` |
 | Warn | `request refused: the authorizer did not return normally` (IEC 101, 102 and 103 servers) | `asdu` |
 | Error | `logger did not return normally` (written through `Errorf`, as for IEC 104; the entry is lost and the station goes on) | `method`, `value`, `stack` |

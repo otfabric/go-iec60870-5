@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
 )
@@ -86,6 +87,8 @@ type Secondary struct {
 	mu    sync.Mutex
 	reset bool // the primary reset the link since the station started
 	fcb   fcbState
+
+	dropped atomic.Uint64 // user data without reply the handler refused
 }
 
 // beforeReset reports whether a secondary that has not been reset yet
@@ -128,6 +131,11 @@ func (s *Secondary) Close() error { return s.p.close() }
 // Done is closed when the station stops (see [Primary.Done]).
 func (s *Secondary) Done() <-chan struct{} { return s.p.readDone }
 
+// NoReplyDropped returns how many messages of user data without reply
+// (function 4, addressed or broadcast) the handler refused since the
+// station started: no answer tells the primary, so they are lost.
+func (s *Secondary) NoReplyDropped() uint64 { return s.dropped.Load() }
+
 // Err returns the error that stopped the station, if any (see
 // [Primary.Err]).
 func (s *Secondary) Err() error { return s.p.err() }
@@ -159,8 +167,9 @@ func (s *Secondary) receive(f ft12.Frame) {
 		// address (IEC 60870-5-2 5.1); like an addressed message it is
 		// delivered only in a variable-length frame and when the
 		// handler's FunctionFilter serves function 4.
-		if c.Func() == FuncUserDataNoRepl && f.Kind == ft12.KindVariable && s.implemented(FuncUserDataNoRepl) {
-			s.h.UserData(f.Data, true)
+		if c.Func() == FuncUserDataNoRepl && f.Kind == ft12.KindVariable && s.implemented(FuncUserDataNoRepl) &&
+			!s.h.UserData(f.Data, true) {
+			s.dropped.Add(1)
 		}
 		return
 	}
@@ -283,8 +292,10 @@ func (s *Secondary) respond(c Control, f ft12.Frame) *ft12.Frame {
 		}
 		return s.reply(FuncAck, false)
 	case FuncUserDataNoRepl:
-		if f.Kind == ft12.KindVariable {
-			s.h.UserData(f.Data, false)
+		// No answer is expected: what the handler refuses is lost, and
+		// counted (NoReplyDropped).
+		if f.Kind == ft12.KindVariable && !s.h.UserData(f.Data, false) {
+			s.dropped.Add(1)
 		}
 		return nil
 	case FuncRequestClass1, FuncRequestClass2:

@@ -133,16 +133,18 @@ type Config struct {
 	// rules as the Handler.
 	OnTimeSync func(t time.Time, broadcast bool)
 
-	// OnState is called with each change of the link state: from the
-	// station's link goroutine on a reset, and from Close for
-	// StateClosed. The calls come one at a time and in the order of the
-	// changes, StateClosed last: Close waits for a call in progress before
-	// it reports StateClosed. It must return quickly: OnState for StateUp
-	// runs on the link's reader under the lock of the secondary station
-	// (link.Secondary), before the reset is acknowledged, so a slow OnState
-	// delays the link's answers. It may call Close, which then does not
-	// wait for the link goroutine. An OnState that does not return normally
-	// is logged and closes the server, as for the Handler.
+	// OnState is called with each change of the link state: on the
+	// goroutine that calls the Handler for the change to StateUp that a
+	// reset makes (after the link layer has acknowledged the reset, and
+	// before the Handler gets the ASDUs received after it), and on the
+	// goroutine that completes Close for StateClosed. The calls come one
+	// at a time and in the order of the changes, StateClosed last: Close
+	// waits for a call in progress before it reports StateClosed. No lock
+	// of the server or of its link is held while it runs, and a slow
+	// OnState does not delay the link layer's answers; it delays the
+	// ASDUs, as a slow Handler does. It may call Close, which then does
+	// not wait for the goroutine it runs on. An OnState that does not
+	// return normally is logged and closes the server, as for the Handler.
 	OnState func(s iec103.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
@@ -324,10 +326,14 @@ type Server struct {
 	// the start identification was sent
 	// a general command waits for its acknowledgement
 
+	// resets of the CU or the FCB since start
+
 	// the goroutine of handle
-	// the link goroutine, while it calls OnState
 
 	// why a callback stopped the server
+
+	// up is signalled when a reset changed the state to StateUp: the
+	// handler goroutine tells OnState.
 
 	// room is signalled, with Config.PaceChannels, when a poll takes an
 	// ASDU of class 1 or a reset ends the disturbance data transfer.
@@ -430,6 +436,14 @@ func (s *Server) GenericIdentAnswer(req *iec103.ASDU, cause iec103.Cause, gin ie
 
 GenericIdentAnswer answers a read of the directory of a single entry (INF 243) with ASDU 11.
 
+#### func (Server) NoReplyDropped
+
+```go
+func (s *Server) NoReplyDropped() uint64
+```
+
+NoReplyDropped returns how many messages of user data without reply (function 4, addressed or broadcast, a broadcast time synchronization among them) the station lost since it started because its queue to the Handler was full: no answer tells the controlling system.
+
 #### func (Server) Now
 
 ```go
@@ -452,7 +466,7 @@ Pending returns the number of queued ASDUs of class c.
 func (s *Server) Send(a *iec103.ASDU, c Class) error
 ```
 
-Send queues a monitor-direction ASDU as class 1 or class 2 data.
+Send queues a monitor-direction ASDU as class 1 or class 2 data. After Close, or once the transport failed, it returns an error wrapping [iec103.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrClosed).
 
 #### func (Server) SendDisturbanceList
 
