@@ -1,5 +1,44 @@
 # Release notes
 
+## v0.12.3
+
+**Date:** 2026-12-04
+**Previous release:** v0.12.2
+
+A fix of the IEC 104 server's IEC 62351-5 associations. The API is
+unchanged.
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+closes IEC104-1 of the policy 1.8 review. Nothing else of that review is
+closed or mitigated here; the other findings stay open, and the policy pin
+stays at 1.7.
+
+### Fixed
+
+- `server.WithSecurity`: the endpoint factory ran under the lock of the
+  redundancy group's associations, on the protocol goroutine of the
+  connection that named the AIM. A factory that did not return held every
+  other connection of the group that started or ended its association,
+  that connection's protocol timers and `Server.Close`, and a factory that
+  called `Server.Close` did not return. Now a placeholder marks the AIM
+  under the lock, and the factory runs after unlocking, on a goroutine of
+  its own: one call at a time per AIM, at most 8 at once per redundancy
+  group (a message naming another AIM beyond that is discarded). A
+  connection waits for the call at most the link parameter t2 and only
+  until it closes; a call still running then is abandoned and keeps its
+  place until it returns, and a message naming its AIM is discarded at
+  once meanwhile. What a call returns after every connection waiting for
+  it stopped waiting is discarded, and the AIM is made again when that
+  station is heard next. `Server.Close` does not wait for the factory; a
+  factory that panics or ends its goroutine ends the sessions waiting for
+  it. Regression tests `TestC1EndpointFactoryOutsideTheGroupLock`,
+  `TestC1EndpointFactoryWaitIsBounded` (testing/synctest),
+  `TestC5EndpointFactoryBudget`, `TestC10EndpointFactoryGoexitEndsTheSession`,
+  `TestC11ServerCloseWithAbandonedFactory` and
+  `TestC4EndpointFactoryClosesTheServer` (rows C1, C4, C5, C7, C10, C11).
+
+---
+
 ## v0.12.2
 
 **Date:** 2026-12-04

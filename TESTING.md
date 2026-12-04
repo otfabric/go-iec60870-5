@@ -154,6 +154,22 @@ is in progress: `TestStateNotificationsInOrder` in `iec102/client`,
 `testing/synctest`. The servers' tests run on a transport that is not an
 `io.Closer`, whose pending Read Close does not wait for.
 
+## Callback matrix (policy 1.8)
+
+Rows C1 to C12 of otfabric/engineering `standards/concurrency.md`, where
+they are covered so far. The other rows and types are open in the policy
+1.8 review and listed here as they are done.
+
+| Row | Tests |
+|---|---|
+| C1 A callback blocks | `iec104/server.TestC1EndpointFactoryOutsideTheGroupLock`, `TestC1EndpointFactoryWaitIsBounded` |
+| C4 A callback calls Close | `iec104/server.TestC4EndpointFactoryClosesTheServer`, `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
+| C5 Every reservation is occupied | `iec104/server.TestC5EndpointFactoryBudget` |
+| C7 A late result | `iec104/server.TestC1EndpointFactoryOutsideTheGroupLock`, `TestC1EndpointFactoryWaitIsBounded` (a factory result after every connection stopped waiting is discarded) |
+| C10 Panic or Goexit | `iec104/server.TestEndpointFactoryPanicEndsTheSession`, `TestC10EndpointFactoryGoexitEndsTheSession` |
+| C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWithAbandonedFactory` |
+| C12 No callback configured | `iec104/server.TestRequestPathAllocationsUnset` |
+
 ## Options
 
 | Variable or flag | Effect |

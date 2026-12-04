@@ -122,7 +122,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	}
 	if o.security != nil {
 		for _, g := range groups {
-			g.assoc = &associations{group: g.name, params: o.asduParams, newEndpoint: o.security}
+			g.assoc = &associations{group: g.name, params: o.asduParams, newEndpoint: o.security, bound: o.params.T2}
 		}
 	}
 	srv.groups = groups

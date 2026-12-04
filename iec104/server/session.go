@@ -109,7 +109,7 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 		},
 	}
 	if grp.assoc != nil {
-		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, call: s.call}
+		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, call: s.call, closing: s.closing}
 		cfg.Security, cfg.NotReady = s.sec, sec.ErrNotReady
 	}
 	s.link = link.New(conn, cfg)
@@ -142,6 +142,15 @@ func (s *Session) call(name string, f func()) bool {
 		return false
 	}
 	return true
+}
+
+// closing is closed when the session's link begins closing; nil before
+// the link is made.
+func (s *Session) closing() <-chan struct{} {
+	if l := s.lk.Load(); l != nil {
+		return l.Closing()
+	}
+	return nil
 }
 
 // observeMetrics runs the Metrics hook name. One that panics is logged

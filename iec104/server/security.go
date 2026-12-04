@@ -22,15 +22,37 @@ import (
 // station is first heard; it is kept once a message has authenticated a
 // connection for it, and dropped with the last connection that waits for
 // that otherwise.
+//
+// The endpoint factory (newEndpoint) is application code: it runs on a
+// goroutine of its own, never under mu and never on a link's goroutine. A
+// placeholder (making) marks the AIM while it runs, so that one call at a
+// time makes the association of an AIM; at most factoryBudget calls run at
+// once in a group. A connection waits for the call within bound and until
+// its link begins closing; a call still running past bound is abandoned:
+// it keeps its placeholder and its unit of the budget, counted in
+// abandoned, until it returns, and what it returns then is discarded.
 type associations struct {
 	group       string
 	params      asdu.Params
 	newEndpoint func(group string, aim uint16) (*sec.Endpoint, error)
+	// bound is how long a connection waits for the factory: the link
+	// parameter t2, so that the link can still acknowledge in time.
+	bound time.Duration
 
 	mu      sync.Mutex
 	byAIM   map[uint16]*sec.Endpoint // authenticated
 	pending map[uint16]*pendingAssoc // made, nothing authenticated yet
+	making  map[uint16]*making       // the factory runs for these
+	// abandoned counts the factory calls still running that no
+	// connection waits for any more; discarded counts the results of
+	// factory calls that nobody waited for when they returned.
+	abandoned, discarded int
 }
+
+// factoryBudget bounds how many calls of the endpoint factory run at once
+// in a redundancy group, abandoned ones included. A controlling station
+// that names another AIM while the budget is used up is refused at once.
+const factoryBudget = 8
 
 // pendingAssoc is an association no message has authenticated yet, and
 // how many connections wait for one.
@@ -39,40 +61,153 @@ type pendingAssoc struct {
 	refs int
 }
 
-// errFactory is why a session ends whose security endpoint factory (see
-// [WithSecurity]) did not return normally.
-var errFactory = errors.New("security endpoint factory did not return normally")
+// making is the placeholder of an AIM while the factory runs for it.
+type making struct {
+	done     chan struct{} // closed when the factory has returned
+	deadline time.Time     // the connections wait until then at most
+	refs     int           // connections that wait for it
+	// Set under associations.mu when the factory has returned.
+	finished, installed, abandoned bool
+	ep                             *sec.Endpoint
+	err                            error
+}
+
+var (
+	// errFactory is why a session ends whose security endpoint factory
+	// (see [WithSecurity]) did not return normally.
+	errFactory = errors.New("security endpoint factory did not return normally")
+	// errFactoryTimeout is why a message is discarded whose association
+	// the factory did not make within the bound.
+	errFactoryTimeout = errors.New("security endpoint factory did not return in time")
+	// errFactoryBusy is why a message is discarded that names an AIM while
+	// the group's factory budget is used up.
+	errFactoryBusy = errors.New("security endpoint factory: too many calls running")
+	// errLinkClosing is why a connection stopped waiting for the factory:
+	// its link began closing.
+	errLinkClosing = fmt.Errorf("%w: waiting for the security endpoint factory", iec104.ErrClosed)
+)
 
 // acquire returns the association of the controlling station aim for a
 // connection that names it: the kept one, or the pending one, made on
 // first use. pending reports the latter; the caller then calls release or
-// commit. log logs a factory that does not return normally, which acquire
-// reports as errFactory.
-func (a *associations) acquire(aim uint16, log *logx.Logger) (ep *sec.Endpoint, pending bool, err error) {
+// commit. The factory runs outside mu on a goroutine of its own (make);
+// acquire waits for it until its placeholder's deadline or until closing
+// is closed, whichever comes first, and installs nothing itself. A factory
+// that does not return normally is logged to log and reported as
+// errFactory.
+func (a *associations) acquire(aim uint16, log *logx.Logger, closing <-chan struct{}) (ep *sec.Endpoint, pending bool, err error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if ep, ok := a.byAIM[aim]; ok {
+		a.mu.Unlock()
 		return ep, false, nil
 	}
 	if p, ok := a.pending[aim]; ok {
 		p.refs++
+		a.mu.Unlock()
 		return p.ep, true, nil
 	}
+	m := a.making[aim]
+	switch {
+	case m == nil && len(a.making) >= factoryBudget:
+		a.mu.Unlock()
+		return nil, false, errFactoryBusy
+	case m == nil:
+		m = &making{done: make(chan struct{}), deadline: time.Now().Add(a.bound)}
+		if a.making == nil {
+			a.making = map[uint16]*making{}
+		}
+		a.making[aim] = m
+		go a.make(aim, m, log)
+	case m.abandoned:
+		a.mu.Unlock()
+		return nil, false, errFactoryTimeout
+	}
+	m.refs++
+	a.mu.Unlock()
+
+	timer := time.NewTimer(time.Until(m.deadline))
+	defer timer.Stop()
+	var gaveUp error
+	select {
+	case <-m.done:
+	case <-closing:
+		gaveUp = errLinkClosing
+	case <-timer.C:
+		gaveUp = errFactoryTimeout
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if m.finished {
+		// Returned in time, perhaps just as this connection gave up: the
+		// connection's reference went to the pending association.
+		if m.installed {
+			return m.ep, true, nil
+		}
+		return nil, false, m.err
+	}
+	m.refs--
+	if gaveUp == errFactoryTimeout && !m.abandoned {
+		m.abandoned = true
+		a.abandoned++
+	}
+	return nil, false, gaveUp
+}
+
+// make runs the factory for aim and settles its placeholder m, also when
+// the factory panics or ends its goroutine.
+func (a *associations) make(aim uint16, m *making, log *logx.Logger) {
+	var ep *sec.Endpoint
+	var err error
+	normal := false
+	defer func() {
+		if !normal {
+			// runtime.Goexit: callback.Call cannot report it.
+			ep, err = nil, fmt.Errorf("%w: %w", errFactory, iec104.ErrCallbackExited)
+		}
+		a.settle(aim, m, ep, err, log)
+	}()
 	if cerr := callback.Call(log, "security endpoint factory", func() { ep, err = a.newEndpoint(a.group, aim) }); cerr != nil {
-		return nil, false, fmt.Errorf("%w: %w", errFactory, cerr)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if ep == nil || ep.Role() != sec.Controlled {
-		return nil, false, fmt.Errorf("%w: security of redundancy group %q, AIM %d: the endpoint needs the controlled role",
+		ep, err = nil, fmt.Errorf("%w: %w", errFactory, cerr)
+	} else if err == nil && (ep == nil || ep.Role() != sec.Controlled) {
+		ep, err = nil, fmt.Errorf("%w: security of redundancy group %q, AIM %d: the endpoint needs the controlled role",
 			iec104.ErrInvalidOption, a.group, aim)
 	}
-	if a.pending == nil {
-		a.pending = map[uint16]*pendingAssoc{}
+	normal = true
+}
+
+// settle records what the factory returned for aim and installs the
+// association as pending only if a connection still waits for it; the
+// placeholder goes, so that the AIM can be made again.
+func (a *associations) settle(aim uint16, m *making, ep *sec.Endpoint, err error, log *logx.Logger) {
+	a.mu.Lock()
+	m.finished, m.err = true, err
+	if a.making[aim] == m {
+		delete(a.making, aim)
 	}
-	a.pending[aim] = &pendingAssoc{ep: ep, refs: 1}
-	return ep, true, nil
+	wasAbandoned := m.abandoned
+	if wasAbandoned {
+		a.abandoned--
+	}
+	discarded := false
+	if err == nil {
+		if m.refs > 0 {
+			if a.pending == nil {
+				a.pending = map[uint16]*pendingAssoc{}
+			}
+			a.pending[aim] = &pendingAssoc{ep: ep, refs: m.refs}
+			m.ep, m.installed = ep, true
+		} else {
+			a.discarded++
+			discarded = true
+		}
+	}
+	a.mu.Unlock()
+	close(m.done)
+	if discarded {
+		log.Warn("security endpoint factory returned after every connection stopped waiting: discarded",
+			"aim", aim, "abandoned", wasAbandoned)
+	}
 }
 
 // release is called by a connection that acquired the pending association
@@ -112,6 +247,14 @@ func (a *associations) count() (kept, pending int) {
 	return len(a.byAIM), len(a.pending)
 }
 
+// factories returns how many factory calls run, how many of them no
+// connection waits for any more, and how many results were discarded.
+func (a *associations) factories() (running, abandoned, discarded int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.making), a.abandoned, a.discarded
+}
+
 // errUnbound is why a session discards what it receives before the
 // controlling station has said which association it uses.
 var errUnbound = errors.New("no association yet: waiting for a security message")
@@ -137,6 +280,9 @@ type route struct {
 	// of a security event; nil in tests that call the association
 	// directly.
 	call func(name string, f func()) bool
+	// closing returns a channel closed when the session's link begins
+	// closing; nil in tests that have none.
+	closing func() <-chan struct{}
 
 	ep      atomic.Pointer[sec.Endpoint]
 	owner   any // the link, while data transfer is started and ep is nil
@@ -222,7 +368,11 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 	if aim, ok := sec.AssociationOf(raw, r.set.params); ok && (r.cand == nil || aim != r.candAIM) {
 		// The first message, or one that names another controlling station.
 		r.drop(r.owner)
-		ep, pending, err := r.set.acquire(aim, r.log)
+		var closing <-chan struct{}
+		if r.closing != nil {
+			closing = r.closing()
+		}
+		ep, pending, err := r.set.acquire(aim, r.log, closing)
 		if err != nil {
 			if errors.Is(err, errFactory) && r.abort != nil {
 				r.abort()

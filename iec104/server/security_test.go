@@ -40,7 +40,7 @@ func newSecFixture(t *testing.T) *secFixture {
 		t.Fatal(err)
 	}
 	f := &secFixture{t: t, now: time.Now(), srvID: srvID, cliID: cliID, cliKeys: &sec.MemoryStore{}}
-	f.set = &associations{group: "test", params: asdu.IEC104, newEndpoint: func(string, uint16) (*sec.Endpoint, error) {
+	f.set = &associations{group: "test", params: asdu.IEC104, bound: time.Minute, newEndpoint: func(string, uint16) (*sec.Endpoint, error) {
 		f.made++
 		return sec.New(sec.Config{Role: sec.Controlled, AssociationID: 9, Identity: f.srvID, Trust: f.cliID.Pin(), CommonAddr: 1})
 	}}

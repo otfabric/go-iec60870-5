@@ -306,6 +306,11 @@ func (l *Link) Started() bool { return l.isStarted.Load() }
 // Done is closed when the link has terminated.
 func (l *Link) Done() <-chan struct{} { return l.done }
 
+// Closing is closed when the owner has begun closing the link (Shutdown,
+// Abort or Close), before the link has terminated. A wait on the link's own
+// goroutine selects on it so that the close is not held up.
+func (l *Link) Closing() <-chan struct{} { return l.closeCh }
+
 // Err returns why the link terminated, or nil while it is running.
 func (l *Link) Err() error {
 	l.errMu.Lock()

@@ -218,6 +218,20 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 // [iec104.ErrCallbackExited]; the server goes on serving the others. The
 // factory is given the group and the AIM, so an OnEvent made in it can
 // key the events of its association.
+//
+// newEndpoint is called on a goroutine of its own, never under a lock of
+// the server and never on a connection's goroutines, one call at a time
+// per AIM and at most 8 calls at once per redundancy group; a message that
+// names another AIM while 8 calls run is discarded. A connection waits for
+// the call of its AIM at most for the link parameter t2 and only until it
+// closes; then that message is discarded and the connection goes on. A
+// call still running after t2 is abandoned: until it returns, a message
+// that names its AIM is discarded at once, and the call keeps its place
+// among the 8. What a call returns after every connection waiting for it
+// has stopped waiting is discarded, and the AIM is made again when that
+// station is heard next. Server.Close does not wait for newEndpoint. A
+// newEndpoint that panics or ends its goroutine ends the sessions waiting
+// for it. newEndpoint may call the server, Server.Close included.
 func WithSecurity(newEndpoint func(group string, aim uint16) (*sec.Endpoint, error)) Option {
 	return func(o *options) { o.security = newEndpoint }
 }

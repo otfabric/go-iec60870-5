@@ -509,6 +509,8 @@ With security, an ASDU that is not protected is discarded, the [Handler](#type-h
 
 An association tells its sec.Config.OnEvent of security events on the goroutine of the session that drives it. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing. One that ends its goroutine (runtime.Goexit) ends that session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited); the server goes on serving the others. The factory is given the group and the AIM, so an OnEvent made in it can key the events of its association.
 
+newEndpoint is called on a goroutine of its own, never under a lock of the server and never on a connection's goroutines, one call at a time per AIM and at most 8 calls at once per redundancy group; a message that names another AIM while 8 calls run is discarded. A connection waits for the call of its AIM at most for the link parameter t2 and only until it closes; then that message is discarded and the connection goes on. A call still running after t2 is abandoned: until it returns, a message that names its AIM is discarded at once, and the call keeps its place among the 8. What a call returns after every connection waiting for it has stopped waiting is discarded, and the AIM is made again when that station is heard next. Server.Close does not wait for newEndpoint. A newEndpoint that panics or ends its goroutine ends the sessions waiting for it. newEndpoint may call the server, Server.Close included.
+
 #### func WithStateHandler
 
 ```go
