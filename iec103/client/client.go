@@ -229,6 +229,10 @@ type Client struct {
 	staleDropped, staleTimeouts atomic.Uint64
 
 	cmdMu, giMu, readMu, writeMu, ggiMu, distMu sync.Mutex
+	// syncTurn and listTurn hold the time synchronization and the request
+	// for a list of recorded disturbances in progress: the answers carry
+	// nothing that tells two of them apart, so they take turns.
+	syncTurn, listTurn chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -300,19 +304,21 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("%w: %w", iec103.ErrInvalidConfig, err)
 	}
 	c = &Client{
-		tail:    tail,
-		running: running,
-		cfg:     cfg,
-		ca:      cfg.CommonAddr,
-		log:     logx.New(cfg.Logger, "iec103.client", "link", cfg.LinkAddr),
-		pri:     pri,
-		sends:   make(chan sendReq),
-		bcasts:  make(chan sendReq),
-		handled: make(chan delivery, 256),
-		upCh:    make(chan struct{}),
-		downCh:  make(chan struct{}),
-		kick:    make(chan struct{}, 1),
-		waiters: map[*waiter]struct{}{},
+		tail:     tail,
+		running:  running,
+		cfg:      cfg,
+		ca:       cfg.CommonAddr,
+		log:      logx.New(cfg.Logger, "iec103.client", "link", cfg.LinkAddr),
+		pri:      pri,
+		sends:    make(chan sendReq),
+		bcasts:   make(chan sendReq),
+		handled:  make(chan delivery, 256),
+		upCh:     make(chan struct{}),
+		downCh:   make(chan struct{}),
+		kick:     make(chan struct{}, 1),
+		syncTurn: make(chan struct{}, 1),
+		listTurn: make(chan struct{}, 1),
+		waiters:  map[*waiter]struct{}{},
 	}
 	if c.ca == 0 {
 		c.ca = cfg.LinkAddr
@@ -1051,6 +1057,23 @@ type waiter struct {
 	gone     chan struct{} // closed when a held request is released
 }
 
+// turn waits for the turn of a request whose answer cannot be told from
+// that of another of its kind (sem holds the one in progress) and returns
+// the function that ends it.
+func (c *Client) turn(ctx context.Context, sem chan struct{}) (func(), error) {
+	if err := c.inHandler(); err != nil {
+		return nil, err
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.ctx.Done():
+		return nil, iec103.ErrClosed
+	}
+}
+
 // The keys of the requests initApplication sends (see watch).
 const (
 	keyGI       = "general interrogation"
@@ -1292,13 +1315,18 @@ func (c *Client) syncReq(ca uint8, t time.Time) sendReq {
 // transmission.
 //
 // The answer carries nothing that tells which synchronization it answers:
-// one runs at a time, a second concurrent call returns [iec103.ErrBusy],
-// and one called while an earlier one that ended before its answer still
-// waits for it returns an error wrapping [iec103.ErrBusy] and
-// [iec103.ErrPending] (see Config.AbandonTimeout).
+// one runs at a time, a concurrent call waits for its turn (within its
+// context), and one called while an earlier one that ended before its
+// answer still waits for it returns an error wrapping [iec103.ErrBusy]
+// and [iec103.ErrPending] (see Config.AbandonTimeout).
 func (c *Client) ClockSync(ctx context.Context, t time.Time) (_ cp.Timestamp, err error) {
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
+	done, err := c.turn(ctx, c.syncTurn)
+	if err != nil {
+		return cp.Timestamp{}, err
+	}
+	defer done()
 	// The equipment answers with its own time: the answer cannot be told
 	// from that of an earlier synchronization, so there is one at a time.
 	w, err := c.watch(keyTimeSync, func(a *iec103.ASDU) bool {

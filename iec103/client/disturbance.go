@@ -19,10 +19,19 @@ import (
 // interrogation, clause 7.4.7); those reach the Handler.
 //
 // The list carries nothing that tells which request it answers: there is
-// one request for the list of a function type at a time.
+// one request for a list at a time, a concurrent call waits for its turn
+// (within its context), and one called while an earlier one for the same
+// function type that ended before its answer still waits for it returns
+// an error wrapping [iec103.ErrBusy] and [iec103.ErrPending] (see
+// Config.AbandonTimeout).
 func (c *Client) DisturbanceList(ctx context.Context, fun iec103.FunctionType) (_ []iec103.RecordedFault, err error) {
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
+	done, err := c.turn(ctx, c.listTurn)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	w, err := c.request(ctx, iec103.New(iec103.CauseDisturbanceData, c.ca, fun, 0, iec103.DisturbanceOrder{TOO: iec103.TOORequestList}),
 		fmt.Sprintf("list of recorded disturbances FUN %d", fun), -1,
 		func(a *iec103.ASDU) bool {

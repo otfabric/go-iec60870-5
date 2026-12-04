@@ -58,6 +58,10 @@ type Client struct {
 	// staleDropped counts the ASDUs taken by ended requests,
 	// staleTimeouts the ended requests released by AbandonTimeout.
 
+	// syncTurn and listTurn hold the time synchronization and the request
+	// for a list of recorded disturbances in progress: the answers carry
+	// nothing that tells two of them apart, so they take turns.
+
 	// tail completes the close on the last of the client's goroutines:
 	// deliver, the link loop, the initialization after a reset, and the
 	// link (until its OnStopped).
@@ -112,7 +116,7 @@ func (c *Client) ClockSync(ctx context.Context, t time.Time) (_ cp.Timestamp, er
 
 ClockSync synchronizes the clock of the protection equipment with an addressed ASDU 6 (send/confirm, clause 7.4.2) and returns the time of the ASDU 6 it answers with: the time of the command, corrected by the equipment for transmission and processing. The command carries t advanced by the time it waited for the link, the time of its transmission.
 
-The answer carries nothing that tells which synchronization it answers: one runs at a time, a second concurrent call returns [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy), and one called while an earlier one that ended before its answer still waits for it returns an error wrapping [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy) and [iec103.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrPending) (see Config.AbandonTimeout).
+The answer carries nothing that tells which synchronization it answers: one runs at a time, a concurrent call waits for its turn (within its context), and one called while an earlier one that ended before its answer still waits for it returns an error wrapping [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy) and [iec103.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrPending) (see Config.AbandonTimeout).
 
 #### func (Client) Close
 
@@ -166,7 +170,7 @@ func (c *Client) DisturbanceList(ctx context.Context, fun iec103.FunctionType) (
 
 DisturbanceList requests the list of recorded disturbances of function type fun (ASDU 24 with TOO 24, clause 7.2.6.26) and returns the faults of the ASDU 23 the equipment answers with. The equipment also sends ASDU 23 on its own (a new disturbance, after a transfer, after a general interrogation, clause 7.4.7); those reach the Handler.
 
-The list carries nothing that tells which request it answers: there is one request for the list of a function type at a time.
+The list carries nothing that tells which request it answers: there is one request for a list at a time, a concurrent call waits for its turn (within its context), and one called while an earlier one for the same function type that ended before its answer still waits for it returns an error wrapping [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy) and [iec103.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrPending) (see Config.AbandonTimeout).
 
 #### func (Client) Done
 

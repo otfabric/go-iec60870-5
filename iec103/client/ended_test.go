@@ -598,3 +598,62 @@ func TestReceiveIntoAFullQueue(t *testing.T) {
 		t.Error("overflow not set")
 	}
 }
+
+// Time synchronizations take turns: the answer of one cannot be told from
+// another's, so a concurrent one is sent only once the first has its
+// answer, and each returns its own.
+func TestTimeSyncsTakeTurns(t *testing.T) {
+	c, p, _ := startPaced(t, Config{})
+	early := time.Date(2024, 3, 1, 10, 0, 0, 0, time.UTC)
+	later := early.Add(time.Hour)
+	type result struct {
+		at  cp.Timestamp
+		err error
+	}
+	first, second := make(chan result, 1), make(chan result, 1)
+	go func() { at, err := c.ClockSync(tctx(t), early); first <- result{at, err} }()
+	p.request("the first synchronization")
+	go func() { at, err := c.ClockSync(tctx(t), later); second <- result{at, err} }()
+	select {
+	case <-p.reqs:
+		t.Fatal("a second synchronization was sent while the first awaited its answer")
+	case r := <-second:
+		t.Fatalf("second synchronization returned %v, %v before its turn", r.at.Time, r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	p.push(syncAnswer(early))
+	if r := within(t, first, "the first synchronization"); r.err != nil || !r.at.Equal(early) {
+		t.Fatalf("first synchronization: %v, %v", r.at.Time, r.err)
+	}
+	p.request("the second synchronization")
+	p.push(syncAnswer(later))
+	if r := within(t, second, "the second synchronization"); r.err != nil || !r.at.Equal(later) {
+		t.Fatalf("second synchronization: %v, %v", r.at.Time, r.err)
+	}
+}
+
+// A request waiting for its turn ends with its context, unsent, and with
+// the client.
+func TestTurnEnds(t *testing.T) {
+	c, p, _ := startPaced(t, Config{})
+	c.syncTurn <- struct{}{}
+	c.listTurn <- struct{}{}
+	if _, err := c.ClockSync(short(t), time.Now()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("synchronization waiting for its turn: %v, want DeadlineExceeded", err)
+	}
+	if _, err := c.DisturbanceList(short(t), iec103.FunDistance); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("list waiting for its turn: %v, want DeadlineExceeded", err)
+	}
+	select {
+	case a := <-p.reqs:
+		t.Fatalf("%v sent before its turn", a.Type)
+	default:
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.ClockSync(tctx(t), time.Now()); done <- err }()
+	time.Sleep(20 * time.Millisecond)
+	_ = c.Close()
+	if err := within(t, done, "the synchronization"); !errors.Is(err, iec103.ErrClosed) {
+		t.Errorf("synchronization waiting for its turn at Close: %v, want ErrClosed", err)
+	}
+}
