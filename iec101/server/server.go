@@ -139,6 +139,11 @@ type Server struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	// closeOnce makes the close happen once; closeErr is the transport's
+	// error, returned by the first Close.
+	closeOnce sync.Once
+	closeErr  error
+
 	// handlerID and superID are the goroutines of handle and of the
 	// balanced supervisor; onReader is the reader goroutine of the link
 	// while it calls OnState.
@@ -232,16 +237,23 @@ func (s *Server) stop(err error) {
 }
 
 func (s *Server) close() error {
-	s.cancel()
-	var err error
-	if s.bal != nil {
-		err = s.bal.Close()
-	} else {
-		err = s.sec.Close()
+	first := false
+	s.closeOnce.Do(func() {
+		first = true
+		s.cancel()
+		if s.bal != nil {
+			s.closeErr = s.bal.Close()
+		} else {
+			s.closeErr = s.sec.Close()
+		}
+		s.wg.Wait()
+	})
+	if !first {
+		return nil
 	}
-	s.wg.Wait()
+	// Outside the Once: OnState(StateClosed) may call Close.
 	s.setState(iec101.StateClosed, nil)
-	return err
+	return s.closeErr
 }
 
 // Done is closed when the station stops: after Close, or when the

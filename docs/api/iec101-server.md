@@ -259,6 +259,9 @@ type Server struct {
 
 	// received requests for the handler goroutine
 
+	// closeOnce makes the close happen once; closeErr is the transport's
+	// error, returned by the first Close.
+
 	// handlerID and superID are the goroutines of handle and of the
 	// balanced supervisor; onReader is the reader goroutine of the link
 	// while it calls OnState.

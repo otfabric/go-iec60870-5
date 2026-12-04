@@ -1,5 +1,36 @@
 # Release notes
 
+## v0.12.2
+
+**Date:** 2026-12-04
+**Previous release:** v0.12.1
+
+A fix of the IEC 101 controlled station. The API is unchanged.
+
+Policy 1.8 (otfabric/engineering, CONC-R01 and CONC-R02): this release
+closes IEC104-3 of the policy 1.8 review. Nothing else of that review is
+closed or mitigated here; the other findings stay open, and the policy pin
+stays at 1.7.
+
+### Fixed
+
+- `iec101/server`: a `Close` called from `Config.OnState` when it is told
+  `StateClosed` never returned, and the `Close` that reported that state
+  never returned either, although the documentation allows `Close` from
+  `OnState`. The close ran again, nested, and waited for the call of
+  `OnState` it ran in. The same happened when a Handler or `OnState` that
+  did not return normally closed the server and `OnState(StateClosed)`
+  called `Close`: every later `Close` hung. The close now runs once, as in
+  the iec102 and iec103 servers, and `StateClosed` is reported outside it,
+  so a `Close` from `OnState(StateClosed)` returns nil at once; the first
+  `Close` still returns the transport's error. The goroutine-identity check
+  that lets a callback on the server's own goroutines close it stays as it
+  was (a transitional mechanism under policy 1.8). Regression tests
+  `iec101/e2e.TestC4CloseFromOnStateClosed` and
+  `iec101/e2e.TestC4CloseAfterHandlerPanic`, both modes (row C4).
+
+---
+
 ## v0.12.1
 
 **Date:** 2026-12-01
