@@ -88,16 +88,19 @@ type Config struct {
 	RequestTimeout time.Duration
 	// AbandonTimeout bounds how long a request that ended before its
 	// answer (its context ended, or it collected more than MaxResult)
-	// keeps that answer to itself. Until the answer has come, the link has
-	// gone down or AbandonTimeout has passed, what answers the ended
+	// keeps that answer to itself. Until the answer has come or
+	// AbandonTimeout has passed, what answers the ended
 	// request is dropped from every request ([Client.StaleDropped]) and
 	// still reaches the Handler; a request whose answers could not be told
 	// apart from it (a general interrogation, a time synchronization, a
 	// list of recorded disturbances of the same function type, a
 	// disturbance data transfer) returns an error wrapping
-	// [iec103.ErrBusy] and [iec103.ErrPending] meanwhile. Requests the
-	// equipment answers with their RII or scan number are not held back.
-	// Zero means RequestTimeout.
+	// [iec103.ErrBusy] and [iec103.ErrPending] meanwhile. The link going
+	// down does not end the wait: the equipment may still answer once the
+	// link is initialized again, and so may it answer a request that was
+	// sent and failed because the link went down, which is held the same
+	// way. Requests the equipment answers with their RII or scan number
+	// are not held back. Zero means RequestTimeout.
 	//
 	// An answer that arrives later than RequestTimeout plus AbandonTimeout
 	// after its request was sent can be taken by a later request of the
@@ -155,8 +158,8 @@ type Config struct {
 	OnState func(s iec103.State, err error)
 	// OnEnded is told what became of each request that ended before its
 	// answer (see AbandonTimeout): the answer came late ([Ended].Late), or
-	// it did not come within AbandonTimeout or before the link went down,
-	// and the outcome is unknown ([Ended].Err). For a command (and a
+	// it did not come within AbandonTimeout, and the outcome is unknown
+	// ([Ended].Err). For a command (and a
 	// generic write) an unknown outcome means the equipment may or may
 	// not have executed it: read the state again (Interrogate, a generic
 	// read) before acting on it. OnEnded runs on the goroutine of the
@@ -186,9 +189,8 @@ type Ended struct {
 	// the outcome is known. Nil when it is not.
 	Late *iec103.ASDU
 	// Err says why the outcome is unknown, when Late is nil: an error
-	// wrapping [iec103.ErrAnswerOverdue] (no answer within
-	// Config.AbandonTimeout) or [iec103.ErrLinkDown] (the link went down
-	// first).
+	// wrapping [iec103.ErrAnswerOverdue]: no answer within
+	// Config.AbandonTimeout.
 	Err error
 }
 
@@ -505,12 +507,9 @@ func (c *Client) setState(s iec103.State, err error) {
 		if prev == iec103.StateUp {
 			close(c.downCh)
 		}
-		ended = c.releaseHeld(func(*waiter) bool { return true }, func(*waiter) error {
-			if err == nil {
-				return iec103.ErrLinkDown
-			}
-			return fmt.Errorf("%w: %w", iec103.ErrLinkDown, err)
-		})
+		if s == iec103.StateClosed {
+			ended = c.releaseHeld(func(*waiter) bool { return true }, func(*waiter) error { return iec103.ErrClosed })
+		}
 		select {
 		case c.kick <- struct{}{}:
 		default:
@@ -606,7 +605,7 @@ func (c *Client) stale(w *waiter, a *iec103.ASDU) (Ended, bool) {
 	if !w.ends(a) {
 		return Ended{}, false
 	}
-	delete(c.waiters, w)
+	c.release(w)
 	return Ended{Request: w.req, Late: a}, true
 }
 
@@ -631,11 +630,32 @@ func (c *Client) releaseHeld(sel func(*waiter) bool, why func(*waiter) error) []
 	var ended []Ended
 	for w := range c.waiters {
 		if w.held && sel(w) {
-			delete(c.waiters, w)
+			c.release(w)
 			ended = append(ended, Ended{Request: w.req, Err: why(w)})
 		}
 	}
 	return ended
+}
+
+// release unregisters w, a held request. c.mu is held.
+func (c *Client) release(w *waiter) {
+	delete(c.waiters, w)
+	close(w.gone)
+}
+
+// heldGone returns a channel that is closed once no ended request of key
+// is held any more. c.mu is not held.
+func (c *Client) heldGone(key string) <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for w := range c.waiters {
+		if w.held && w.key == key {
+			return w.gone
+		}
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
 }
 
 // expire releases the ended requests whose answer is overdue (see
@@ -771,9 +791,13 @@ func (c *Client) broadcast(r sendReq) error {
 	}
 }
 
-// errNotSent reports a request whose context ended before the link loop
-// took it: it was not sent.
-var errNotSent = errors.New("iec103: not sent")
+// notSent wraps the error of a request the link loop did not take (its
+// context ended first, or the link was down or went down): it was not
+// sent. Its message is that of the error.
+type notSent struct{ err error }
+
+func (e notSent) Error() string { return e.err.Error() }
+func (e notSent) Unwrap() error { return e.err }
 
 func (c *Client) send(ctx context.Context, raw []byte) error {
 	return c.submit(ctx, sendReq{data: raw})
@@ -783,15 +807,15 @@ func (c *Client) send(ctx context.Context, raw []byte) error {
 func (c *Client) submit(ctx context.Context, r sendReq) error {
 	down, err := c.up()
 	if err != nil {
-		return err
+		return notSent{err}
 	}
 	r.done = make(chan error, 1)
 	select {
 	case c.sends <- r:
 	case <-down:
-		return c.closed(iec103.ErrLinkDown)
+		return notSent{c.closed(iec103.ErrLinkDown)}
 	case <-ctx.Done():
-		return fmt.Errorf("%w: %w", errNotSent, ctx.Err())
+		return notSent{ctx.Err()}
 	case <-c.ctx.Done():
 		return iec103.ErrClosed
 	}
@@ -968,15 +992,39 @@ func (c *Client) afterInit() {
 
 func (c *Client) initApplication() {
 	if !c.cfg.NoInitTimeSync {
-		if _, err := c.ClockSync(c.ctx, time.Now()); err != nil {
+		if err := c.afterHeld(keyTimeSync, func() error {
+			_, err := c.ClockSync(c.ctx, time.Now())
+			return err
+		}); err != nil {
 			c.log.Warn("time synchronization after initialization failed", "error", err)
 		}
 	}
 	if !c.cfg.NoInitGI {
-		if _, err := c.Interrogate(c.ctx); err != nil {
+		if err := c.afterHeld(keyGI, func() error {
+			_, err := c.Interrogate(c.ctx)
+			return err
+		}); err != nil {
 			c.log.Warn("general interrogation after initialization failed", "error", err)
 		}
 	}
+}
+
+// afterHeld runs f, and once more when an ended request of key held it
+// back ([iec103.ErrPending]: from before the link went down, say) after
+// that request was released, unless the client closes first.
+func (c *Client) afterHeld(key string, f func() error) error {
+	err := f()
+	if !errors.Is(err, iec103.ErrPending) {
+		return err
+	}
+	select {
+	case <-c.heldGone(key):
+	case <-c.ctx.Done():
+	}
+	if c.ctx.Err() != nil {
+		return err
+	}
+	return f()
 }
 
 // waiter collects the ASDUs a request is waiting for.
@@ -1000,7 +1048,14 @@ type waiter struct {
 	// the waiter then takes that answer, until deadline.
 	held     bool
 	deadline time.Time
+	gone     chan struct{} // closed when a held request is released
 }
+
+// The keys of the requests initApplication sends (see watch).
+const (
+	keyGI       = "general interrogation"
+	keyTimeSync = "time synchronization"
+)
 
 // anyAnswer is the ends of a request that its first answer completes.
 func anyAnswer(*iec103.ASDU) bool { return true }
@@ -1045,31 +1100,26 @@ func (c *Client) watch(key string, match func(*iec103.ASDU) bool) (*waiter, erro
 
 // settle ends the watch of w after its request returned err, answered
 // telling whether it took the answer that completes it. A request that
-// ended before that answer, while the link stays up, is held: the answer
-// may still come, and is not to be taken for another request's. What
-// answers it is dropped and counted, up to the ASDU w.ends recognises,
-// the end of the link's up period or Config.AbandonTimeout, and OnEnded
-// is told which. A request that failed because the link went down or the
-// client closed is not held: no answer comes on this up period.
+// was sent and ended before that answer is held: the answer may still
+// come, also when the link went down and is initialized again, and is not
+// to be taken for another request's. What answers it is dropped and
+// counted, up to the ASDU w.ends recognises or Config.AbandonTimeout, and
+// OnEnded is told which. A request that was not sent, or that ended
+// because the client closed, is not held.
 func (c *Client) settle(w *waiter, answered bool, err error) {
-	if answered || err == nil || errors.Is(err, errNotSent) ||
-		errors.Is(err, iec103.ErrLinkDown) || errors.Is(err, iec103.ErrClosed) {
+	if answered || err == nil || errors.As(err, new(notSent)) || errors.Is(err, iec103.ErrClosed) {
 		c.unwatch(w)
 		return
 	}
 	c.mu.Lock()
-	if _, ok := c.waiters[w]; !ok {
-		c.mu.Unlock()
-		return
-	}
-	if c.state != iec103.StateUp || w.down != c.downCh {
-		// The up period it was sent in ended: its answer is gone.
+	if _, ok := c.waiters[w]; !ok || c.state == iec103.StateClosed {
+		// Close released it, or is about to: no answer is taken any more.
 		delete(c.waiters, w)
 		c.mu.Unlock()
-		c.report([]Ended{{Request: w.req, Err: iec103.ErrLinkDown}})
 		return
 	}
 	w.held = true
+	w.gone = make(chan struct{})
 	w.deadline = time.Now().Add(c.cfg.AbandonTimeout)
 	// What arrived for it and was not taken is its answer as well.
 	var ended []Ended
@@ -1180,7 +1230,7 @@ func (c *Client) Interrogate(ctx context.Context) (_ []*iec103.ASDU, err error) 
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
 	scn := c.next()
-	w, err := c.request(ctx, iec103.New(iec103.CauseGI, c.ca, iec103.FunGlobal, iec103.InfGIEnd, iec103.GIInit{SCN: scn}), "general interrogation", int(scn),
+	w, err := c.request(ctx, iec103.New(iec103.CauseGI, c.ca, iec103.FunGlobal, iec103.InfGIEnd, iec103.GIInit{SCN: scn}), keyGI, int(scn),
 		func(a *iec103.ASDU) bool {
 			return a.CommonAddr == c.ca && (a.Type == iec103.TypeGITermination || a.Cause == iec103.CauseGI && a.Type != iec103.TypeGenericData && a.Type != iec103.TypeGenericIdent)
 		}, func(a *iec103.ASDU) bool {
@@ -1251,7 +1301,7 @@ func (c *Client) ClockSync(ctx context.Context, t time.Time) (_ cp.Timestamp, er
 	defer cancel()
 	// The equipment answers with its own time: the answer cannot be told
 	// from that of an earlier synchronization, so there is one at a time.
-	w, err := c.watch("time synchronization", func(a *iec103.ASDU) bool {
+	w, err := c.watch(keyTimeSync, func(a *iec103.ASDU) bool {
 		return a.CommonAddr == c.ca && a.Type == iec103.TypeTimeSync && a.Cause == iec103.CauseTimeSync
 	})
 	if err != nil {

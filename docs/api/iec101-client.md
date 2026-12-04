@@ -278,8 +278,11 @@ type Config struct {
 	// that a later request does not take it; meanwhile a new request the
 	// answer could be taken for returns an error wrapping
 	// [telecontrol.ErrBusy] and [telecontrol.ErrPending]. The answer
-	// itself, the loss of the link and Close release it earlier. Zero or
-	// negative means RequestTimeout.
+	// itself and Close release it earlier; the loss of the link does not:
+	// the station may still answer once the link is initialized again, and
+	// so may it answer a request that was sent and failed because the link
+	// went down, which is held the same way. Zero or negative means
+	// RequestTimeout.
 	//
 	// When it passes the request is released and the link stays up: an
 	// answer that arrives later than RequestTimeout and AbandonTimeout
@@ -293,8 +296,8 @@ type Config struct {
 	// OnEnded, when set, is told of every request that returned without
 	// its answer (at its deadline, say), once it is released: its answer
 	// arrived late (the answer is also given to the Handler), or it did
-	// not and the outcome is unknown, released by AbandonTimeout, the loss
-	// of the link or Close ([telecontrol.Ended]). It matters for commands:
+	// not and the outcome is unknown, released by AbandonTimeout or Close
+	// ([telecontrol.Ended]). It matters for commands:
 	// after an unknown outcome, read the state of the process before
 	// acting on it.
 	//

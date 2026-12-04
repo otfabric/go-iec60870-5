@@ -13,7 +13,7 @@ Neither companion standard has a transaction identifier: answers are recognised 
 A confirmation is accepted only for the exchange it answers:
 
   - Two requests whose answers could not be told apart ([Conflicting](#func-conflicting): the same type identification and information object address, for the same station or for a station and the broadcast address) are not outstanding at the same time: the second returns ErrBusy.
-  - A request that ended without its answer (at its deadline, say) stays registered as an ended exchange until that answer arrives, the link is lost and the Requester's requests are failed ([Requester.FailAll](#func-requester-failall)), or [Requester.AbandonTimeout](#func-requester-abandontimeout) passes: an answer that arrives after its request ended is not taken by a later request. It goes to the application and is counted ([Requester.StaleDropped](#func-requester-staledropped)), and a new request it could answer returns an error wrapping both ErrBusy and ErrPending until the ended exchange is released. [Requester.OnEnded](#func-requester-onended) tells the application what became of every such request ([Ended](#type-ended)).
+  - A request that ended without its answer (at its deadline, or because the link was lost: [Requester.FailAll](#func-requester-failall)) stays registered as an ended exchange until that answer arrives or [Requester.AbandonTimeout](#func-requester-abandontimeout) passes, also when the link is up again in the meantime: an answer that arrives after its request ended is not taken by a later request. [Requester.ReleaseAll](#func-requester-releaseall) releases them when no answer can come any more. It goes to the application and is counted ([Requester.StaleDropped](#func-requester-staledropped)), and a new request it could answer returns an error wrapping both ErrBusy and ErrPending until the ended exchange is released. [Requester.OnEnded](#func-requester-onended) tells the application what became of every such request ([Ended](#type-ended)).
   - A mirror is taken for a request only if it carries, beyond the address of the object, what tells that command from another one for the same object ([Mirrored](#func-mirrored)).
 
 What [Mirrored](#func-mirrored) compares, by type identification:
@@ -137,8 +137,8 @@ type Ended struct {
 	// unknown.
 	Late *asdu.ASDU
 	// Err is why the request was released without its answer
-	// ([ErrAnswerOverdue], the error the link or connection ended with,
-	// or the station's close error); nil when Late is set.
+	// ([ErrAnswerOverdue], the error the connection ended with, or the
+	// client's close error); nil when Late is set.
 	Err error
 }
 ```
@@ -200,12 +200,13 @@ type Requester struct {
 	// OnEnded, when set, is told of every request that ended without its
 	// answer once it is released ([Ended]). It is called without locks
 	// held, on the goroutine that released the request: the caller of
-	// Dispatch or FailAll, or a goroutine of the abandon timeout. It must
+	// Dispatch or ReleaseAll, or a goroutine of the abandon timeout. It must
 	// not wait for the Requester: the companion standard clients queue the
 	// event for the application.
 	OnEnded func(Ended)
 
 	// exchanges in exchanges that are abandoned
+	// ReleaseAll was called: no request is held any more
 
 }
 ```
@@ -268,7 +269,7 @@ Dispatch hands a received ASDU to the requests it answers and reports whether on
 func (r *Requester) FailAll(err error)
 ```
 
-FailAll ends every outstanding request with err, for example when the link is lost, and releases the requests that ended without their answer: none is expected any more. [Requester.OnEnded](#func-requester-onended) is told of each of those, with err.
+FailAll ends every outstanding request with err, for example when the link is lost. The station may still answer a request that was sent once the link is up again: it stays registered as ended, as one that ended at its deadline does, and so do the requests that had already ended; their answers or [Requester.AbandonTimeout](#func-requester-abandontimeout) release them.
 
 #### func (Requester) Interrogate
 
@@ -303,6 +304,14 @@ func (r *Requester) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) 
 ```
 
 Read sends a read command (C\_RD\_NA\_1) for ioa and returns the ASDU the station answers with cause "request" for that address.
+
+#### func (Requester) ReleaseAll
+
+```go
+func (r *Requester) ReleaseAll(err error)
+```
+
+ReleaseAll ends every outstanding request with err and releases every request that ended without its answer, for when no answer can come any more (the client is closed): [Requester.OnEnded](#func-requester-onended) is told of each, with err. Requests that end afterwards are not held.
 
 #### func (Requester) ResetProcess
 

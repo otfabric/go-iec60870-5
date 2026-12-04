@@ -223,8 +223,7 @@ func TestRestOfEndedInterrogationStaysOut(t *testing.T) {
 }
 
 // What became of a command that ended before its acknowledgement is
-// reported: the late acknowledgement, no answer within AbandonTimeout, or
-// the link going down first.
+// reported: the late acknowledgement, or no answer within AbandonTimeout.
 func TestEndedCommandOutcome(t *testing.T) {
 	command := func(t *testing.T, c *Client, p *paced) uint8 {
 		t.Helper()
@@ -253,31 +252,6 @@ func TestEndedCommandOutcome(t *testing.T) {
 			t.Errorf("StaleTimeouts = %d, want 1", c.StaleTimeouts())
 		}
 	})
-	t.Run("link down", func(t *testing.T) {
-		a, b := serialline.Pair()
-		lc := link.Config{FT12: ft12.Params{AddrSize: 1}, Timeout: 50 * time.Millisecond, Retries: 1}
-		p := &paced{t: t, reqs: make(chan *iec103.ASDU, 64)}
-		sec, err := link.NewSecondary(b, lc, 3, p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ended := make(chan Ended, 4)
-		c, err := New(a, Config{Link: lc, LinkAddr: 3, NoInitGI: true, NoInitTimeSync: true, PollInterval: time.Millisecond,
-			OnEnded: func(e Ended) { ended <- e }})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = c.Close() })
-		if err := c.WaitUp(tctx(t)); err != nil {
-			t.Fatal(err)
-		}
-		command(t, c, p)
-		_ = sec.Close()
-		e := within(t, ended, "the link going down")
-		if e.Late != nil || !errors.Is(e.Err, iec103.ErrLinkDown) {
-			t.Fatalf("OnEnded = %+v, want ErrLinkDown", e)
-		}
-	})
 }
 
 // held registers a waiter of an ended request with key and id directly.
@@ -285,7 +259,7 @@ func held(c *Client, key string, id int) *waiter {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := &waiter{match: func(*iec103.ASDU) bool { return false }, ch: make(chan *iec103.ASDU, 1), down: c.downCh,
-		key: key, id: id, ends: anyAnswer, held: true, deadline: time.Now().Add(time.Hour),
+		key: key, id: id, ends: anyAnswer, held: true, deadline: time.Now().Add(time.Hour), gone: make(chan struct{}),
 		req: iec103.New(iec103.CauseGeneralCommand, 3, iec103.FunDistance, 16, iec103.GeneralCommand{DCO: iec103.DPIOn})}
 	c.waiters[w] = struct{}{}
 	return w
@@ -329,26 +303,189 @@ func TestHeldIDNotReused(t *testing.T) {
 	}
 }
 
-// A request whose link went down between sending and ending is not held:
-// its answer is gone, and its outcome is unknown.
-func TestEndedAfterTheLinkWentDown(t *testing.T) {
-	c, _, ended := startPaced(t, Config{})
-	w, err := c.watch("", func(*iec103.ASDU) bool { return false })
+// reinit is paced equipment on a line whose direction to the equipment
+// can be cut: the link goes down, and is initialized again once the line
+// is restored. The client has cfg and reports its link states on the
+// returned channel.
+type reinit struct {
+	c      *Client
+	p      *paced
+	line   *serialline.Line
+	ended  chan Ended
+	states chan iec103.State
+}
+
+func startReinit(t *testing.T, cfg Config) *reinit {
+	t.Helper()
+	line := serialline.New(1, serialline.Faults{Drop: 1}, serialline.Faults{})
+	line.Calm(true)
+	lc := link.Config{FT12: ft12.Params{AddrSize: 1}, Timeout: 50 * time.Millisecond, Retries: 1}
+	r := &reinit{p: &paced{t: t, reqs: make(chan *iec103.ASDU, 64)}, line: line,
+		ended: make(chan Ended, 16), states: make(chan iec103.State, 64)}
+	sec, err := link.NewSecondary(line.B, lc, 3, r.p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.req = iec103.New(iec103.CauseGeneralCommand, 3, iec103.FunDistance, 16, iec103.GeneralCommand{DCO: iec103.DPIOn})
-	w.down = make(chan struct{}) // an earlier up period's
-	c.settle(w, false, context.DeadlineExceeded)
-	if e := within(t, ended, "the outcome"); !errors.Is(e.Err, iec103.ErrLinkDown) {
-		t.Fatalf("OnEnded = %+v, want ErrLinkDown", e)
+	cfg.Link, cfg.LinkAddr, cfg.PollInterval, cfg.RetryInterval = lc, 3, time.Millisecond, 10*time.Millisecond
+	cfg.OnEnded = func(e Ended) { r.ended <- e }
+	cfg.OnState = func(s iec103.State, _ error) { r.states <- s }
+	if r.c, err = New(line.A, cfg); err != nil {
+		t.Fatal(err)
 	}
-	c.settle(w, false, context.DeadlineExceeded) // released already: nothing
+	t.Cleanup(func() { _ = r.c.Close(); _ = sec.Close() })
+	r.state(t, iec103.StateUp)
+	return r
+}
+
+// state waits for the link state s.
+func (r *reinit) state(t *testing.T, s iec103.State) {
+	t.Helper()
+	for within(t, r.states, "link state "+s.String()) != s {
+	}
+}
+
+// bounce takes the link down and initializes it again.
+func (r *reinit) bounce(t *testing.T) {
+	t.Helper()
+	r.line.Calm(false)
+	r.state(t, iec103.StateDown)
+	r.line.Calm(true)
+	r.state(t, iec103.StateUp)
+}
+
+// The equipment may still answer a request once the link went down and
+// was initialized again. A request that ended before its answer stays
+// held across that: its late answer is not taken for the next request of
+// its kind.
+func TestEndedHeldAcrossLinkReinit(t *testing.T) {
+	r := startReinit(t, Config{NoInitGI: true, NoInitTimeSync: true})
+	early := time.Date(2024, 3, 1, 10, 0, 0, 0, time.UTC)
+	later := early.Add(time.Hour)
+	if _, err := r.c.ClockSync(short(t), early); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first synchronization: %v, want DeadlineExceeded", err)
+	}
+	r.p.request("the first synchronization")
+	r.bounce(t)
+	type result struct {
+		at  cp.Timestamp
+		err error
+	}
+	res := make(chan result, 1)
+	go func() { at, err := r.c.ClockSync(tctx(t), later); res <- result{at, err} }()
+	select {
+	case got := <-res:
+		if !pending(got.err) {
+			t.Fatalf("synchronization after the link came up again: %v, want ErrBusy and ErrPending", got.err)
+		}
+	case <-r.p.reqs:
+		r.p.push(syncAnswer(early), syncAnswer(later))
+		got := within(t, res, "the second synchronization")
+		t.Fatalf("a second synchronization was sent while the first awaited its answer; it returned %v, %v", got.at.Time, got.err)
+	}
+	r.p.push(syncAnswer(early))
+	if e := within(t, r.ended, "the late answer"); e.Late == nil || !e.Late.Body.(iec103.TimeSync).Time.Equal(early) {
+		t.Fatalf("OnEnded = %+v, want the late answer", e)
+	}
+	go func() { at, err := r.c.ClockSync(tctx(t), later); res <- result{at, err} }()
+	r.p.request("the next synchronization")
+	r.p.push(syncAnswer(later))
+	if got := within(t, res, "the next synchronization"); got.err != nil || !got.at.Equal(later) {
+		t.Fatalf("next synchronization: %v, %v; want its own answer", got.at.Time, got.err)
+	}
+}
+
+// A request that was sent and failed because the link went down is held
+// as well: the rest of its answer may come once the link is up again.
+func TestFailedByLinkDownHeld(t *testing.T) {
+	r := startReinit(t, Config{NoInitGI: true, NoInitTimeSync: true})
+	type result struct {
+		as  []*iec103.ASDU
+		err error
+	}
+	res := make(chan result, 1)
+	gi := func() { as, err := r.c.Interrogate(tctx(t)); res <- result{as, err} }
+	go gi()
+	first := r.p.request("the first interrogation").Body.(iec103.GIInit).SCN
+	r.line.Calm(false)
+	r.state(t, iec103.StateDown)
+	if got := within(t, res, "the first interrogation"); !errors.Is(got.err, iec103.ErrLinkDown) {
+		t.Fatalf("first interrogation: %v, want ErrLinkDown", got.err)
+	}
+	r.line.Calm(true)
+	r.state(t, iec103.StateUp)
+	go gi()
+	select {
+	case got := <-res:
+		if !pending(got.err) {
+			t.Fatalf("interrogation after the link came up again: %v, want ErrBusy and ErrPending", got.err)
+		}
+	case q := <-r.p.reqs:
+		r.p.push(measurand(111), giEnd(first), measurand(222), giEnd(q.Body.(iec103.GIInit).SCN))
+		got := within(t, res, "the second interrogation")
+		t.Fatalf("a second interrogation was sent while the first awaited its termination; it returned %v, %v", values(got.as), got.err)
+	}
+	r.p.push(measurand(111), giEnd(first))
+	if e := within(t, r.ended, "the late termination"); e.Late == nil || e.Late.Type != iec103.TypeGITermination {
+		t.Fatalf("OnEnded = %+v, want the late termination", e)
+	}
+	go gi()
+	scn := r.p.request("the next interrogation").Body.(iec103.GIInit).SCN
+	r.p.push(measurand(222), giEnd(scn))
+	if got := within(t, res, "the next interrogation"); got.err != nil || fmt.Sprint(values(got.as)) != "[222]" {
+		t.Fatalf("next interrogation: %v, %v; want [222]", values(got.as), got.err)
+	}
+}
+
+// The general interrogation after the link is initialized again waits
+// for a held one to be released, and then runs.
+func TestInitInterrogationAfterHeld(t *testing.T) {
+	r := startReinit(t, Config{NoInitTimeSync: true})
+	r.p.push(giEnd(r.p.request("the interrogation after initialization").Body.(iec103.GIInit).SCN))
+	_, err := r.c.Interrogate(short(t))
+	for errors.Is(err, iec103.ErrBusy) { // until that one has returned
+		time.Sleep(time.Millisecond)
+		_, err = r.c.Interrogate(short(t))
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("interrogation: %v, want DeadlineExceeded", err)
+	}
+	first := r.p.request("the interrogation").Body.(iec103.GIInit).SCN
+	r.bounce(t)
+	select {
+	case q := <-r.p.reqs:
+		t.Fatalf("%v sent while an ended interrogation was held", q.Type)
+	case <-time.After(200 * time.Millisecond):
+	}
+	r.p.push(giEnd(first))
+	r.p.push(giEnd(r.p.request("the interrogation after the link came up again").Body.(iec103.GIInit).SCN))
+}
+
+// afterHeld runs its request again once the held one is released, and
+// not when the client closed.
+func TestAfterHeld(t *testing.T) {
+	c, _, _ := startPaced(t, Config{})
+	busy := fmt.Errorf("%w: %w", iec103.ErrBusy, iec103.ErrPending)
+	calls := 0
+	f := func() error {
+		calls++
+		if calls == 1 {
+			return busy
+		}
+		return nil
+	}
+	w := held(c, "k", -1)
+	done := make(chan error, 1)
+	go func() { done <- c.afterHeld("k", f) }()
 	c.mu.Lock()
-	n := len(c.waiters)
+	c.release(w)
 	c.mu.Unlock()
-	if n != 0 {
-		t.Errorf("%d waiters left", n)
+	if err := within(t, done, "afterHeld"); err != nil || calls != 2 {
+		t.Fatalf("afterHeld = %v after %d calls, want nil after 2", err, calls)
+	}
+	_ = c.Close()
+	calls = 0
+	if err := c.afterHeld("k", f); err != busy || calls != 1 {
+		t.Fatalf("afterHeld after Close = %v after %d calls, want the first error after 1", err, calls)
 	}
 }
 

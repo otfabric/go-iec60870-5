@@ -19,12 +19,13 @@
 //     the same type identification and information object address, for
 //     the same station or for a station and the broadcast address) are
 //     not outstanding at the same time: the second returns [ErrBusy].
-//   - A request that ended without its answer (at its deadline, say)
-//     stays registered as an ended exchange until that answer arrives, the
-//     link is lost and the Requester's requests are failed
-//     ([Requester.FailAll]), or [Requester.AbandonTimeout] passes: an
-//     answer that arrives after its request ended is not taken by a later
-//     request. It goes to the application and is counted
+//   - A request that ended without its answer (at its deadline, or
+//     because the link was lost: [Requester.FailAll]) stays registered as
+//     an ended exchange until that answer arrives or
+//     [Requester.AbandonTimeout] passes, also when the link is up again in
+//     the meantime: an answer that arrives after its request ended is not
+//     taken by a later request. [Requester.ReleaseAll] releases them when
+//     no answer can come any more. It goes to the application and is counted
 //     ([Requester.StaleDropped]), and a new request it could answer
 //     returns an error wrapping both [ErrBusy] and [ErrPending] until the
 //     ended exchange is released. [Requester.OnEnded] tells the
@@ -122,8 +123,8 @@ type Ended struct {
 	// unknown.
 	Late *asdu.ASDU
 	// Err is why the request was released without its answer
-	// ([ErrAnswerOverdue], the error the link or connection ended with,
-	// or the station's close error); nil when Late is set.
+	// ([ErrAnswerOverdue], the error the connection ended with, or the
+	// client's close error); nil when Late is set.
 	Err error
 }
 
@@ -304,11 +305,12 @@ type exchange struct {
 	// Requester's lock held, in arrival order.
 	done  func(a *asdu.ASDU) bool
 	ended bool
-	// failed is set when FailAll ended the exchange: no answer follows.
+	// failed is set when FailAll ended the exchange; its answer may still
+	// come, and is taken from everyone else as an abandoned exchange's.
 	failed bool
 	// abandoned is set when the request ended without its answer: the
 	// exchange stays registered, taking its own answers from everyone
-	// else, until the answer that ends it arrives, FailAll, or timer.
+	// else, until the answer that ends it arrives, ReleaseAll, or timer.
 	abandoned bool
 	timer     *time.Timer
 	// limit, when positive, bounds the ASDUs queued for the request: an
@@ -404,14 +406,15 @@ type Requester struct {
 	// OnEnded, when set, is told of every request that ended without its
 	// answer once it is released ([Ended]). It is called without locks
 	// held, on the goroutine that released the request: the caller of
-	// Dispatch or FailAll, or a goroutine of the abandon timeout. It must
+	// Dispatch or ReleaseAll, or a goroutine of the abandon timeout. It must
 	// not wait for the Requester: the companion standard clients queue the
 	// event for the application.
 	OnEnded func(Ended)
 
 	mu        sync.Mutex
 	exchanges []*exchange
-	abandoned int // exchanges in exchanges that are abandoned
+	abandoned int  // exchanges in exchanges that are abandoned
+	released  bool // ReleaseAll was called: no request is held any more
 	testSeq   uint16
 
 	staleDropped  atomic.Uint64
@@ -449,9 +452,15 @@ func (r *Requester) abandonTimeout() time.Duration {
 func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool) {
 	r.mu.Lock()
 	for _, x := range r.exchanges {
-		if x.abandoned && (Mirrored(r.Params, x.req, a) || (x.match != nil && x.match(a))) {
+		if (x.abandoned || x.failed) && !x.ended && (Mirrored(r.Params, x.req, a) || (x.match != nil && x.match(a))) {
 			r.staleDropped.Add(1)
-			released := x.done(a) && r.remove(x)
+			released := x.done(a)
+			if released && x.abandoned {
+				r.remove(x)
+			}
+			// A failed exchange whose request has not returned yet: end
+			// unregisters it.
+			x.ended = released
 			r.mu.Unlock()
 			if released {
 				r.ended(Ended{Request: x.req, Late: a})
@@ -477,11 +486,28 @@ func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool) {
 }
 
 // FailAll ends every outstanding request with err, for example when the
-// link is lost, and releases the requests that ended without their
-// answer: none is expected any more. [Requester.OnEnded] is told of each
-// of those, with err.
+// link is lost. The station may still answer a request that was sent once
+// the link is up again: it stays registered as ended, as one that ended
+// at its deadline does, and so do the requests that had already ended;
+// their answers or [Requester.AbandonTimeout] release them.
 func (r *Requester) FailAll(err error) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, x := range r.exchanges {
+		if !x.abandoned {
+			x.failed = true
+			x.fail(err)
+		}
+	}
+}
+
+// ReleaseAll ends every outstanding request with err and releases every
+// request that ended without its answer, for when no answer can come any
+// more (the client is closed): [Requester.OnEnded] is told of each, with
+// err. Requests that end afterwards are not held.
+func (r *Requester) ReleaseAll(err error) {
+	r.mu.Lock()
+	r.released = true
 	var released []*exchange
 	for _, x := range append([]*exchange(nil), r.exchanges...) {
 		if x.abandoned {
@@ -489,7 +515,6 @@ func (r *Requester) FailAll(err error) {
 			released = append(released, x)
 			continue
 		}
-		x.failed = true
 		x.fail(err)
 	}
 	r.mu.Unlock()
@@ -555,13 +580,12 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 func confirming(a *asdu.ASDU) bool { return a.Cause != asdu.CauseActivationTerm }
 
 // end unregisters the exchange of a request that returned. One that ended
-// without its answer, and not because FailAll ended it, stays registered
-// as abandoned until that answer, FailAll or the abandon timeout releases
-// it.
+// without its answer (FailAll included) stays registered as abandoned
+// until that answer, ReleaseAll or the abandon timeout releases it.
 func (r *Requester) end(x *exchange) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if x.ended || x.failed {
+	if x.ended || r.released {
 		r.remove(x)
 		return
 	}

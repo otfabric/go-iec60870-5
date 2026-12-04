@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -27,6 +28,13 @@ func (st *held) HandleASDU(_ *server.Server, a *asdu.ASDU) { st.reqs <- a }
 // passes on what it receives. mods change the client's configuration.
 func startHeld(t *testing.T, mode iec101.Mode, mods ...func(*client.Config)) (*client.Client, *server.Server, *held, chan *asdu.ASDU) {
 	t.Helper()
+	return startHeldOn(t, mode, func(rw io.ReadWriteCloser) io.ReadWriteCloser { return rw }, mods...)
+}
+
+// startHeldOn is startHeld with the client's end of the line wrapped.
+func startHeldOn(t *testing.T, mode iec101.Mode, wrap func(io.ReadWriteCloser) io.ReadWriteCloser,
+	mods ...func(*client.Config)) (*client.Client, *server.Server, *held, chan *asdu.ASDU) {
+	t.Helper()
 	a, b := net.Pipe()
 	p := params(mode)
 	st := &held{reqs: make(chan *asdu.ASDU, 16)}
@@ -42,7 +50,7 @@ func startHeld(t *testing.T, mode iec101.Mode, mods ...func(*client.Config)) (*c
 	for _, mod := range mods {
 		mod(&cfg)
 	}
-	c, err := client.New(a, cfg)
+	c, err := client.New(wrap(a), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,4 +345,66 @@ func expired() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	return ctx
+}
+
+// The station may still confirm a command once the link went down and was
+// initialized again. A set point that ended before its confirmation stays
+// held across that: its late confirmation completes no later set point to
+// the same object, which a station that refuses it answers with its
+// refusal.
+func TestEndedHeldAcrossLinkReinit(t *testing.T) {
+	for _, mode := range []iec101.Mode{iec101.ModeUnbalanced, iec101.ModeBalanced} {
+		t.Run(mode.String(), func(t *testing.T) {
+			var line *flaky
+			c, s, st, got := startHeldOn(t, mode, func(rw io.ReadWriteCloser) io.ReadWriteCloser {
+				line = &flaky{ReadWriteCloser: rw}
+				return line
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			err := c.Command(ctx, ca, asdu.SetpointScaled{IOA: 600, Value: 18})
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("set point 18: %v", err)
+			}
+			first := heldRequest(t, st)
+
+			line.off.Store(true)
+			_ = c.TestCommand(context.Background(), ca) // into the cut line: the link goes down
+			deadline := time.Now().Add(5 * time.Second)
+			for c.State() == iec101.StateUp {
+				if time.Now().After(deadline) {
+					t.Fatal("link loss not detected")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			line.off.Store(false)
+			wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer wcancel()
+			if err := c.WaitUp(wctx); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- c.Command(context.Background(), ca, asdu.SetpointScaled{IOA: 600, Value: 28}) }()
+			select {
+			case err := <-done:
+				if !pending(err) {
+					t.Fatalf("set point 28 after the link came up again: %v, want ErrBusy and ErrPending", err)
+				}
+			case second := <-st.reqs:
+				_ = s.Confirm(first)
+				_ = s.Negative(second)
+				t.Fatalf("set point 28 was sent while 18 awaited its confirmation; it returned %v, and the station refused it", <-done)
+			}
+			_ = s.Confirm(first)
+			awaitHandler(t, got, asdu.C_SE_NB_1, asdu.CauseActivationCon)
+
+			go func() { done <- c.Command(context.Background(), ca, asdu.SetpointScaled{IOA: 600, Value: 28}) }()
+			_ = s.Negative(heldRequest(t, st))
+			var neg *telecontrol.NegativeError
+			if err := <-done; !errors.As(err, &neg) {
+				t.Errorf("set point 28: %v, want the station's refusal", err)
+			}
+		})
+	}
 }

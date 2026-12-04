@@ -119,10 +119,11 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   information object address, cause of transmission and, for commands,
   the command state and the select/execute bit (`telecontrol.Mirrored`
   lists what is compared per type and why). A request that ends before
-  its answer (at its deadline, say) stays registered until that answer
-  came, the link went down or `Config.AbandonTimeout` (default: the
-  request timeout) passed: a confirmation is accepted only for the
-  request it answers. The late answer reaches the Handler and
+  its answer (at its deadline, say, or because the link went down after
+  it was sent) stays registered until that answer came, `Close`, or
+  `Config.AbandonTimeout` (default: the request timeout) passed, also
+  when the link is initialized again in the meantime: a confirmation is
+  accepted only for the request it answers. The late answer reaches the Handler and
   `Config.OnEnded`; an identical request meanwhile returns an error
   wrapping `telecontrol.ErrBusy` and `telecontrol.ErrPending`. An answer
   that arrives later than the request timeout plus `AbandonTimeout` can
@@ -232,8 +233,10 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   recorded disturbances and of a disturbance transfer carry nothing that
   tells which request they answer, nor do the measurands that answer a
   general interrogation. A client request of such a kind that ends before
-  its answer holds its kind until that answer came, the link went down
-  or `client.Config.AbandonTimeout` (default: `RequestTimeout`) passed;
+  its answer (at its deadline, or because the link went down after it
+  was sent) holds its kind until that answer came, `Close`, or
+  `client.Config.AbandonTimeout` (default: `RequestTimeout`) passed, also
+  when the link is initialized again in the meantime;
   an answer that arrives later than `RequestTimeout` plus
   `AbandonTimeout` can be taken by a later request of the same kind. Set
   `AbandonTimeout` above the equipment's longest answer time.

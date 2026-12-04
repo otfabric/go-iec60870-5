@@ -146,8 +146,10 @@ func TestEndedInterrogationTakesTheRestOfItsAnswer(t *testing.T) {
 	}
 }
 
-// FailAll releases the requests that ended without their answer; so does
-// the abandon timeout, which counts them.
+// FailAll (the link was lost) releases no request that ended without its
+// answer, and holds the requests it fails: the station may answer them
+// once the link is up again. Their answers, the abandon timeout (counted)
+// and ReleaseAll release them.
 func TestEndedRequestRelease(t *testing.T) {
 	r, sent := held()
 	if err := r.ClockSync(expired(), 1, time.Now()); !errors.Is(err, context.Canceled) {
@@ -156,24 +158,44 @@ func TestEndedRequestRelease(t *testing.T) {
 	<-sent
 	lost := errors.New("link lost")
 	r.FailAll(lost)
-	if waiting(r) != 0 || r.StaleTimeouts() != 0 {
-		t.Errorf("FailAll: %d waiting, StaleTimeouts %d", waiting(r), r.StaleTimeouts())
+	if waiting(r) != 1 {
+		t.Errorf("FailAll released an ended request: %d waiting", waiting(r))
 	}
-	// The exchange FailAll ended is not kept after its request returns.
+	// A request FailAll ended is held once it returns.
 	done := make(chan error, 1)
 	go func() { done <- r.ResetProcess(context.Background(), 1, asdu.ResetProcessGeneral) }()
-	<-sent
+	reset := <-sent
 	r.FailAll(lost)
 	if err := <-done; !errors.Is(err, lost) {
 		t.Errorf("request at FailAll: %v", err)
 	}
+	if waiting(r) != 2 {
+		t.Errorf("request FailAll ended: %d waiting, want 2", waiting(r))
+	}
+	wantPending(t, "the request FailAll ended, again", r.ResetProcess(context.Background(), 1, asdu.ResetProcessGeneral))
+	// Its answer, after the link came up again, releases it and is taken
+	// by no other request.
+	if r.Dispatch(reset.Reply(asdu.CauseActivationCon, false)) || waiting(r) != 1 {
+		t.Errorf("late answer of the request FailAll ended: %d waiting", waiting(r))
+	}
+
+	// ReleaseAll releases what is held; nothing is held after it.
+	r.ReleaseAll(lost)
+	if waiting(r) != 0 {
+		t.Errorf("ReleaseAll: %d waiting", waiting(r))
+	}
+	if err := r.ClockSync(expired(), 1, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	<-sent
 	r.mu.Lock()
 	n := len(r.exchanges)
 	r.mu.Unlock()
 	if n != 0 {
-		t.Errorf("%d exchanges kept after FailAll", n)
+		t.Errorf("%d exchanges kept after ReleaseAll", n)
 	}
 
+	r, sent = held()
 	r.AbandonTimeout = 20 * time.Millisecond
 	if err := r.ClockSync(expired(), 1, time.Now()); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
@@ -186,12 +208,43 @@ func TestEndedRequestRelease(t *testing.T) {
 	if waiting(r) != 0 || r.StaleTimeouts() != 1 {
 		t.Errorf("timeout: %d waiting, StaleTimeouts %d", waiting(r), r.StaleTimeouts())
 	}
-	// Released by FailAll first, its timer does nothing.
+	// Released first, its timer does nothing.
 	r.mu.Lock()
 	gone := r.remove(&exchange{})
 	r.mu.Unlock()
 	if gone {
 		t.Error("remove of an exchange that is not registered")
+	}
+}
+
+// An answer that arrives after FailAll ended a request, before that
+// request returned, is taken by no request either: the end of its answer
+// releases it at once, the rest of it holds it.
+func TestAnswerBeforeFailedRequestReturned(t *testing.T) {
+	r, sent := held()
+	events := make(chan Ended, 4)
+	r.OnEnded = func(e Ended) { events <- e }
+	gi := asdu.New(asdu.CauseActivation, 1, asdu.Interrogation{Qualifier: asdu.QOIStation})
+	x, err := r.begin(context.Background(), gi, func(a *asdu.ASDU) bool { return a.Cause == asdu.CauseInterrogatedStation },
+		func(a *asdu.ASDU) bool { return a.Cause == asdu.CauseActivationTerm })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-sent
+	r.FailAll(errors.New("link lost"))
+	if r.Dispatch(asdu.New(asdu.CauseInterrogatedStation, 1, asdu.SinglePoint{IOA: 7})) {
+		t.Error("data consumed")
+	}
+	term := gi.Reply(asdu.CauseActivationTerm, false)
+	if r.Dispatch(term) {
+		t.Error("termination consumed")
+	}
+	if e := <-events; e.Late != term {
+		t.Errorf("OnEnded = %+v, want the termination", e)
+	}
+	r.end(x)
+	if r.StaleDropped() != 2 || waiting(r) != 0 || len(r.exchanges) != 0 {
+		t.Errorf("StaleDropped %d, %d waiting, %d exchanges", r.StaleDropped(), waiting(r), len(r.exchanges))
 	}
 }
 
@@ -363,7 +416,8 @@ func TestLateConfirmationAfterRelease(t *testing.T) {
 
 // OnEnded is told of every request that ended without its answer, once,
 // when it is released: by its late answer, by the abandon timeout or by
-// FailAll. It is not told of a request answered in time.
+// ReleaseAll; not by FailAll. It is not told of a request answered in
+// time.
 func TestOnEnded(t *testing.T) {
 	r, sent := held()
 	events := make(chan Ended, 8)
@@ -394,11 +448,7 @@ func TestOnEnded(t *testing.T) {
 		t.Fatal("interrogation with an ended context succeeded")
 	}
 	gi := <-sent
-	lost := errors.New("link lost")
-	r.FailAll(lost)
-	if e := next(); e.Request != gi || e.Late != nil || !errors.Is(e.Err, lost) {
-		t.Errorf("FailAll: %+v", e)
-	}
+	r.FailAll(errors.New("link lost"))
 	// Released by the abandon timeout.
 	r.AbandonTimeout = 10 * time.Millisecond
 	if _, err := r.Read(expired(), 1, 9); err == nil {
@@ -420,5 +470,11 @@ func TestOnEnded(t *testing.T) {
 	case e := <-events:
 		t.Errorf("OnEnded told of %+v", e)
 	default:
+	}
+	// Released by ReleaseAll.
+	closed := errors.New("closed")
+	r.ReleaseAll(closed)
+	if e := next(); e.Request != gi || e.Late != nil || !errors.Is(e.Err, closed) {
+		t.Errorf("ReleaseAll: %+v", e)
 	}
 }

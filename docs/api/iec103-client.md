@@ -353,16 +353,19 @@ type Config struct {
 	RequestTimeout time.Duration
 	// AbandonTimeout bounds how long a request that ended before its
 	// answer (its context ended, or it collected more than MaxResult)
-	// keeps that answer to itself. Until the answer has come, the link has
-	// gone down or AbandonTimeout has passed, what answers the ended
+	// keeps that answer to itself. Until the answer has come or
+	// AbandonTimeout has passed, what answers the ended
 	// request is dropped from every request ([Client.StaleDropped]) and
 	// still reaches the Handler; a request whose answers could not be told
 	// apart from it (a general interrogation, a time synchronization, a
 	// list of recorded disturbances of the same function type, a
 	// disturbance data transfer) returns an error wrapping
-	// [iec103.ErrBusy] and [iec103.ErrPending] meanwhile. Requests the
-	// equipment answers with their RII or scan number are not held back.
-	// Zero means RequestTimeout.
+	// [iec103.ErrBusy] and [iec103.ErrPending] meanwhile. The link going
+	// down does not end the wait: the equipment may still answer once the
+	// link is initialized again, and so may it answer a request that was
+	// sent and failed because the link went down, which is held the same
+	// way. Requests the equipment answers with their RII or scan number
+	// are not held back. Zero means RequestTimeout.
 	//
 	// An answer that arrives later than RequestTimeout plus AbandonTimeout
 	// after its request was sent can be taken by a later request of the
@@ -420,8 +423,8 @@ type Config struct {
 	OnState func(s iec103.State, err error)
 	// OnEnded is told what became of each request that ended before its
 	// answer (see AbandonTimeout): the answer came late ([Ended].Late), or
-	// it did not come within AbandonTimeout or before the link went down,
-	// and the outcome is unknown ([Ended].Err). For a command (and a
+	// it did not come within AbandonTimeout, and the outcome is unknown
+	// ([Ended].Err). For a command (and a
 	// generic write) an unknown outcome means the equipment may or may
 	// not have executed it: read the state again (Interrogate, a generic
 	// read) before acting on it. OnEnded runs on the goroutine of the
@@ -449,9 +452,8 @@ type Ended struct {
 	// the outcome is known. Nil when it is not.
 	Late *iec103.ASDU
 	// Err says why the outcome is unknown, when Late is nil: an error
-	// wrapping [iec103.ErrAnswerOverdue] (no answer within
-	// Config.AbandonTimeout) or [iec103.ErrLinkDown] (the link went down
-	// first).
+	// wrapping [iec103.ErrAnswerOverdue]: no answer within
+	// Config.AbandonTimeout.
 	Err error
 }
 ```

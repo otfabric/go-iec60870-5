@@ -84,8 +84,11 @@ type Config struct {
 	// that a later request does not take it; meanwhile a new request the
 	// answer could be taken for returns an error wrapping
 	// [telecontrol.ErrBusy] and [telecontrol.ErrPending]. The answer
-	// itself, the loss of the link and Close release it earlier. Zero or
-	// negative means RequestTimeout.
+	// itself and Close release it earlier; the loss of the link does not:
+	// the station may still answer once the link is initialized again, and
+	// so may it answer a request that was sent and failed because the link
+	// went down, which is held the same way. Zero or negative means
+	// RequestTimeout.
 	//
 	// When it passes the request is released and the link stays up: an
 	// answer that arrives later than RequestTimeout and AbandonTimeout
@@ -99,8 +102,8 @@ type Config struct {
 	// OnEnded, when set, is told of every request that returned without
 	// its answer (at its deadline, say), once it is released: its answer
 	// arrived late (the answer is also given to the Handler), or it did
-	// not and the outcome is unknown, released by AbandonTimeout, the loss
-	// of the link or Close ([telecontrol.Ended]). It matters for commands:
+	// not and the outcome is unknown, released by AbandonTimeout or Close
+	// ([telecontrol.Ended]). It matters for commands:
 	// after an unknown outcome, read the state of the process before
 	// acting on it.
 	//
@@ -380,7 +383,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 // will come.
 func (c *Client) stopParts() error {
 	c.cancel()
-	c.req.FailAll(iec101.ErrClosed)
+	c.req.ReleaseAll(iec101.ErrClosed)
 	if c.bal != nil {
 		return c.bal.Shutdown()
 	}
@@ -390,7 +393,7 @@ func (c *Client) stopParts() error {
 // finish completes the close on the client's goroutine that ends last:
 // OnEnded is told of what the close released, then OnState of the close.
 func (c *Client) finish() {
-	c.req.FailAll(iec101.ErrClosed)
+	c.req.ReleaseAll(iec101.ErrClosed)
 	c.tellEnded()
 	c.setState(iec101.StateClosed, nil)
 }
@@ -448,6 +451,20 @@ func (c *Client) stop(err error) {
 func (c *Client) inHandler(what string) error {
 	if c.own() {
 		return fmt.Errorf("%w: %s", iec101.ErrInHandler, what)
+	}
+	return nil
+}
+
+// usable returns the error of a request that cannot be made now: one
+// made on one of the client's own goroutines ([iec101.ErrInHandler]), or
+// one made while the link is down ([iec101.ErrLinkDown]), also when an
+// ended request it conflicts with is still held.
+func (c *Client) usable(what string) error {
+	if err := c.inHandler(what); err != nil {
+		return err
+	}
+	if c.State() == iec101.StateDown {
+		return iec101.ErrLinkDown
 	}
 	return nil
 }
@@ -853,7 +870,7 @@ func (u balancedUser) Busy() bool { return len(u.c.handled) > cap(u.c.handled)/2
 // [telecontrol.ErrResultLimit]. Called from the Handler or OnState it
 // returns [iec101.ErrInHandler].
 func (c *Client) Interrogate(ctx context.Context, ca asdu.CommonAddr, qoi asdu.QOI) ([]*asdu.ASDU, error) {
-	if err := c.inHandler("interrogation"); err != nil {
+	if err := c.usable("interrogation"); err != nil {
 		return nil, err
 	}
 	return c.req.Interrogate(ctx, ca, qoi)
@@ -862,7 +879,7 @@ func (c *Client) Interrogate(ctx context.Context, ca asdu.CommonAddr, qoi asdu.Q
 // CounterInterrogate runs a counter interrogation (C_CI_NA_1), bounded by
 // Config.MaxResult as Interrogate is.
 func (c *Client) CounterInterrogate(ctx context.Context, ca asdu.CommonAddr, request, freeze uint8) ([]*asdu.ASDU, error) {
-	if err := c.inHandler("counter interrogation"); err != nil {
+	if err := c.usable("counter interrogation"); err != nil {
 		return nil, err
 	}
 	return c.req.CounterInterrogate(ctx, ca, request, freeze)
@@ -870,7 +887,7 @@ func (c *Client) CounterInterrogate(ctx context.Context, ca asdu.CommonAddr, req
 
 // Read reads one information object (C_RD_NA_1).
 func (c *Client) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) (*asdu.ASDU, error) {
-	if err := c.inHandler("read"); err != nil {
+	if err := c.usable("read"); err != nil {
 		return nil, err
 	}
 	return c.req.Read(ctx, ca, ioa)
@@ -881,7 +898,7 @@ func (c *Client) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) (*a
 // or activates parameters (P_AC_NA_1), and waits for the activation
 // confirmation. A refusal is a [*telecontrol.NegativeError].
 func (c *Client) Parameter(ctx context.Context, ca asdu.CommonAddr, obj asdu.InformationObject) error {
-	if err := c.inHandler("parameter"); err != nil {
+	if err := c.usable("parameter"); err != nil {
 		return err
 	}
 	return c.req.Parameter(ctx, ca, obj)
@@ -891,7 +908,7 @@ func (c *Client) Parameter(ctx context.Context, ca asdu.CommonAddr, obj asdu.Inf
 // confirmation. For select-before-operate call it twice, first with the
 // object's Select set. A refusal is a [*telecontrol.NegativeError].
 func (c *Client) Command(ctx context.Context, ca asdu.CommonAddr, obj asdu.InformationObject) error {
-	if err := c.inHandler("command"); err != nil {
+	if err := c.usable("command"); err != nil {
 		return err
 	}
 	return c.req.Command(ctx, ca, obj, false)
@@ -899,7 +916,7 @@ func (c *Client) Command(ctx context.Context, ca asdu.CommonAddr, obj asdu.Infor
 
 // Deactivate cancels a selected command (cause deactivation).
 func (c *Client) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.InformationObject) error {
-	if err := c.inHandler("deactivation"); err != nil {
+	if err := c.usable("deactivation"); err != nil {
 		return err
 	}
 	return c.req.Command(ctx, ca, obj, true)
@@ -907,7 +924,7 @@ func (c *Client) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.In
 
 // ClockSync synchronizes the station's clock (C_CS_NA_1).
 func (c *Client) ClockSync(ctx context.Context, ca asdu.CommonAddr, t time.Time) error {
-	if err := c.inHandler("clock synchronization"); err != nil {
+	if err := c.usable("clock synchronization"); err != nil {
 		return err
 	}
 	return c.req.ClockSync(ctx, ca, t)
@@ -915,7 +932,7 @@ func (c *Client) ClockSync(ctx context.Context, ca asdu.CommonAddr, t time.Time)
 
 // TestCommand sends C_TS_NA_1 with the fixed test bit pattern.
 func (c *Client) TestCommand(ctx context.Context, ca asdu.CommonAddr) error {
-	if err := c.inHandler("test command"); err != nil {
+	if err := c.usable("test command"); err != nil {
 		return err
 	}
 	return c.req.TestCommand(ctx, ca, false)
@@ -923,7 +940,7 @@ func (c *Client) TestCommand(ctx context.Context, ca asdu.CommonAddr) error {
 
 // ResetProcess sends a reset process command (C_RP_NA_1).
 func (c *Client) ResetProcess(ctx context.Context, ca asdu.CommonAddr, qualifier uint8) error {
-	if err := c.inHandler("reset process"); err != nil {
+	if err := c.usable("reset process"); err != nil {
 		return err
 	}
 	return c.req.ResetProcess(ctx, ca, qualifier)
@@ -940,7 +957,7 @@ func (c *Client) SetDelay(ctx context.Context, ca asdu.CommonAddr, d time.Durati
 // procedure (C_CD_NA_1, cause activation). See
 // [telecontrol.Requester.MeasureDelay].
 func (c *Client) MeasureDelay(ctx context.Context, ca asdu.CommonAddr) (time.Duration, error) {
-	if err := c.inHandler("delay acquisition"); err != nil {
+	if err := c.usable("delay acquisition"); err != nil {
 		return 0, err
 	}
 	return c.req.MeasureDelay(ctx, ca)
