@@ -220,6 +220,8 @@ Further:
 - docs/iec104/ARCHITECTURE.md (request matching), TESTING.md (L7),
   ERRORS.md and docs/api.
 
+---
+
 ## v0.19.0
 
 **Date:** 2026-12-04
