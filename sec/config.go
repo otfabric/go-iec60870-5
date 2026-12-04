@@ -107,6 +107,19 @@ type Config struct {
 	Logger iec60870.Logger
 
 	// Rand is the source of random data and keys; nil uses crypto/rand.
+	//
+	// A configured Rand is application code: the Endpoint reads it on a
+	// goroutine of its own, never while it holds its lock, one read at a
+	// time, into a small pool that the key management takes from. A call
+	// waits for a read at most Settings.RandTimeout; a read that returns
+	// later is discarded and counted (Status.RandomDiscarded,
+	// Status.RandomAbandoned). A read that fails, panics or ends its
+	// goroutine is reported (event RANDOM_SOURCE_ERR) and changes nothing
+	// else. Without random data the dependent operation fails closed: the
+	// message that needs it is discarded with [ErrRandomSource] and the
+	// remote station repeats it, or the procedure that needs it fails and
+	// is tried again later. The Endpoint never uses crypto/rand in place
+	// of a configured Rand.
 	Rand io.Reader
 }
 
@@ -134,6 +147,15 @@ type Settings struct {
 	// peer (Table 9, notes 2 and 3).
 	KeyLifetime time.Duration
 	KeyUses     uint32
+
+	// SaveTimeout is how long the call that changed the keys waits for
+	// KeyStore.Save (see [KeyStore]). Default [DefaultSaveTimeout].
+	SaveTimeout time.Duration
+
+	// RandTimeout bounds how long a call waits for a read of a configured
+	// Config.Rand; a read that returns later is discarded (see
+	// [Config].Rand). Default [DefaultRandTimeout].
+	RandTimeout time.Duration
 }
 
 // Defaults of [Settings] at a controlling station; a controlled station
@@ -166,6 +188,12 @@ func (s Settings) withDefaults(r Role) Settings {
 	if s.KeyUses == 0 {
 		s.KeyUses = uint32(f) * DefaultKeyUses
 	}
+	if s.SaveTimeout == 0 {
+		s.SaveTimeout = DefaultSaveTimeout
+	}
+	if s.RandTimeout == 0 {
+		s.RandTimeout = DefaultRandTimeout
+	}
 	return s
 }
 
@@ -179,6 +207,10 @@ func (s Settings) validate() error {
 		return fmt.Errorf("%w: max reply timeouts %d, want 1 to 255", ErrConfig, s.MaxReplyTimeouts)
 	case s.KeyLifetime < 0 || s.KeyLifetime > 14*24*time.Hour:
 		return fmt.Errorf("%w: key lifetime %v, want at most two weeks", ErrConfig, s.KeyLifetime)
+	case s.SaveTimeout < 0 || s.SaveTimeout > time.Hour:
+		return fmt.Errorf("%w: save timeout %v, want at most 1 h", ErrConfig, s.SaveTimeout)
+	case s.RandTimeout < 0 || s.RandTimeout > time.Hour:
+		return fmt.Errorf("%w: random source timeout %v, want at most 1 h", ErrConfig, s.RandTimeout)
 	case s.KeyUses > 1<<31-1:
 		return fmt.Errorf("%w: key uses %d, want at most 2^31-1", ErrConfig, s.KeyUses)
 	}

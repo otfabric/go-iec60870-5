@@ -45,6 +45,26 @@ const (
 Defaults of [Settings](#type-settings) at a controlling station; a controlled station doubles the key usage limits.
 
 ```go
+const (
+	// DefaultRandTimeout is the default of [Settings.RandTimeout].
+	DefaultRandTimeout = time.Second
+
+	// randPool is how much random data a fill reads.
+
+	// randLow is the most one call takes from the pool (64 octets of
+	// session keys and a 32-octet challenge, with room): below it the
+	// pool is refilled.
+
+)
+```
+
+```go
+const DefaultSaveTimeout = time.Second
+```
+
+DefaultSaveTimeout is the default of [Settings.SaveTimeout](#func-settings-savetimeout).
+
+```go
 const StatMax = 1<<31 - 1
 ```
 
@@ -127,6 +147,20 @@ Errors of the package. They are usually wrapped with detail; test with errors.Is
 
 ```go
 var (
+	// ErrKeyStoreUncertain reports a key management message discarded
+	// because the outcome of saving the association is not known yet (a
+	// KeyStore.Save still runs or ran past Settings.SaveTimeout). The
+	// remote station repeats it once the save has been reconciled.
+	ErrKeyStoreUncertain = errors.New("sec: saving the association has not been confirmed")
+
+	// ErrStaleState is what a [FencedKeyStore] returns from SaveNewer when
+	// the State it holds is as new as the one given, or newer.
+	ErrStaleState = errors.New("sec: a newer state of the association is stored")
+)
+```
+
+```go
+var (
 	RoleViewer    = AccessRole{0, "VIEWER", PermMonitorData | PermFileRead}
 	RoleOperator  = AccessRole{1, "OPERATOR", PermMonitorData | PermOperateControls | PermFileRead}
 	RoleEngineer  = AccessRole{2, "ENGINEER", PermMonitorData | PermFileRead | PermFileWrite | PermFileManagement | PermConfigOperation}
@@ -138,6 +172,12 @@ var (
 ```
 
 The pre-defined roles of IEC TS 60870-5-7.
+
+```go
+var ErrRandomSource = errors.New("sec: no random data from the random source")
+```
+
+ErrRandomSource reports that a key management message was discarded, or a procedure failed, because Config.Rand had not provided random data in time or had failed.
 
 ```go
 var Roles = []AccessRole{RoleViewer, RoleOperator, RoleEngineer, RoleInstaller, RoleSecAdmin, RoleSecAudit, RoleRBACMaint}
@@ -419,6 +459,19 @@ type Config struct {
 	Logger iec60870.Logger
 
 	// Rand is the source of random data and keys; nil uses crypto/rand.
+	//
+	// A configured Rand is application code: the Endpoint reads it on a
+	// goroutine of its own, never while it holds its lock, one read at a
+	// time, into a small pool that the key management takes from. A call
+	// waits for a read at most Settings.RandTimeout; a read that returns
+	// later is discarded and counted (Status.RandomDiscarded,
+	// Status.RandomAbandoned). A read that fails, panics or ends its
+	// goroutine is reported (event RANDOM_SOURCE_ERR) and changes nothing
+	// else. Without random data the dependent operation fails closed: the
+	// message that needs it is discarded with [ErrRandomSource] and the
+	// remote station repeats it, or the procedure that needs it fails and
+	// is tried again later. The Endpoint never uses crypto/rand in place
+	// of a configured Rand.
 	Rand io.Reader
 }
 ```
@@ -532,6 +585,18 @@ type Endpoint struct {
 
 	// sending reports: their own counting makes none due
 
+	// persistence of the association (persist.go)
+	// generation of the State staged last
+	// to save after the lock is released
+	// a KeyStore.Save runs
+	// the outcome of a save is not known
+
+	// no new save while uncertain before this
+
+	// random data from a configured Config.Rand (random.go)
+
+	// no new fill after a failure before this
+
 	// the association
 
 	// valid update keys
@@ -569,7 +634,7 @@ type Endpoint struct {
 
 Endpoint is one station's end of an association: the Station Association, Session Key Change and Secure Data state machines of either role.
 
-It does no I/O and keeps no time of its own. The caller reports the connection with [Endpoint.Up](#func-endpoint-up) and [Endpoint.Down](#func-endpoint-down), passes every received ASDU to [Endpoint.Receive](#func-endpoint-receive), every application ASDU to send to [Endpoint.Protect](#func-endpoint-protect), and calls [Endpoint.Tick](#func-endpoint-tick) at [Endpoint.Deadline](#func-endpoint-deadline). Each returns the wire ASDUs to send, in order, on the connection that carries the association.
+It does no I/O of its own and keeps no protocol time of its own: the caller passes the time. The application code it calls, Config.Store's Save and a configured Config.Rand, runs on goroutines of the Endpoint, never under its lock, and the call that needs it waits at most Settings.SaveTimeout or Settings.RandTimeout of wall-clock time (see [KeyStore](#type-keystore) and [Config](#type-config).Rand). The caller reports the connection with [Endpoint.Up](#func-endpoint-up) and [Endpoint.Down](#func-endpoint-down), passes every received ASDU to [Endpoint.Receive](#func-endpoint-receive), every application ASDU to send to [Endpoint.Protect](#func-endpoint-protect), and calls [Endpoint.Tick](#func-endpoint-tick) at [Endpoint.Deadline](#func-endpoint-deadline). Each returns the wire ASDUs to send, in order, on the connection that carries the association.
 
 The connections of a redundancy group share one association: the one with data transfer started carries it. [Endpoint.Attach](#func-endpoint-attach) and [Endpoint.Detach](#func-endpoint-detach) do the bookkeeping for callers that run several.
 
@@ -759,6 +824,22 @@ type Event struct {
 
 Event is a security event: a statistic was incremented. Err, when not nil, says why (a refused certificate, a MAC that did not verify). An event that is no statistic, a failure to save the association, has Stat NumStats.
 
+### type FencedKeyStore
+
+```go
+type FencedKeyStore interface {
+	KeyStore
+	// SaveNewer stores s only if s.Generation is greater than the
+	// Generation of the State the store holds (zero when it holds none),
+	// atomically with that comparison, and returns ErrStaleState
+	// otherwise. It is how a write that reaches the store after a newer
+	// one is kept from replacing it.
+	SaveNewer(s State) error
+}
+```
+
+FencedKeyStore is a [KeyStore](#type-keystore) that can make a write conditional on the generation it replaces. An Endpoint whose Store implements it saves with SaveNewer instead of Save. [MemoryStore](#type-memorystore) does not implement it, so that a store that embeds MemoryStore and overrides Save keeps being called through Save.
+
 ### type FileStore
 
 ```go
@@ -886,7 +967,9 @@ type KeyStore interface {
 }
 ```
 
-KeyStore keeps the [State](#type-state) of one association. Load reports ok false when nothing is kept yet. Save is called after every change of the keys; an error is reported through [Config.OnEvent](#func-config-onevent) and does not stop the association.
+KeyStore keeps the [State](#type-state) of one association. Load reports ok false when nothing is kept yet; [New](#func-new) calls it. Save is called after every change of the keys; an error is reported through [Config.OnEvent](#func-config-onevent) and does not stop the association.
+
+Save is application code that the Endpoint runs on a goroutine of its own, never while it holds its lock, one call at a time: Save may call the Endpoint, [Endpoint.Status](#func-endpoint-status) for one. The call that changed the keys waits for Save at most [Settings.SaveTimeout](#func-settings-savetimeout). A Save that returns (nil or an error), panics or ends its goroutine has a known outcome; one still running at the bound is abandoned and counted ([Status.SavesAbandoned](#func-status-savesabandoned)), and the outcome is uncertain ([Status.StoreUncertain](#func-status-storeuncertain), event KEY\_STORE\_UNCERTAIN) until a later save of the full, current State returns nil (KEY\_STORE\_RECONCILED). Until then no other Save starts, and a message that would change the keys is discarded with ErrKeyStoreUncertain, so that the remote station repeats it. A Store that implements [FencedKeyStore](#type-fencedkeystore) is written with SaveNewer instead.
 
 ### type MACAlgorithm
 
@@ -1176,6 +1259,15 @@ type Settings struct {
 	// peer (Table 9, notes 2 and 3).
 	KeyLifetime time.Duration
 	KeyUses     uint32
+
+	// SaveTimeout is how long the call that changed the keys waits for
+	// KeyStore.Save (see [KeyStore]). Default [DefaultSaveTimeout].
+	SaveTimeout time.Duration
+
+	// RandTimeout bounds how long a call waits for a read of a configured
+	// Config.Rand; a read that returns later is discarded (see
+	// [Config].Rand). Default [DefaultRandTimeout].
+	RandTimeout time.Duration
 }
 ```
 
@@ -1290,6 +1382,10 @@ type State struct {
 	ControlKey        []byte `json:"controlSessionKey,omitempty"`
 	MonitorKey        []byte `json:"monitorSessionKey,omitempty"`
 	DataProtection    uint8  `json:"dpa,omitempty"`
+	// Generation numbers the saves of the association: every save has a
+	// greater one than the last. A FencedKeyStore compares it; a plain
+	// KeyStore keeps it with the rest.
+	Generation uint64 `json:"generation,omitempty"`
 }
 ```
 
@@ -1340,6 +1436,19 @@ type Status struct {
 	// Err is why the last key management procedure failed, nil after a
 	// success.
 	Err error
+	// StoreUncertain reports that the outcome of saving the association
+	// is not known: a KeyStore.Save ran past Settings.SaveTimeout and no
+	// later save has confirmed the current state. Key changes are
+	// discarded with ErrKeyStoreUncertain meanwhile.
+	StoreUncertain bool
+	// SavesAbandoned counts the calls of KeyStore.Save the Endpoint
+	// stopped waiting for that have not returned yet.
+	SavesAbandoned int
+	// RandomAbandoned counts the reads of Config.Rand the Endpoint stopped
+	// waiting for that have not returned yet; RandomDiscarded the reads
+	// whose data was discarded because they returned after
+	// Settings.RandTimeout.
+	RandomAbandoned, RandomDiscarded int
 }
 ```
 

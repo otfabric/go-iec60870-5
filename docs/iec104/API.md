@@ -815,7 +815,7 @@ type Config struct {
 	Roles                []AccessRole  // controlled: roles of the controlling station; nil: no access control
 	Reports              map[Stat]StatisticReport // controlled: statistics reported in M_IT_TB_1 (TS 5.4.2.3, 9.7)
 	OnEvent              func(Event)   // security events; must not block
-	Rand                 io.Reader     // nil: crypto/rand
+	Rand                 io.Reader     // nil: crypto/rand; a configured one is read off the lock into a pool, fails closed (ErrRandomSource)
 }
 
 type Settings struct {
@@ -824,14 +824,17 @@ type Settings struct {
 	RequestTimeout   time.Duration // controlled: wait for the next request, default 6s
 	KeyLifetime      time.Duration // default 24 h controlling, 48 h controlled (TS Table 9)
 	KeyUses          uint32        // default 65535 controlling, 131070 controlled
+	SaveTimeout      time.Duration // wait for KeyStore.Save, default 1s; past it the save is abandoned and the keys fenced
+	RandTimeout      time.Duration // wait for a configured Rand, default 1s; a later read is discarded
 }
 
 const DefaultReplyTimeout, DefaultMaxReplyTimeouts, DefaultRequestTimeout, DefaultKeyLifetime, DefaultKeyUses // the controlling station's
+const DefaultSaveTimeout, DefaultRandTimeout
 
 func New(cfg Config) (*Endpoint, error)            // loads cfg.Store
 
 func (e *Endpoint) Role() Role
-func (e *Endpoint) Status() Status                 // state, algorithms, remote certificate, last error; no keys
+func (e *Endpoint) Status() Status                 // state, algorithms, remote certificate, last error, store and random-source accounting; no keys
 func (e *Endpoint) Ready() bool                    // application data can be protected now
 func (e *Endpoint) Err() error                     // why the last procedure failed
 func (e *Endpoint) Statistics() Statistics         // the counters of IEC 62351-5
@@ -887,11 +890,18 @@ type Trust struct {
 
 type KeyStore interface {
 	Load() (s State, ok bool, err error)
-	Save(State) error
+	Save(State) error // off the Endpoint's lock, one at a time, waited for at most Settings.SaveTimeout
 }
-type MemoryStore struct{ /* zero value ready */ }
+type FencedKeyStore interface { // optional: a conditional write
+	KeyStore
+	SaveNewer(State) error // only if State.Generation is greater than the stored one, else ErrStaleState
+}
+type MemoryStore struct{ /* zero value ready; not a FencedKeyStore */ }
 type FileStore struct{ Path string } // JSON, mode 0600, written through a rename
-type State struct{ /* association IDs, algorithms, update keys, remote certificate, last session keys */ }
+type State struct{ /* association IDs, algorithms, update keys, remote certificate, last session keys, Generation */ }
+var ErrKeyStoreUncertain error // a key change discarded while a save's outcome is not known
+var ErrStaleState error        // what SaveNewer returns for a write that is not newer
+var ErrRandomSource error      // a message discarded, or a procedure failed, without random data from Config.Rand
 ```
 
 ### Algorithms, roles, statistics
@@ -924,7 +934,7 @@ type StatisticReport struct {
 	Threshold uint32   // growth since the last report; 0: DefaultThreshold
 }
 type Event struct {
-	Stat     Stat      // NumStats for a failure to save the association ("KEY_STORE_ERR")
+	Stat     Stat      // NumStats for KEY_STORE_ERR, KEY_STORE_UNCERTAIN, KEY_STORE_RECONCILED and RANDOM_SOURCE_ERR
 	Mnemonic string    // e.g. "KEY_AUTN_ERR"
 	Severity Severity  // Notice, Warning, Alarm
 	Count    uint32

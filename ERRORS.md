@@ -192,6 +192,9 @@ Package `sec` (IEC 62351-5) has its own sentinels. They are usually wrapped with
 | `sec.ErrAlgorithm` | The remote station selected an algorithm this station does not support or accept |
 | `sec.ErrProcedure` | A Station Association or Session Key Change failed: the remote station repeatedly did not answer within the expected reply time |
 | `sec.ErrConfig` | A `Config` an `Endpoint` cannot run with |
+| `sec.ErrKeyStoreUncertain` | A key management message that would change the keys (an Update Key Change or a Session Key Change, request or response) was discarded because the outcome of saving the association is not known: a `KeyStore.Save` still runs, or ran past `Settings.SaveTimeout` and nothing has confirmed the current state since. The remote station repeats it; the event `KEY_STORE_UNCERTAIN` says why |
+| `sec.ErrStaleState` | What a `sec.FencedKeyStore` returns from `SaveNewer` for a state that is not newer than the one it holds; reported as `KEY_STORE_ERR` |
+| `sec.ErrRandomSource` | A configured `Config.Rand` has not provided random data in time (`Settings.RandTimeout`) or failed: the key management message that needed it is discarded and the remote station repeats it, or the procedure that needed it fails and is tried again later. Never replaced by `crypto/rand` |
 | `sec.ErrNotPermitted` | `Endpoint.Protect` at a controlled station refused monitor-direction data (types 1 to 44) because the roles of the controlling station lack MONITOR DATA (IEC TS 60870-5-7:2025 8.2). `Session.Send` returns it; `Server.Broadcast` skips the session, `Server.Enqueue` drops the event for it |
 
 ## File transfer errors

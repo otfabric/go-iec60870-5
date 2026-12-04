@@ -290,6 +290,18 @@ is the Endpoint, so an OnEvent made for each one (in the factory of
 events. `Endpoint.Statistics` holds the counters. An OnEvent that panics
 is logged to `sec.Config.Logger` and changes nothing.
 
+Four events of the library itself have `Stat` `NumStats`:
+`KEY_STORE_ERR` (Alarm: a `KeyStore.Save` returned an error, panicked or
+ended its goroutine; nothing is known to be stored), `KEY_STORE_UNCERTAIN`
+(Alarm: a `Save` did not return within `Settings.SaveTimeout`; key changes
+are discarded with `sec.ErrKeyStoreUncertain` until it is reconciled),
+`KEY_STORE_RECONCILED` (Notice: a save of the full, current state
+returned) and `RANDOM_SOURCE_ERR` (Alarm: a configured `Config.Rand`
+failed). The first three and the late outcome of an abandoned save or
+read may be reported on the Endpoint's own goroutine that ran it.
+`Endpoint.Status` reports `StoreUncertain`, `SavesAbandoned`,
+`RandomAbandoned` and `RandomDiscarded`.
+
 The serial servers report a `RequestEvent` for every ASDU to
 `Config.OnRequest`, keyed by `Seq` since the server started:
 

@@ -62,6 +62,10 @@ type State struct {
 	ControlKey        []byte `json:"controlSessionKey,omitempty"`
 	MonitorKey        []byte `json:"monitorSessionKey,omitempty"`
 	DataProtection    uint8  `json:"dpa,omitempty"`
+	// Generation numbers the saves of the association: every save has a
+	// greater one than the last. A FencedKeyStore compares it; a plain
+	// KeyStore keeps it with the rest.
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 func (s State) clone() State {
@@ -74,9 +78,23 @@ func (s State) clone() State {
 }
 
 // KeyStore keeps the [State] of one association. Load reports ok false when
-// nothing is kept yet. Save is called after every change of the keys; an
-// error is reported through [Config.OnEvent] and does not stop the
-// association.
+// nothing is kept yet; [New] calls it. Save is called after every change of
+// the keys; an error is reported through [Config.OnEvent] and does not stop
+// the association.
+//
+// Save is application code that the Endpoint runs on a goroutine of its
+// own, never while it holds its lock, one call at a time: Save may call
+// the Endpoint, [Endpoint.Status] for one. The call that changed the keys
+// waits for Save at most [Settings.SaveTimeout]. A Save that returns (nil
+// or an error), panics or ends its goroutine has a known outcome; one
+// still running at the bound is abandoned and counted
+// ([Status.SavesAbandoned]), and the outcome is uncertain
+// ([Status.StoreUncertain], event KEY_STORE_UNCERTAIN) until a later save
+// of the full, current State returns nil (KEY_STORE_RECONCILED). Until then
+// no other Save starts, and a message that would change the keys is
+// discarded with [ErrKeyStoreUncertain], so that the remote station
+// repeats it. A Store that implements [FencedKeyStore] is written with
+// SaveNewer instead.
 type KeyStore interface {
 	Load() (s State, ok bool, err error)
 	Save(State) error

@@ -169,6 +169,14 @@ they are covered so far. The other rows and types are open in the policy
 | C10 Panic or Goexit | `iec104/server.TestEndpointFactoryPanicEndsTheSession`, `TestC10EndpointFactoryGoexitEndsTheSession` |
 | C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWithAbandonedFactory` |
 | C12 No callback configured | `iec104/server.TestRequestPathAllocationsUnset` |
+| C1 A callback blocks | `sec.TestC1SaveDoesNotHoldTheEndpoint` (`KeyStore.Save`), `sec.TestC1RandomSourceThatBlocks` (`Config.Rand`) |
+| C2 A callback re-enters | `sec.TestC2SaveCallsTheEndpoint` |
+| C4 A callback calls Close | `iec101/e2e.TestC4CloseFromOnStateClosed`, `iec101/e2e.TestC4CloseAfterHandlerPanic` |
+| C7 A late result | `sec.TestC1RandomSourceThatBlocks` (a read after `RandTimeout` is discarded), `sec.TestC7RandomSourceThatAnswersWithinTheBound` |
+| C9 A store commits and fails or hangs | `sec.TestC9SaveThatCommitsAndHangs`, `sec.TestC9SaveThatDoesNotWriteAndHangs`, `sec.TestC9FencedStoreGenerations` |
+| C10 Panic or Goexit | `sec.TestC10SaveThatFails`, `sec.TestC10RandomSourceThatFails`, `sec.TestC10ControllingRandomSourceFails` |
+| C11 Shutdown with an abandoned callback | `iec104/server.TestC11ServerCloseWhileKeyStoreSaveIsHeld` |
+| C12 No callback configured | `sec.TestC12SecureDataAllocations`, `iec104/server.TestRequestPathAllocationsUnset` |
 
 ## Options
 

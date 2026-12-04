@@ -5,14 +5,13 @@ package sec
 import (
 	"bytes"
 	"crypto/ecdh"
-	"crypto/rand"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
@@ -73,12 +72,30 @@ type Status struct {
 	// Err is why the last key management procedure failed, nil after a
 	// success.
 	Err error
+	// StoreUncertain reports that the outcome of saving the association
+	// is not known: a KeyStore.Save ran past Settings.SaveTimeout and no
+	// later save has confirmed the current state. Key changes are
+	// discarded with ErrKeyStoreUncertain meanwhile.
+	StoreUncertain bool
+	// SavesAbandoned counts the calls of KeyStore.Save the Endpoint
+	// stopped waiting for that have not returned yet.
+	SavesAbandoned int
+	// RandomAbandoned counts the reads of Config.Rand the Endpoint stopped
+	// waiting for that have not returned yet; RandomDiscarded the reads
+	// whose data was discarded because they returned after
+	// Settings.RandTimeout.
+	RandomAbandoned, RandomDiscarded int
 }
 
 // Endpoint is one station's end of an association: the Station Association,
 // Session Key Change and Secure Data state machines of either role.
 //
-// It does no I/O and keeps no time of its own. The caller reports the
+// It does no I/O of its own and keeps no protocol time of its own: the
+// caller passes the time. The application code it calls, Config.Store's
+// Save and a configured Config.Rand, runs on goroutines of the Endpoint,
+// never under its lock, and the call that needs it waits at most
+// Settings.SaveTimeout or Settings.RandTimeout of wall-clock time (see
+// [KeyStore] and [Config].Rand). The caller reports the
 // connection with [Endpoint.Up] and [Endpoint.Down], passes every received
 // ASDU to [Endpoint.Receive], every application ASDU to send to
 // [Endpoint.Protect], and calls [Endpoint.Tick] at [Endpoint.Deadline]. Each
@@ -111,6 +128,22 @@ type Endpoint struct {
 	reporting bool // sending reports: their own counting makes none due
 	changed   chan struct{}
 	err       error
+
+	// persistence of the association (persist.go)
+	gen            uint64 // generation of the State staged last
+	staged         *State // to save after the lock is released
+	saving         bool   // a KeyStore.Save runs
+	uncertain      bool   // the outcome of a save is not known
+	abandonedSaves int
+	retrySave      time.Time // no new save while uncertain before this
+
+	// random data from a configured Config.Rand (random.go)
+	pool          []byte
+	poolLen       atomic.Int32
+	filling       *randFill
+	randAbandoned int
+	randDiscarded int
+	randRetry     time.Time // no new fill after a failure before this
 
 	// the association
 	st     State
@@ -186,9 +219,6 @@ func New(cfg Config) (*Endpoint, error) {
 		return nil, err
 	}
 	e := &Endpoint{cfg: cfg, changed: make(chan struct{}), log: logx.New(cfg.Logger, "sec", "association", cfg.AssociationID)}
-	if cfg.Rand == nil {
-		e.cfg.Rand = rand.Reader
-	}
 	e.reasm = reassembler{p: cfg.Params, discarded: func() { e.inc(StatDiscardedMessages, nil) }}
 	if cfg.Identity != nil {
 		e.curve, e.priv, _ = cfg.Identity.check()
@@ -206,6 +236,7 @@ func New(cfg Config) (*Endpoint, error) {
 // load takes a kept association.
 func (e *Endpoint) load(st State) {
 	e.st = st
+	e.gen = st.Generation
 	mal, ok := MACByCode(st.MAC)
 	keys := updateKeys{enc: st.EncryptionKey, auth: st.AuthenticationKey}
 	if !ok || !keys.valid() || st.AIM == 0 || st.AIS == 0 || st.KeyWrap != KeyWrapAES256 {
@@ -245,8 +276,12 @@ func (e *Endpoint) notify() {
 	e.changed = make(chan struct{})
 }
 
-// unlock releases the lock and delivers the events collected meanwhile.
+// unlock releases the lock, delivers the events collected meanwhile and
+// then saves a State staged meanwhile, waiting for that at most
+// Settings.SaveTimeout (persist.go).
 func (e *Endpoint) unlock() {
+	job := e.nextSave()
+	e.startFill()
 	ev := e.events
 	e.events = nil
 	e.mu.Unlock()
@@ -255,6 +290,9 @@ func (e *Endpoint) unlock() {
 			// An observation: a panic changes nothing (OBS-R02).
 			_ = callback.Call(e.log, "sec.Config.OnEvent", func() { f(x) })
 		}
+	}
+	if job != nil {
+		e.await(job)
 	}
 }
 
@@ -292,7 +330,8 @@ func (e *Endpoint) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := Status{Role: e.cfg.Role, Up: e.up, Associated: e.assoc, Ready: e.ready(), AIM: e.st.AIM, AIS: e.st.AIS,
-		Remote: e.remote, Err: e.err}
+		Remote: e.remote, Err: e.err, StoreUncertain: e.uncertain, SavesAbandoned: e.abandonedSaves,
+		RandomAbandoned: e.randAbandoned, RandomDiscarded: e.randDiscarded}
 	if e.cfg.Role == Controlling {
 		s.State = kmNames[e.km]
 	} else {
@@ -443,6 +482,7 @@ func (e *Endpoint) Renew() error {
 // carries the association from now on. A connection that carried it before
 // is detached first. It returns what to send.
 func (e *Endpoint) Attach(owner any, now time.Time) [][]byte {
+	e.prepareRandom()
 	e.mu.Lock()
 	defer e.unlock()
 	if e.up {
@@ -480,6 +520,7 @@ func (e *Endpoint) Owns(owner any) bool {
 // Request unless the controlling station changes them first. It returns
 // what to send.
 func (e *Endpoint) Up(now time.Time) [][]byte {
+	e.prepareRandom()
 	e.mu.Lock()
 	defer e.unlock()
 	if e.up {
@@ -596,6 +637,7 @@ func (e *Endpoint) Deadline() time.Time {
 
 // Tick runs the timers. It returns what to send.
 func (e *Endpoint) Tick(now time.Time) [][]byte {
+	e.prepareRandom()
 	e.mu.Lock()
 	defer e.unlock()
 	e.clock = now
@@ -691,14 +733,6 @@ func (e *Endpoint) maxSize() int {
 	return 249
 }
 
-func (e *Endpoint) random(n int) []byte {
-	b := make([]byte, n)
-	if _, err := io.ReadFull(e.cfg.Rand, b); err != nil {
-		panic(fmt.Sprintf("sec: random source failed: %v", err))
-	}
-	return b
-}
-
 // fail ends the running procedure of a controlling station and schedules
 // the next attempt.
 func (e *Endpoint) fail(now time.Time, err error) {
@@ -782,11 +816,17 @@ func (e *Endpoint) startAssociation(out *[][]byte, now time.Time) {
 }
 
 func (e *Endpoint) startSessionKeyChange(out *[][]byte, now time.Time) {
+	random, err := e.random(32)
+	if err != nil {
+		// Fails closed; tried again after the backoff.
+		e.fail(now, err)
+		return
+	}
 	e.renew = false
 	if !e.solicited {
 		e.lastSI = nil
 	}
-	m := SessionRequest{AIM: e.st.AIM, AIS: e.st.AIS, Protocol: Version1, Random: e.random(32)}
+	m := SessionRequest{AIM: e.st.AIM, AIS: e.st.AIS, Protocol: Version1, Random: random}
 	e.sessRequest = e.emit(out, m)
 	e.lastRequest = e.sessRequest
 	e.km, e.replyAt, e.replies = kmSession, now.Add(e.cfg.Settings.ReplyTimeout), 0
@@ -815,7 +855,10 @@ func (e *Endpoint) receiveControlling(now time.Time, out *[][]byte, whole []byte
 			return e.discard(certStat(notAuth, err), err)
 		}
 		mal, _ := MACByCode(e.cfg.MAC)
-		random := e.random(32)
+		random, err := e.random(32)
+		if err != nil {
+			return e.randomFailed(err)
+		}
 		keys, err := deriveUpdateKeys(mal, e.priv, pub, random, v.Random)
 		if err != nil {
 			return e.discard(StatRemoteCertificateFailures, err)
@@ -832,6 +875,9 @@ func (e *Endpoint) receiveControlling(now time.Time, out *[][]byte, whole []byte
 	case UpdateKeyChangeResponse:
 		if e.km != kmUpdateKeyChange {
 			return e.unexpected("update key change response")
+		}
+		if e.keysFenced() {
+			return e.refuseKeyChange("update key change response")
 		}
 		mal, _ := MACByCode(e.cfg.MAC)
 		if !mal.verify(e.pending.auth, v.Tag, e.lastRequest, e.macInputOf(h, v)) {
@@ -872,7 +918,11 @@ func (e *Endpoint) receiveControlling(now time.Time, out *[][]byte, whole []byte
 		if err := checkRandom(v.Random, "session response"); err != nil {
 			return e.discard(StatUnexpectedMessages, err)
 		}
-		e.newKeys = sessionKeys{control: e.random(32), monitor: e.random(32)}
+		fresh, err := e.random(64)
+		if err != nil {
+			return e.randomFailed(err)
+		}
+		e.newKeys = sessionKeys{control: fresh[:32:32], monitor: fresh[32:]}
 		wrapped, err := keyWrap(e.keys.enc, append(bytes.Clone(e.newKeys.control), e.newKeys.monitor...))
 		if err != nil {
 			return e.discard(StatKeyAuthenticationErrors, err)
@@ -887,6 +937,9 @@ func (e *Endpoint) receiveControlling(now time.Time, out *[][]byte, whole []byte
 	case SessionKeyChangeResponse:
 		if e.km != kmSessionKeyChange {
 			return e.unexpected("session key change response")
+		}
+		if e.keysFenced() {
+			return e.refuseKeyChange("session key change response")
 		}
 		if !e.mal.verify(e.keys.auth, v.Tag, e.lastRequest, e.macInputOf(h, v)) {
 			return e.discard(StatKeyAuthenticationErrors, fmt.Errorf("%w: session key change response", ErrAuthentication))
@@ -972,8 +1025,13 @@ func (e *Endpoint) maybeInitiation(now time.Time) [][]byte {
 	if !e.initiationDue() || now.Before(e.siAt) {
 		return nil
 	}
+	random, err := e.random(32)
+	if err != nil {
+		// Fails closed: sent at a later call, when random data is there.
+		return nil
+	}
 	var out [][]byte
-	m := SessionInitiationRequest{AIM: e.st.AIM, AIS: e.st.AIS, Random: e.random(32)}
+	m := SessionInitiationRequest{AIM: e.st.AIM, AIS: e.st.AIS, Random: random}
 	m.Tag = e.mal.sum(e.keys.auth, e.sess.control, e.sess.monitor, e.macInput(m))
 	e.lastSI = e.emit(&out, m)
 	e.siPending, e.siTimer = true, now.Add(e.cfg.Settings.RequestTimeout)
@@ -1008,8 +1066,12 @@ func (e *Endpoint) receiveControlled(now time.Time, out *[][]byte, whole []byte,
 		}
 		// The certificate becomes the association's once the Update Key
 		// Change Request authenticates the controlling station.
+		apRandom, err := e.random(32)
+		if err != nil {
+			return e.randomFailed(err)
+		}
 		e.peerCert, e.peerDH, e.arRecv = cert, pub, whole
-		e.apRandom = e.random(32)
+		e.apRandom = apRandom
 		ap := AssociationResponse{AIM: v.AIM, AIS: e.cfg.AssociationID, Certificate: e.cfg.Identity.Certificate.Raw, Random: e.apRandom}
 		e.apSent = e.emit(out, ap)
 		e.waitUH, e.saTimer = true, now.Add(e.cfg.Settings.RequestTimeout)
@@ -1022,6 +1084,9 @@ func (e *Endpoint) receiveControlled(now time.Time, out *[][]byte, whole []byte,
 				return nil, nil
 			}
 			return e.unexpected("update key change request")
+		}
+		if e.keysFenced() {
+			return e.refuseKeyChange("update key change request")
 		}
 		mal, ok := MACByCode(v.MAC)
 		if !accepts(e.cfg.AcceptMAC, v.MAC, ok) {
@@ -1080,15 +1145,20 @@ func (e *Endpoint) receiveControlled(now time.Time, out *[][]byte, whole []byte,
 		if err := checkRandom(v.Random, "session request"); err != nil {
 			return e.discard(StatUnexpectedMessages, err)
 		}
-		e.sqRecv = whole
 		if e.skc == skcWaitKeyChange && e.spRandom != nil {
 			// The request again: answered with the same random data.
+			e.sqRecv = whole
 			e.sendSessionResponse(out, now, e.spRandom)
 			return nil, nil
 		}
+		random, err := e.random(32)
+		if err != nil {
+			return e.randomFailed(err)
+		}
+		e.sqRecv = whole
 		e.solicited = e.siPending
 		e.siPending, e.siTimer = false, time.Time{}
-		e.sendSessionResponse(out, now, e.random(32))
+		e.sendSessionResponse(out, now, random)
 		return nil, nil
 
 	case SessionKeyChangeRequest:
@@ -1102,6 +1172,9 @@ func (e *Endpoint) receiveControlled(now time.Time, out *[][]byte, whole []byte,
 			}
 			return e.unexpected("session key change request")
 		case skcWaitKeyChange:
+		}
+		if e.keysFenced() {
+			return e.refuseKeyChange("session key change request")
 		}
 		if !e.mal.verify(e.keys.auth, v.Tag, e.spRandom, e.macInputOf(h, v)) {
 			return e.discard(StatKeyAuthenticationErrors, fmt.Errorf("%w: session key change request", ErrAuthentication))
@@ -1155,13 +1228,6 @@ func (e *Endpoint) installSession(now time.Time, k sessionKeys, dp DataProtectio
 	e.save()
 }
 
-func (e *Endpoint) save() {
-	if err := e.cfg.Store.Save(e.st.clone()); err != nil {
-		e.events = append(e.events, Event{Stat: NumStats, Mnemonic: "KEY_STORE_ERR", Severity: Alarm,
-			Err: fmt.Errorf("sec: saving the association: %w", err)})
-	}
-}
-
 // certStat is the statistic of a refused remote certificate.
 func certStat(notAuthorized bool, err error) Stat {
 	switch {
@@ -1188,6 +1254,9 @@ func (e *Endpoint) unexpected(format string, a ...any) ([]byte, error) {
 // to send. An error says why a message was discarded; the association goes
 // on.
 func (e *Endpoint) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, err error) {
+	if mayNeedRandom(raw) {
+		e.prepareRandom()
+	}
 	e.mu.Lock()
 	defer e.unlock()
 	e.clock = now

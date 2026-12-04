@@ -42,6 +42,9 @@ func init() {
 // receiveAs is [Endpoint.Receive] for a connection owner that does not
 // carry the association; bound reports that owner carries it now.
 func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte) (data []byte, out [][]byte, bound bool, err error) {
+	if mayNeedRandom(raw) {
+		e.prepareRandom()
+	}
 	e.mu.Lock()
 	defer e.unlock()
 	e.clock = now
