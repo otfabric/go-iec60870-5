@@ -19,18 +19,6 @@ bit as well. gorelease against v0.19.0 reports compatible additions only;
 behaviours change as listed under Breaking. See
 [docs/upgrading.md](docs/upgrading.md).
 
-### Security
-
-- GHSA-j57v-3rf2-5hmg (moderate): in the IEC 101, IEC 103 and IEC 104
-  clients, an answer that arrived after its request had ended could be
-  taken as the answer to a later request of the same kind: a late
-  positive confirmation could complete a command the station refused, and
-  the data of an earlier interrogation could be returned as the result of
-  a later one. With IEC 104 secure authentication (`WithSecurity`),
-  answers delayed in order by a party on the path still pass
-  authentication, so the delay alone was enough. A confirmation is now
-  accepted only for the exchange it answers. Affected 0.1.0 to 0.19.0.
-
 ### Breaking
 
 New exported identifiers are listed under Added; none is removed or
@@ -153,6 +141,10 @@ changed. See [docs/upgrading.md](docs/upgrading.md) for each item.
 
 ### Fixed
 
+- IEC 101, IEC 103 and IEC 104 clients: an answer that arrives after its
+  request ended is no longer taken as the answer to a later request of
+  the same kind; a confirmation is accepted only for the exchange it
+  answers.
 - IEC 104 client: with `WithRetry`, a later attempt no longer takes the
   answer of an earlier one; it waits for that one's release, and after a
   connection end for the reconnect, within its context.
