@@ -163,7 +163,9 @@ and is listed in TESTING.md by row of the callback matrix.
   `iec101/server.TestCloseReportsWhatIsQueued` (both modes): an
   undecodable ASDU behind the held Handler is reported as
   `OutcomeUndecodable`, the queued monitor-direction ASDUs are counted in
-  the Warn entry, and user data handed over after `Close` is refused.
+  the Warn entry, and user data handed over after `Close` is refused;
+  `iec101/client.TestC11UnbalancedReceiveEndsWithClose`: the poller
+  waiting for room behind a held Handler is ended by `Close`.
 
 ### Documentation
 

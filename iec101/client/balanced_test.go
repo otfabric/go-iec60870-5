@@ -77,3 +77,45 @@ func within[T any](t *testing.T, ch <-chan T, what string) T {
 	var zero T
 	return zero
 }
+
+// TestC11UnbalancedReceiveEndsWithClose (row C11 of the callback matrix):
+// in unbalanced transmission the poller waits for room in the Handler's
+// queue; while the Handler is held and the queue is full, Close ends that
+// wait, and returns once the Handler is released.
+func TestC11UnbalancedReceiveEndsWithClose(t *testing.T) {
+	check := leakcheck.Check(t)
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	p := iec101.DefaultParams()
+	hold, release := make(chan struct{}), make(chan struct{})
+	first := true
+	c, err := New(a, Config{Params: p, LinkAddr: 3, RetryInterval: time.Hour, Handler: func(*asdu.ASDU) {
+		if first {
+			first = false
+			close(hold)
+			<-release
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := asdu.New(asdu.CauseSpontaneous, 5, asdu.SinglePoint{IOA: 1, Value: true}).Encode(p.ASDU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.receive(raw)
+	within(t, hold, "the Handler to block")
+	for range cap(c.handled) {
+		c.receive(raw)
+	}
+	waiting := make(chan struct{})
+	go func() { c.receive(raw); close(waiting) }() // the queue is full
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	within(t, waiting, "the wait for room to end with Close")
+	close(release)
+	if err := within(t, closed, "Close"); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
