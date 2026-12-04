@@ -3,6 +3,103 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.20.0
+
+Controlling stations: the IEC 101, IEC 102, IEC 103 and IEC 104 clients
+and `telecontrol.Requester`.
+
+A request that returns without its answer (its context ended, it hit
+`MaxResult`, or the link or the started period ended after it was sent)
+no longer hands that answer to the next request of its kind. It stays
+registered until the answer came, the abandon timeout passed, the
+connection ended (IEC 104) or the client was closed, and the outcome is
+reported to a new callback (the IEC 102 client instead drains that answer
+before its next request, see below).
+
+- **A request of the same kind returns `ErrBusy` and `ErrPending` while
+  an ended one is held.** Who notices: code that repeats a timed-out
+  request at once, or that retries on `ErrBusy` in a tight loop. The
+  error wraps both sentinels, so existing `ErrBusy` handling still
+  classifies it. Wait for the outcome of the earlier request, then try
+  again:
+
+  ```go
+  // IEC 104; iec101 and iec103 have Config.OnEnded with the same role.
+  c, err := client.New(addr, client.WithEndedHandler(func(e telecontrol.Ended) {
+      // Runs on the client's notice goroutine: hand it on, do not block.
+      if e.Late == nil {
+          // Outcome unknown (e.Err says why): read the state of the
+          // process (an interrogation or a read) before acting on it.
+      }
+  }))
+  ...
+  err = c.Command(ctx, ca, cmd)
+  if errors.Is(err, iec104.ErrPending) {
+      // The previous command to this object may still be confirmed:
+      // repeat after its ended event, or after the abandon timeout.
+  }
+  ```
+
+- **IEC 104 client: an answer that is overdue ends the connection.** When
+  an ended request's abandon timeout (`WithAbandonTimeout`, default: the
+  request timeout) passes while the connection is up, the client ends
+  the connection with an error wrapping `iec104.ErrConnectionLost` and
+  `iec104.ErrAnswerOverdue` (logged at Warn, counted by
+  `Client.StaleTimeouts`). The trigger is always that: an ended request's
+  abandon timeout expiring while its connection is up. With
+  `WithReconnect` the client connects again; without it the client stays
+  disconnected, the state handler is told the cause, and requests return
+  an error wrapping `iec104.ErrNotConnected` and that cause, so
+  `errors.Is(err, iec104.ErrAnswerOverdue)` tells it from a peer
+  disconnect.
+  In a `Group` the end follows the transport-failure path: the group
+  switches to another connection as it does when a connection fails.
+  Who notices: an application whose station regularly answers later than
+  the request timeout. Raise the request timeout or `WithAbandonTimeout`
+  above the station's longest answer time; after a reconnect, interrogate
+  before acting on state.
+
+  ```go
+  c, err := client.New(addr,
+      client.WithRequestTimeout(5*time.Second),
+      client.WithAbandonTimeout(30*time.Second), // the station's worst case
+      client.WithReconnect(client.Reconnect{}),
+  )
+  ```
+
+- **A request that the end of the link (serial) or of the started period
+  (IEC 104) fails is held as well.** It still returns
+  `iec101.ErrLinkDown`, `iec103.ErrLinkDown` or `iec104.ErrNotStarted`,
+  but after the link is initialized again, or after `StartDT`, a request
+  of the same kind returns `ErrBusy` and `ErrPending` until its answer
+  came or the abandon timeout passed. In the IEC 104 client `WithRetry`
+  waits for the reconnect after a connection end before the next attempt.
+
+- **Stricter command matching.** A confirmation of a single, double or
+  regulating step command completes only the request with the same
+  command state and select/execute bit; of a set point only the request
+  with the same select/execute bit; of a bitstring command only the
+  request with the same bitstring. `telecontrol.Mirrored` lists what is
+  compared per type. Who notices: a station that confirms with a command
+  state or select/execute bit other than the request's (none of the 2024
+  station mirrors in the recorded captures does). Such a confirmation now
+  reaches the Handler and the request ends at its deadline.
+
+- **IEC 103 client: `ClockSync` and `DisturbanceList` take turns.** A
+  concurrent call waits for the one in progress within its context
+  (before, both took the first answer); give it a context long enough for
+  both.
+
+- **IEC 102 client: `iec102.ErrUnfinishedAnswer`.** The request after one
+  that ended before its answer was complete polls until that answer's
+  end; when it has not ended within `Config.RequestTimeout`, the request
+  fails with `iec102.ErrUnfinishedAnswer` without being sent. Treat it
+  like a timeout and repeat the request.
+
+- **`telecontrol.Requester.FailAll` holds the requests it fails;
+  `ReleaseAll` releases them.** Code that drives a `Requester` of its own
+  calls `ReleaseAll` when it closes, and `FailAll` when the link is lost.
+
 ## v0.19.0
 
 All stations.

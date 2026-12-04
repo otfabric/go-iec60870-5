@@ -228,8 +228,16 @@ to it and from then on hands everything to it.
   answer is recognised by type identification, common address, information
   object address and cause of transmission. Each request method registers an
   *exchange* (a matcher plus a queue), sends, and consumes what the matcher
-  selects. Two identical requests would be indistinguishable, so the second
-  fails with `ErrBusy`.
+  selects. Two requests whose answers could not be told apart
+  (`telecontrol.Conflicting`) are not outstanding together: the second
+  fails with `ErrBusy`. A request that returns without its answer leaves
+  its exchange registered as *ended* on its connection: it takes its own
+  late answer from every other request (counted, `StaleDropped`, and
+  given to the `Handler` and the ended handler), and a conflicting request
+  fails with `ErrBusy` and `ErrPending` until the answer, the end of the
+  connection, `Close` or the abandon timeout releases it. The abandon
+  timeout ends the connection (`ErrAnswerOverdue`), so that no later
+  request on it can take that answer.
 - **Delivery**: every ASDU goes to the `Handler`, whether an exchange took
   it or not. Request methods are a convenience on top of the stream, never a
   filter in front of it. The dispatcher matches an ASDU to the exchanges and
