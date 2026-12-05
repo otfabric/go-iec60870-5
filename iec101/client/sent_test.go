@@ -13,8 +13,9 @@ import (
 )
 
 // The outcome of a link exchange that the poller or the supervisor started:
-// what the station's link layer refused or data flow control held back was
-// not taken (ErrNotSent, not held); a frame that went out without its
+// what data flow control held back was not sent (ErrNotSent, not held); a
+// frame that went out and was refused by a link response is held, since the
+// refusal may answer an earlier message; one that went out without its
 // confirmation is ErrLinkDown wrapping the link error, and held; after
 // Close every failure is ErrClosed.
 func TestSentClassifiesTheLinkExchange(t *testing.T) {
@@ -28,9 +29,9 @@ func TestSentClassifiesTheLinkExchange(t *testing.T) {
 		notSent bool
 	}{
 		{nil, nil, false},
-		{link.ErrNack, []error{link.ErrNack}, true},
-		{link.ErrNotFunctioning, []error{link.ErrNotFunctioning}, true},
-		{link.ErrNotImplemented, []error{link.ErrNotImplemented}, true},
+		{link.ErrNack, []error{link.ErrNack}, false},
+		{link.ErrNotFunctioning, []error{link.ErrNotFunctioning}, false},
+		{link.ErrNotImplemented, []error{link.ErrNotImplemented}, false},
 		{link.ErrDataFlow, []error{link.ErrDataFlow}, true},
 		{link.ErrNoData, []error{link.ErrNoData}, true},
 		{link.ErrTimeout, []error{iec101.ErrLinkDown, link.ErrTimeout}, false},

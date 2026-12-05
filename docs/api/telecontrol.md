@@ -63,7 +63,7 @@ ErrBusy reports a request that cannot be issued because an identical one is stil
 var ErrNotSent = errors.New("telecontrol: request not sent")
 ```
 
-ErrNotSent marks the error of a [Requester.Send](#func-requester-send) that did not transmit the request, or whose request the station's link layer refused: no answer to it can come. [NotSent](#func-notsent) wraps an error with it.
+ErrNotSent marks the error of a [Requester.Send](#func-requester-send) that did not transmit the request: no answer to it can come. A request whose frame went out is not marked, also when a link response refused it: on a line whose responses carry no sequence number that refusal may answer an earlier message. [NotSent](#func-notsent) wraps an error with it.
 
 ```go
 var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")

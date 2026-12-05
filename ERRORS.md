@@ -365,9 +365,12 @@ layer is still repeating its user data; the exchange itself runs to its
 end, so the station may still receive it.
 
 An error that wraps `telecontrol.ErrNotSent` reports a request that was not
-transmitted, or that the station's link layer refused (`link.ErrNack`,
-`link.ErrNotFunctioning`, `link.ErrNotImplemented`, `link.ErrDataFlow`):
-no answer can come and it is not held. A request whose context had ended
+transmitted (`link.ErrDataFlow`: the station's link stayed busy before the
+frame went out): no answer can come and it is not held. A request whose
+frame the station's link layer answered with a refusal (`link.ErrNack`,
+`link.ErrNotFunctioning`, `link.ErrNotImplemented`) is held: FT1.2
+responses carry no frame count bit, so the refusal may be a late answer to
+an earlier message while the station took this one. A request whose context had ended
 before it was made is not sent either. Any other error of a request that
 was handed to the link may come after the frame reached the station; the
 request is then held until its answer or the abandon timeout. A

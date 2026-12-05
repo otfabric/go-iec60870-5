@@ -87,8 +87,10 @@ var ErrBusy = errors.New("telecontrol: identical request pending")
 var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")
 
 // ErrNotSent marks the error of a [Requester.Send] that did not transmit
-// the request, or whose request the station's link layer refused: no
-// answer to it can come. [NotSent] wraps an error with it.
+// the request: no answer to it can come. A request whose frame went out is
+// not marked, also when a link response refused it: on a line whose
+// responses carry no sequence number that refusal may answer an earlier
+// message. [NotSent] wraps an error with it.
 var ErrNotSent = errors.New("telecontrol: request not sent")
 
 // NotSent returns err marked with [ErrNotSent]; its message is err's.

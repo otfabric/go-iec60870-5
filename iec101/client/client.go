@@ -667,9 +667,8 @@ func (c *Client) deliverLoop() {
 
 // send transmits a control-direction ASDU and returns when the link layer
 // confirmed it. An error that wraps [telecontrol.ErrNotSent] reports a
-// request that was not transmitted, or that the station's link layer
-// refused; any other may come after the frame reached the station, whose
-// answer can still come.
+// request that was not transmitted; any other may come after the frame
+// reached the station, whose answer can still come (see sent).
 func (c *Client) send(ctx context.Context, a *asdu.ASDU) error {
 	if c.ctx.Err() != nil {
 		return telecontrol.NotSent(iec101.ErrClosed)
@@ -729,19 +728,22 @@ func (c *Client) send(ctx context.Context, a *asdu.ASDU) error {
 }
 
 // sent classifies the outcome of the link exchange of user data that the
-// poller or the supervisor took: a refusal by the station's link layer, or
-// user data held back by data flow control, was not taken
-// ([telecontrol.ErrNotSent]); a frame that went out without its
-// confirmation may have been taken, and its request is held.
+// poller or the supervisor took: user data held back by data flow control
+// was not sent ([telecontrol.ErrNotSent]); a frame that went out may have
+// been taken, and its request is held. That includes a frame the station's
+// link layer answered with a refusal (NACK, function 14 or 15): FT1.2
+// responses carry no frame count bit or sequence number, so a refusal that
+// comes after the write cannot be told apart from a late answer to an
+// earlier message, and the station may have taken the frame and confirm it
+// next.
 func (c *Client) sent(err error) error {
 	switch {
 	case err == nil:
 		return nil
 	case c.ctx.Err() != nil:
 		return iec101.ErrClosed // the link failed because of Close
-	case errors.Is(err, link.ErrNack), errors.Is(err, link.ErrNotFunctioning),
-		errors.Is(err, link.ErrNotImplemented), errors.Is(err, link.ErrDataFlow), errors.Is(err, link.ErrNoData):
-		return telecontrol.NotSent(err) // refused, or not sent
+	case errors.Is(err, link.ErrDataFlow), errors.Is(err, link.ErrNoData):
+		return telecontrol.NotSent(err) // not sent
 	case errors.Is(err, link.ErrTimeout), errors.Is(err, link.ErrClosed):
 		// The frame went out, its confirmation did not come: the station
 		// may have taken it and still answer.
