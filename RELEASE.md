@@ -49,6 +49,10 @@ Fixes of the serial servers and the IEC 104 client. The API is unchanged.
   answers. `Interrogate`, `Command` and `StopDT` return before the handler
   has them (documented on `Handler`), and the count could miss the end of
   the interrogation's answer.
+- `iec104/client.TestOverdueAnswerWithoutReconnect`: waits for the state
+  handler to be told of the end. The client changes its state before it
+  tells the handler, on its own goroutine, and the check could come in
+  between.
 
 ---
 

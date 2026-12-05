@@ -789,9 +789,12 @@ func TestOverdueAnswerWithoutReconnect(t *testing.T) {
 	c := dialHeld(t, addr, append(r.options(), WithAbandonTimeout(100*time.Millisecond))...)
 	abandonCommand(t, c, ch, 1, 5)
 	testutil.Eventually(t, "disconnected", func() bool { return c.State() == iec104.StateDisconnected })
-	if _, states, _ := r.snapshot(); len(states) == 0 || !errors.Is(states[len(states)-1], iec104.ErrAnswerOverdue) {
-		t.Errorf("state handler told %v, want the end with ErrAnswerOverdue", states)
-	}
+	// The state handler is told after the state changed, on the client's
+	// own goroutine.
+	testutil.Eventually(t, "the state handler told of the end with ErrAnswerOverdue", func() bool {
+		_, states, _ := r.snapshot()
+		return len(states) > 0 && errors.Is(states[len(states)-1], iec104.ErrAnswerOverdue)
+	})
 	err := c.Command(context.Background(), 1, asdu.SingleCommand{IOA: 6})
 	if !errors.Is(err, iec104.ErrNotConnected) || !errors.Is(err, iec104.ErrAnswerOverdue) || !errors.Is(err, iec104.ErrConnectionLost) {
 		t.Errorf("request after the end: %v, want ErrNotConnected wrapping the overdue answer", err)
