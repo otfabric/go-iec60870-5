@@ -14,6 +14,7 @@ import (
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/asdu"
+	"github.com/otfabric/go-iec60870-5/internal/secbind"
 )
 
 // The security events of an Endpoint are told to OnEvent in order, on a
@@ -164,4 +165,19 @@ func TestOnEventGoexitLeavesTheSaveFenceUp(t *testing.T) {
 			t.Fatalf("no key change after reconciliation: %+v %v", p.b.e.Status(), p.b.errs)
 		}
 	})
+}
+
+// The lane of the security events is found for an Endpoint only.
+func TestEventsLaneOfAnEndpointOnly(t *testing.T) {
+	_, cb := configs()
+	e, err := New(cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secbind.Events(e) != &e.events {
+		t.Error("the Endpoint's lane not found")
+	}
+	if secbind.Events((*Endpoint)(nil)) != nil || secbind.Events("x") != nil {
+		t.Error("a lane found for something that is not an Endpoint")
+	}
 }
