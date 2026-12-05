@@ -207,6 +207,8 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tail = lifecycle.NewTail(s.finish)
 	s.closer = lifecycle.Closer{Tail: s.tail, Stop: s.stopParts, Inside: s.own, Drain: s.cfg.DrainTimeout}
+	s.closer.StopAside = s.running.Aside
+	s.closer.Prepare = func() { s.cancel() }
 	lc := p.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger

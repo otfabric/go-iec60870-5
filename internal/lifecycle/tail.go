@@ -138,6 +138,19 @@ type Closer struct {
 	// of the station is left: for a finish that calls no application
 	// code.
 	FinishInline bool
+	// StopAside, when set, runs Stop through it on a goroutine of its own
+	// that holds the tail, for a Stop that calls application code (the
+	// transport's Close): Close and Shutdown then wait for it within their
+	// bound, as for a callback. StopAside must call f, as the station's
+	// own work, so that Close from it returns at once
+	// ([callback.Running.Aside]).
+	StopAside func(f func())
+	// Prepare, with StopAside, is the part of Stop that calls no
+	// application code (cancel the station's context, fail what waits):
+	// the first close runs it on its caller before Stop goes aside, so
+	// that a callback that closes the station sees its context end before
+	// it returns. Stop may do it again.
+	Prepare func()
 	// Drain bounds the wait of Shutdown whatever its context, and of Close
 	// (see [callback.Stop]); zero or negative is the default.
 	Drain time.Duration
@@ -155,7 +168,15 @@ func (c *Closer) begin() (first, last bool) {
 	}
 	if first = c.Tail.Close(); first {
 		c.claimed.Store(true)
-		c.err = c.Stop()
+		if c.StopAside != nil {
+			if c.Prepare != nil {
+				c.Prepare()
+			}
+			// The caller holds the tail: Go cannot fail.
+			c.Tail.Go(func() { c.StopAside(func() { c.err = c.Stop() }) })
+		} else {
+			c.err = c.Stop()
+		}
 	}
 	return first, c.Tail.ReleaseLast()
 }

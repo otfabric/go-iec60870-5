@@ -235,6 +235,8 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	}
 	s.tail = lifecycle.NewTail(s.finish)
 	s.closer = lifecycle.Closer{Tail: s.tail, Stop: s.stopParts, Inside: s.own, Drain: s.cfg.DrainTimeout}
+	s.closer.StopAside = s.running.Aside
+	s.closer.Prepare = func() { s.cancel() }
 	lc.OnFrame = callback.Counted(&s.running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(&s.running, lc.OnDiscard)
 	lc.OnStopped = s.linkStopped(callback.CountedFunc(&s.running, lc.OnStopped))

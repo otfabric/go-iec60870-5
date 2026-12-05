@@ -5,8 +5,9 @@
 **Date:** 2026-12-05
 **Previous release:** v0.22.0
 
-A minor release of how the stations end and observe while application
-code blocks.
+A minor release of how the stations close while application code or the
+transport's `Close` blocks, and of how an IEC 104 group's switchovers
+wait for each other. gorelease against v0.22.0 reports no API change.
 
 ### Fixed
 
@@ -29,6 +30,23 @@ code blocks.
   close no longer waits for the switchover. Test:
   `iec104/e2e.TestSwitchoverWaitsForAnotherOnlyUntilItsContextEnds`. It
   fails at v0.22.0.
+- **Serial stations: `Shutdown(ctx)` returns when `ctx` ends, and `Close`
+  at the drain timeout, also while the transport's `Close` blocks.** The
+  iec101, iec102 and iec103 clients and servers now close the transport
+  on a goroutine of their own that the close waits for within its bound,
+  as for a callback; it is not counted in `ShutdownError.Running`. The
+  station's context is cancelled, and waiting requests fail, before
+  that, on the caller. `Close` from the transport's `Close` returns at
+  once. Before, the transport's `Close` ran on the caller of `Close` or
+  `Shutdown` before any wait, so a `Close` that blocked held both without
+  a bound, and `Close` from it did not return. Tests:
+  `iec101/e2e.TestSerialShutdownIsBoundedWhileTheTransportCloseBlocks`,
+  `TestSerialCloseFromTheTransportClose` (client and server, both modes);
+  each fails at v0.22.0.
+- **Link stations: a transport `Close` that panics is logged and returned
+  as the error of the first `Close`.** Later `Close` calls return nil.
+  Before, the panic ended the process. Test:
+  `iec101/e2e.TestSerialTransportCloseThatPanics`; it fails at v0.22.0.
 
 ---
 

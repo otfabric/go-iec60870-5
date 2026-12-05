@@ -52,6 +52,15 @@ func (r *Running) Run(f func()) {
 	f()
 }
 
+// Aside runs f, the station's own work that calls application code at the
+// close (the transport's Close), on the caller's goroutine, which Inside
+// reports as the station's while f runs: Close from it returns at once.
+// It is not counted as a callback.
+func (r *Running) Aside(f func()) {
+	defer r.leave(r.enter())
+	f()
+}
+
 // Count returns how many callbacks are in progress.
 func (r *Running) Count() int { return int(r.n.Load()) }
 

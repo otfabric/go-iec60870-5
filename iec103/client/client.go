@@ -333,6 +333,8 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.closer = lifecycle.Closer{Tail: tail, Stop: c.stopParts, Inside: c.own, Drain: c.cfg.DrainTimeout}
+	c.closer.StopAside = c.running.Aside
+	c.closer.Prepare = func() { c.cancel() }
 	tail.Go(c.deliver)
 	tail.Go(c.run)
 	return c, nil

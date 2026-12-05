@@ -191,7 +191,13 @@ hold is taken before the goroutine starts and released as its last action;
 the link's is released by `link.Config.OnStopped`, which the link calls on
 the last of its reader and writer. Close marks the tail closing and stops
 the parts without waiting (cancels the context, fails what waits, and
-`Shutdown` of the link, which closes the transport); the release that
+`Shutdown` of the link, which closes the transport). The stop runs on a
+goroutine of its own that holds the tail, because the transport's `Close`
+is application code: Close and `Shutdown` wait for it within their bound,
+as for a callback, but do not count it in `ShutdownError.Running`, and
+Close from the transport's `Close` returns at once. A transport `Close`
+that panics is logged and returned as the error of the first Close. The
+release that
 leaves no holder runs the station's finish (StateClosed and what is
 reported at the end) on its own goroutine. Close from outside then waits
 for finish, at most the drain timeout (`Config.DrainTimeout`,
@@ -201,7 +207,8 @@ callback's goroutine, when it returns, may be the one that finishes.
 `Shutdown(ctx)` stops the station the same way and waits for finish only
 until `ctx` ends or the drain timeout passes: it then returns an `iec60870.ShutdownError` with the count, logged
 at Warn, and the only goroutines left are those still inside the
-application's callbacks; the one that returns last completes the close.
+application's callbacks or the transport's `Close`; the one that returns
+last completes the close.
 The station counts them: `Abandoned()` while they run, `AbandonedTotal()`
 in all.
 From a callback, including OnState(StateClosed) called by finish,

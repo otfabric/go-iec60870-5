@@ -484,12 +484,16 @@ func (p *port) shutdown() { p.closeOnce.Do(func() { close(p.done) }) }
 
 // closeTransport closes the transport when it is an io.Closer, which
 // unblocks the reader. Only the first call closes it and returns its
-// error; later calls return nil.
+// error; later calls return nil. A Close that panics is logged with its
+// stack and returned as an error wrapping errTransportPanic; one that
+// ends its goroutine (runtime.Goexit) still counts as the first.
 func (p *port) closeTransport() error {
 	var err error
 	p.rwOnce.Do(func() {
 		if c, ok := p.rw.(io.Closer); ok {
-			err = c.Close()
+			if cerr := callback.Call(p.log, "transport Close", func() { err = c.Close() }); cerr != nil {
+				err = fmt.Errorf("%w: %w", errTransportPanic, cerr)
+			}
 		}
 	})
 	return err

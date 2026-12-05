@@ -258,6 +258,8 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		c.tail.Release()
 	})
 	c.closer = lifecycle.Closer{Tail: c.tail, Stop: c.stopParts, Inside: c.own, Drain: c.cfg.DrainTimeout}
+	c.closer.StopAside = c.running.Aside
+	c.closer.Prepare = func() { c.cancel() }
 	lc := cfg.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
