@@ -116,14 +116,24 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   other traffic.
 - **No transaction identifier.** IEC 60870-5-101 has none: the client
   recognises an answer by type identification, common address,
-  information object address and cause of transmission. A request that
-  ended at its deadline is forgotten; a confirmation of it that arrives
-  later goes to the Handler or, when an identical request was issued in
-  the meantime, is taken as the answer to that one. A late positive
-  confirmation can so complete a repeated command that the station
-  refuses; the station's own answer then reaches only the Handler.
-  Identical requests at the same time are refused with
-  `telecontrol.ErrBusy`.
+  information object address, cause of transmission and, for commands,
+  the command state and the select/execute bit (`telecontrol.Mirrored`
+  lists what is compared per type and why). A request that ends before
+  its answer (at its deadline, say, or because the link went down after
+  it was sent) stays registered until that answer came, `Close`, or
+  `Config.AbandonTimeout` (default: the request timeout) passed, also
+  when the link is initialized again in the meantime: a confirmation is
+  accepted only for the request it answers. The late answer reaches the Handler and
+  `Config.OnEnded`; an identical request meanwhile returns an error
+  wrapping `telecontrol.ErrBusy` and `telecontrol.ErrPending`. An answer
+  that arrives later than the request timeout plus `AbandonTimeout` can
+  still be taken by a later identical request. The comparison of command
+  state and select/execute bit is defence in depth there (a late ON
+  confirmation never completes OFF, a Select never confirms an Execute),
+  but it does not tell two setpoints of the same address with different
+  values apart. Set `AbandonTimeout` above the station's longest answer
+  time. When `OnEnded` reports an unknown outcome, read the state again
+  (an interrogation or a read) before acting on it.
 - **A link acknowledgement is not an execution.** The server's link layer
   acknowledges a frame when its ASDU is queued for the Handler; a command
   still queued when the server is closed is never handled or answered.
@@ -174,9 +184,14 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   checked; the server has no class 1 or spontaneous data and does not
   enforce a session; one station per client.
 - After a request ends before its answer is complete, the next request
-  first polls the station until it has no more data (no reset of remote
-  link); a station that never runs out of data makes that request end at
-  its deadline.
+  first polls the station until that answer has ended: its termination,
+  its refusal, or its confirmation or reply by the rule the ended request
+  waited with; a poll the station answers without data does not end it
+  (no reset of remote link). When it has not ended within
+  `Config.RequestTimeout`, the request fails with
+  `iec102.ErrUnfinishedAnswer` without being sent, and the next one no
+  longer waits for it: what of that answer arrives later than that can
+  be taken by a later request to the same common address.
 - `ree.Session.OnSetTime` receives the time b of C_CS_TA_2 as received;
   checking it is the application's. The session state of `ree.Session`
   follows the last access key received: a C_AC_NA_2 with a wrong key
@@ -214,6 +229,20 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   `iec103.ErrInHandler` at once and is not sent: the link loop that would
   carry its answers waits for the Handler. Issue requests from another
   goroutine.
+- The answers of a time synchronization, of a request for the list of
+  recorded disturbances and of a disturbance transfer carry nothing that
+  tells which request they answer, nor do the measurands that answer a
+  general interrogation. A client request of such a kind that ends before
+  its answer (at its deadline, or because the link went down after it
+  was sent) holds its kind until that answer came, `Close`, or
+  `client.Config.AbandonTimeout` (default: `RequestTimeout`) passed, also
+  when the link is initialized again in the meantime;
+  an answer that arrives later than `RequestTimeout` plus
+  `AbandonTimeout` can be taken by a later request of the same kind. Set
+  `AbandonTimeout` above the equipment's longest answer time.
+  `client.Config.OnEnded` reports late answers and unknown outcomes; read
+  the state again (a general interrogation, a generic read) after an
+  unknown outcome of a command or generic write before acting on it.
 - A generic data element is never split over several ASDUs (the GDD CONT
   bit); long answers are split by element.
 - The 15 s limit on DFC (cl. 6.3) is not enforced.

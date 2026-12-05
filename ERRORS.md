@@ -35,6 +35,7 @@ companion standards add their own layers, described in
 | Station answers with P/N = 1 or cause 44..47 | `*iec104.NegativeError` | stays up |
 | Answer does not arrive before the deadline | wraps `context.DeadlineExceeded` | stays up |
 | Request while the same one is pending | `iec104.ErrBusy` | stays up |
+| Request while an identical one that ended without its answer still waits for it (`client.WithAbandonTimeout`) | wraps `iec104.ErrBusy` and `iec104.ErrPending` | stays up |
 | `Interrogate`, `CounterInterrogate` (`asdu.FreezeRead`) or `ListFiles` answered with more than `WithMaxResult` ASDUs or entries | wraps `telecontrol.ErrResultLimit`, with the results so far | stays up |
 | `GetFile` from a station that announces more than 255 sections | `iec104.ErrProtocol` | stays up |
 | Request method called from the client's `Handler` or state handler | `iec104.ErrInHandler` | stays up |
@@ -45,6 +46,7 @@ companion standards add their own layers, described in
 | `Connect`, the reconnect loop or a request whose client callback (`Dialer`, a `tls.Config` callback, the Handler, the state or start handler) did not return normally | `iec104.ErrClosed`; `Connect`'s error and the "disconnected" notice wrap it and name the callback | closed |
 | `WithTLSCertPolicy`: Revalidate refused the TLS certificate (or panicked), or the connection is not TLS | `iec104.ErrTLSCertificateRefused`, wrapping Revalidate's error; at establishment also `ErrConnectFailed` | closed; reconnected with `WithReconnect` |
 | Peer closed, write or read failed | `iec104.ErrConnectionLost` | closed |
+| The answer of a request that ended without it did not arrive within the abandon timeout (`client.WithAbandonTimeout`) | wraps `iec104.ErrConnectionLost` and `iec104.ErrAnswerOverdue` | closed; reconnected with `WithReconnect` |
 | I frame not acknowledged or U frame not confirmed within `t1` | `iec104.ErrTimeout` | closed |
 | Malformed APDU, sequence error, I frame in STOPDT | `iec104.ErrProtocol` | closed |
 | With IEC 62351-5: more than 1 MiB of security output waits for the peer's acknowledgements | `iec104.ErrProtocol` | closed |
@@ -69,6 +71,8 @@ Defined in package `iec104` and shared by `iec104/client` and `iec104/server`:
 | `ErrTimeout` | `t1` expired; the connection was closed |
 | `ErrProtocol` | The peer violated the protocol; the connection was closed |
 | `ErrBusy` | An identical request, or a conflicting STARTDT/STOPDT, is in progress |
+| `ErrAnswerOverdue` | The client ended the connection because the answer of a request that ended without it did not arrive within the abandon timeout (`client.WithAbandonTimeout`): what is sent on that connection later could be taken for a later request. `ErrAnswerOverdue` wraps nothing; the error the connection ends with wraps both `ErrConnectionLost` and `ErrAnswerOverdue`, and not `ErrClosed` (the application did not close the client; `WithReconnect` reconnects). The ended handler (`client.WithEndedHandler`) is told the request's outcome is unknown |
+| `ErrPending` | An identical request ended without its answer and still waits for it, so that a later request does not take that answer (`client.WithAbandonTimeout`); always wrapped together with `ErrBusy` |
 | `ErrInHandler` | A request method was called from inside the client's `Handler` or state handler, where its answer cannot be delivered |
 | `ErrInvalidOption` | An option value a client or server cannot be constructed with |
 | `ErrCallbackExited` | An application callback ended its goroutine (`runtime.Goexit`) instead of returning; the connection was closed. Reported by `Session.Err`, the state handler, `Metrics.OnDisconnect` and `Observer.Connection` |
@@ -350,7 +354,11 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 Requests of `iec101/client` return `*telecontrol.NegativeError` for a
 negative confirmation or an "unknown ..." cause, `telecontrol.ErrBusy` for a
 request whose answers could not be told apart from a pending identical one,
-an error wrapping `telecontrol.ErrResultLimit` for an interrogation whose
+an error wrapping both `telecontrol.ErrBusy` and `telecontrol.ErrPending`
+while such a request ended without its answer and still waits for it
+(`Config.AbandonTimeout`; `Config.OnEnded` is told of the request when it is
+released, with `telecontrol.ErrAnswerOverdue` when the abandon timeout released
+it), an error wrapping `telecontrol.ErrResultLimit` for an interrogation whose
 answer has more ASDUs than `Config.MaxResult` (with the ASDUs so far), and wrap `context.DeadlineExceeded` when no answer arrives within
 `Config.RequestTimeout`. A request ends at its deadline also while the link
 layer is still repeating its user data; the exchange itself runs to its
@@ -384,7 +392,9 @@ transmission, is not an error: it decodes as `iec103.Raw`.
 | `iec103.ErrResultLimit` | a request that collects more ASDUs than `Config.MaxResult` (`Interrogate`, the generic services, the tags of a disturbance transfer); also a disturbance channel answered with more than `Config.MaxResult` ASDUs 30 that add nothing to the record (no values, or another FAN). The answers so far are returned with it |
 | `iec103.ErrOverflow` | a request missed answers: they arrived faster than it took them, beyond the 1024 ASDUs a request buffers |
 | `iec103.ErrInvalidConfig` | invalid configuration: link address 255, a server without function type (`Config.Fun` 0), a negative `Config.BitRate`, a start cause other than 5 or 6, an invalid `link.Config` |
-| `iec103.ErrBusy` | a request while another of the same kind is pending (command, GI, generic read, generic write, generic GI, disturbance transfer) |
+| `iec103.ErrBusy` | a request while another of the same kind is pending (command, GI, generic read, generic write, generic GI, disturbance transfer, time synchronization, list of recorded disturbances of a function type) |
+| `iec103.ErrPending` | a request of a kind whose answers carry no RII or scan number (GI, time synchronization, list of recorded disturbances of a function type, disturbance transfer) while one that ended before its answer still waits for it, or any request while `client.MaxAbandoned` ended ones do (`Config.AbandonTimeout`); always wrapped together with `iec103.ErrBusy` |
+| `iec103.ErrAnswerOverdue` | in `client.Ended.Err` (`Config.OnEnded`): the answer of a request that ended before it did not come within `Config.AbandonTimeout`; its outcome is unknown. `client.Ended.Err` wraps `iec103.ErrLinkDown` instead when the link went down first |
 | `iec103.ErrNegative` | negative acknowledgement of a command (cause 21), of a generic write (cause 41; the result is returned too), or a disturbance transfer the client acknowledged negatively: tags or a channel aborted by the equipment (TOO 40, 37), incomplete, initial tag states not at position 0, fewer channels than NOC (the record is returned too) |
 | `iec103.ErrAborted` | the protection equipment ended a disturbance transfer with TOO 34 (acknowledged with TOO 65 first) |
 | `server.ErrQueueFull` (`iec103/server`) | a class 1 or class 2 queue is full |
@@ -422,6 +432,7 @@ type.
 | `iec102.ErrLinkDown` | the link could not be initialized, or the station stopped answering during a request (wraps `link.ErrTimeout` or `link.ErrClosed`) |
 | `iec102.ErrClosed` | an operation on a closed client or server, or a request in progress when the client was closed; `Err` wraps it when a callback did not return normally |
 | `iec102.ErrResultLimit` | a request whose answer has more ASDUs than the client's `Config.MaxResult`; the ASDUs so far are returned with it |
+| `iec102.ErrUnfinishedAnswer` | the answer of an earlier request that ended before it was complete did not end within `Config.RequestTimeout`: the request was not sent, and the next one no longer waits for that answer (`Client.StaleTimeouts` counts it) |
 | `iec102.ErrInvalidConfig` | invalid configuration: a link address size other than 1, 2 or `iec102.NoLinkAddr`, a link address that does not fit it, invalid codec parameters or `link.Config` |
 | `iec102.ErrNegative` | the station refused the request: it mirrored it with the P/N bit or a cause 13..18; the error is an `*iec102.RefusedError` with the refusal ASDU and its cause |
 | `server.ErrQueueFull` (`iec102/server`) | the class 2 queue is full |

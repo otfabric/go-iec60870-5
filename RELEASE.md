@@ -1,5 +1,227 @@
 # Release notes
 
+## v0.20.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.19.0
+
+A minor release of how the controlling stations take answers: a
+confirmation, termination or data answer is accepted only for the request
+it answers. A request that returns without its answer (its deadline, its
+result limit, or the end of the link or of the started period after it
+was sent) no longer hands that answer to the next request of its kind: it
+stays registered until the answer has come, an abandon timeout passed,
+the connection ended (IEC 104) or the client was closed, and the
+application is told what became of it. In the IEC 104 client an ended
+request whose answer is overdue ends its connection. Command
+confirmations are compared on the command state and the select/execute
+bit as well. gorelease against v0.19.0 reports compatible additions only;
+behaviours change as listed under Breaking. See
+[docs/upgrading.md](docs/upgrading.md).
+
+### Breaking
+
+New exported identifiers are listed under Added; none is removed or
+changed. See [docs/upgrading.md](docs/upgrading.md) for each item.
+
+- **A request returns `ErrBusy` and `ErrPending` while an ended one of its
+  kind awaits its answer** (IEC 101, IEC 103 and IEC 104 clients,
+  `telecontrol.Requester`). A request that returned without its answer
+  stays registered: its late answer reaches the Handler and the new ended
+  callback (`Config.OnEnded`, `WithEndedHandler`), counted by
+  `StaleDropped`, and is taken by no other request. Meanwhile a request
+  whose answers could not be told apart from it (`telecontrol.Conflicting`:
+  same type, first object address, and the same common address or the
+  broadcast address) returns an error wrapping `ErrBusy` and the new
+  `ErrPending`, and so does every request while 64 ended ones are held.
+  The abandon timeout (`Config.AbandonTimeout`, `WithAbandonTimeout`,
+  `Requester.AbandonTimeout`; default: the request timeout, always
+  finite) releases it, counted by `StaleTimeouts`. Who notices: code that
+  repeats a timed-out request at once. Migration: repeat after the ended
+  event or the abandon timeout; after an unknown outcome read the state
+  of the process first.
+
+  ```go
+  err := c.Command(ctx, ca, cmd)
+  if errors.Is(err, iec104.ErrPending) { // iec101, iec103: telecontrol.ErrPending, iec103.ErrPending
+      // An earlier command to this object may still be confirmed.
+  }
+  ```
+- **IEC 104 client: an overdue answer ends the connection.** When an ended
+  request's abandon timeout expires while its connection is up, the
+  client ends that connection with an error wrapping
+  `iec104.ErrConnectionLost` and `iec104.ErrAnswerOverdue`, logged at Warn
+  ("answer of an ended request overdue, ending the connection") and
+  counted by `Client.StaleTimeouts`: an answer the station sends later
+  arrives on a connection no request uses. The end takes the path of a
+  lost connection: the ended callback is told first, then the state
+  handler; with `WithReconnect` the client connects again, without it it
+  stays disconnected and its requests return an error wrapping
+  `iec104.ErrNotConnected` and that cause. In a `Group` it is the loss of
+  that connection (a switchover to a standby when it was the active one).
+  No option turns it off. Who notices: an application whose station
+  answers later than the request timeout. Migration: set
+  `WithAbandonTimeout` above the station's longest answer time; after a
+  reconnect, interrogate before acting on state.
+
+  ```go
+  c, err := client.New(addr,
+      client.WithRequestTimeout(5*time.Second),
+      client.WithAbandonTimeout(30*time.Second),
+      client.WithReconnect(client.Reconnect{}),
+      client.WithEndedHandler(func(e telecontrol.Ended) { /* outcome */ }),
+  )
+  ```
+- **The end of the link or of the started period holds a request that was
+  sent.** It still returns `iec101.ErrLinkDown`, `iec103.ErrLinkDown` or
+  `iec104.ErrNotStarted`, but after the link is initialized again, or
+  after the next STARTDT on that connection, a request of the same kind
+  returns `ErrBusy` and `ErrPending` until the earlier answer arrives or
+  the abandon timeout passes: the station may still send it. In the IEC
+  104 client the requests held at a switchover stay with the connection
+  the group left. A request made while the link is down still returns
+  `ErrLinkDown`. Migration: retry after the abandon timeout, or watch the
+  late-answer event.
+- **`telecontrol.Requester.FailAll` keeps its name but holds the requests
+  it fails.** Their answers or the abandon timeout release them; the new
+  `Requester.ReleaseAll` releases everything, for a close (the IEC 101
+  client calls it there). Migration: a `Requester` driven by the
+  application calls `ReleaseAll` where it closes and keeps `FailAll` for
+  the loss of the link.
+- **Stricter command matching.** A confirmation of a single, double or
+  regulating step command completes only the request with the same
+  command state and select/execute bit, of a set point only the request
+  with the same select/execute bit, of a bitstring command only the
+  request with the same bitstring; clock synchronization, delay
+  acquisition, read and refusals with an "unknown" cause match by object
+  address (`telecontrol.Mirrored` documents the table). All 2024 station
+  mirrors in the recorded IEC 104 captures still match, among them 162
+  that do not echo the qualifier of command or the set point value. Who notices: a station
+  that confirms a command with another state or select/execute bit than
+  the request's; that confirmation now reaches the Handler and the
+  request ends at its deadline. Migration: none for a conforming station.
+- **IEC 103 client: requests whose answers carry no RII or scan number
+  hold their kind after they end.** A general interrogation, a time
+  synchronization, a request for the list of recorded disturbances (per
+  function type) or a disturbance transfer that ends before its answer
+  stays registered, as above. `ClockSync` and `DisturbanceList` take
+  turns: a concurrent call waits within its context for the one in
+  progress (before, both took the first answer). The general
+  interrogation and time synchronization after link initialization wait
+  for a held one of their kind.
+- **IEC 102 client: an ended answer is drained up to its own end.** The
+  request after one that ended before its answer was complete polls until
+  that answer's termination, refusal, or confirmation or reply (by the
+  ended request's rule), not until the first poll without data; when it
+  has not ended within `Config.RequestTimeout`, the request fails with
+  the new `iec102.ErrUnfinishedAnswer` without being sent, and the next
+  one proceeds. Migration: treat `ErrUnfinishedAnswer` like a timeout and
+  repeat the request.
+
+### Added
+
+- `telecontrol`: `ErrPending`, `ErrAnswerOverdue`, `MaxAbandoned`,
+  `DefaultAbandonTimeout`, `Conflicting`, `type Ended`,
+  `Requester.AbandonTimeout`, `Requester.OnEnded`,
+  `(*Requester).ReleaseAll`, `(*Requester).StaleDropped`,
+  `(*Requester).StaleTimeouts`.
+- `iec101/client`: `Config.AbandonTimeout`, `Config.OnEnded`,
+  `Client.StaleDropped`, `Client.StaleTimeouts`.
+- `iec102.ErrUnfinishedAnswer`; `iec102/client`: `Client.StaleDropped`,
+  `Client.StaleTimeouts`.
+- `iec103.ErrPending`, `iec103.ErrAnswerOverdue`; `iec103/client`:
+  `Config.AbandonTimeout`, `Config.OnEnded`, `type Ended`,
+  `MaxAbandoned`, `Client.StaleDropped`, `Client.StaleTimeouts`.
+- `iec104.ErrPending`, `iec104.ErrAnswerOverdue`; `iec104/client`:
+  `WithAbandonTimeout`, `WithEndedHandler`, `Client.StaleDropped`,
+  `Client.StaleTimeouts`.
+- IEC 104 client: after a connection ended other than by `Close`, a
+  request returns an error wrapping `iec104.ErrNotConnected` and the
+  error the connection ended with, until the next connection.
+
+### Fixed
+
+- IEC 101, IEC 103 and IEC 104 clients: an answer that arrives after its
+  request ended is no longer taken as the answer to a later request of
+  the same kind; a confirmation is accepted only for the exchange it
+  answers.
+- IEC 104 client: with `WithRetry`, a later attempt no longer takes the
+  answer of an earlier one; it waits for that one's release, and after a
+  connection end for the reconnect, within its context.
+- IEC 104 client: file transfers to the same address conflict whatever
+  their type, so one transfer cannot take another's answers.
+- IEC 101 and IEC 104 clients: a request to the broadcast address and an
+  addressed one of the same type and object are no longer outstanding
+  together (one confirmation completed both).
+- IEC 102 client: a station that answered a poll without data in the
+  middle of an answer it was still building had the rest of an ended
+  request's answer returned as part of the next request's answer; a
+  request the station's link layer refused (NACK, link service not
+  functioning or not implemented) no longer makes the next request drain
+  an answer that was never under way.
+- IEC 103 client: a late time synchronization answer, list of recorded
+  disturbances or measurands of an ended general interrogation were
+  taken for the next request of that kind; the RII or scan number of a
+  request whose answer is still awaited is no longer reused.
+
+### Tests
+
+Fail at v0.19.0 (run with the v0.19.0 code, stubs for the new
+identifiers) and pass now:
+
+- `iec104/e2e.TestDelayedAnswersStayWithTheirRequest`: plain, HMAC and
+  AEAD (`WithSecurity`), each with an order-preserving delay of the
+  station's answers beyond and within request timeout plus abandon
+  timeout. Beyond: the connection ends with `ErrAnswerOverdue`, no later
+  request completes with an old answer, the ended event reports the
+  unknown outcome, and with `WithReconnect` the next request succeeds.
+- `iec104/e2e.TestConfirmationOwedAcrossStopDT`: a set point confirmed in
+  the next started period does not complete a later set point to the
+  same object (at v0.19.0 set point 28 completed with the confirmation of
+  18).
+- `iec104/internal/capture.TestRecordedMirrors`: every recorded station
+  mirror (2024) still matches its request, and none of them is taken for
+  one of 1326 other commands (a late ON for OFF, a Select for an
+  Execute); `iec101/internal/capture.TestRecordedMirrors` likewise for
+  the IEC 101 captures.
+- `iec101/e2e.TestLateAnswerNotTakenByNextRequest`,
+  `TestConfirmationAcceptedOnlyForItsCommand`,
+  `TestEndedHeldAcrossLinkReinit` (both modes).
+- `iec103/client.TestLateTimeSyncAnswerNotTakenByNext`,
+  `TestRestOfEndedInterrogationStaysOut`.
+- `iec102/client.TestIdenticalRequestAfterAnAbandonedOne`,
+  `TestAbandonedAnswerPacedPastTheDeadline`,
+  `TestAbandonedAnswerWithAGapIsNotTaken`, `TestUnfinishedAnswerBound`.
+
+Further:
+
+- IEC 104 client: `TestRetryWaitsForEarlierAttempt`,
+  `TestOverdueAnswerEndsTheConnection`, `TestOverdueAnswerWithoutReconnect`,
+  `TestEndedRequestsHeldAcrossStartedPeriods`,
+  `TestWaitingRequestHeldAtStopDT`,
+  `TestGroupSwitchoverKeepsEndedRequestsWithTheirConnection`,
+  `TestFileTransfersConflict`.
+- IEC 103 client: `TestEndedHeldAcrossLinkReinit`,
+  `TestFailedByLinkDownHeld`, `TestTimeSyncsTakeTurns`,
+  `TestInitInterrogationAfterHeld`, `TestEndedCommandOutcome`.
+- `telecontrol`: `TestEndedCommandWaitsForItsConfirmation`,
+  `TestEndedInterrogationTakesTheRestOfItsAnswer`, `TestEndedRequestRelease`,
+  `TestMirroredCommands`, `TestOnEnded`; `FuzzDispatch` now checks that
+  only ended requests are left, until `ReleaseAll`.
+
+### Documentation
+
+- LIMITATIONS.md and docs/iec104/LIMITATIONS.md: what is matched per
+  type, how ended requests are held and released, the residual of the
+  serial clients (an answer later than the request timeout plus the
+  abandon timeout), and that the application reads the state again after
+  an unknown outcome.
+- docs/upgrading.md: v0.20.0, with migration examples.
+- docs/iec104/ARCHITECTURE.md (request matching), TESTING.md (L7),
+  ERRORS.md and docs/api.
+
+---
+
 ## v0.19.0
 
 **Date:** 2026-12-04

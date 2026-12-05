@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
 // stopValue is what a test callback ends with when it does not return
@@ -29,7 +30,8 @@ type notice struct {
 	err   error
 }
 
-// A Handler, state handler or start handler that does not return normally
+// A Handler, state handler, start handler or ended handler that does not
+// return normally
 // is logged with its stack and closes the client: the state handler is
 // told "disconnected" with an error that wraps ErrClosed and names the
 // callback, and the test process goes on.
@@ -42,13 +44,16 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		opts func(notices chan<- notice) []client.Option
+		// trigger, when set, makes the callback run once the client is
+		// connected.
+		trigger func(c *client.Client)
 	}{
 		{"Handler", func(notices chan<- notice) []client.Option {
 			return []client.Option{
 				client.WithHandler(client.HandlerFunc(func(*asdu.ASDU) { panic(stopValue) })),
 				client.WithStateHandler(func(s iec104.State, err error) { notices <- notice{s, err} }),
 			}
-		}},
+		}, nil},
 		{"state handler", func(notices chan<- notice) []client.Option {
 			return []client.Option{client.WithStateHandler(func(s iec104.State, err error) {
 				notices <- notice{s, err}
@@ -56,12 +61,23 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 					panic(stopValue)
 				}
 			})}
-		}},
+		}, nil},
 		{"start handler", func(notices chan<- notice) []client.Option {
 			return []client.Option{
 				client.WithStartHandler(func(context.Context, *client.Client) { panic(stopValue) }),
 				client.WithStateHandler(func(s iec104.State, err error) { notices <- notice{s, err} }),
 			}
+		}, nil},
+		{"ended handler", func(notices chan<- notice) []client.Option {
+			return []client.Option{
+				client.WithEndedHandler(func(telecontrol.Ended) { panic(stopValue) }),
+				client.WithStateHandler(func(s iec104.State, err error) { notices <- notice{s, err} }),
+			}
+		}, func(c *client.Client) {
+			// A command the station answers after its deadline.
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_ = c.Command(ctx, stationCA, asdu.SingleCommand{IOA: ioaSlow})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,6 +96,9 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 			c, err := client.Dial(context.Background(), st.addr, opts...)
 			if err != nil && !errors.Is(err, iec104.ErrClosed) {
 				t.Fatalf("Dial: %v", err)
+			}
+			if tc.trigger != nil {
+				tc.trigger(c)
 			}
 			for {
 				var n notice

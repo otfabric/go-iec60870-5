@@ -413,7 +413,14 @@ func TestUnknownTypeIsMirrored(t *testing.T) {
 
 func TestPendingRequests(t *testing.T) {
 	st := newStation(t)
-	c := dial(t, st.addr)
+	overdue := make(chan error, 1)
+	c := dial(t, st.addr, client.WithAbandonTimeout(300*time.Millisecond),
+		client.WithReconnect(client.Reconnect{MinDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond}),
+		client.WithStateHandler(func(s iec104.State, err error) {
+			if s == iec104.StateConnecting && errors.Is(err, iec104.ErrAnswerOverdue) {
+				overdue <- err
+			}
+		}))
 	ctx := context.Background()
 
 	// The same request cannot be pending twice: its answers would be ambiguous.
@@ -436,7 +443,26 @@ func TestPendingRequests(t *testing.T) {
 	if err := c.Command(short, stationCA, asdu.SingleCommand{IOA: ioaSilent}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("unanswered command: %v, want deadline exceeded", err)
 	}
-	// The slot is free again after the timeout.
+	// The unanswered command waits for its confirmation, which must not
+	// be taken for an identical one's, until the abandon timeout; then the
+	// connection it was sent on ends, and the slot is free again on the
+	// next one.
+	if err := c.Command(ctx, stationCA, asdu.SingleCommand{IOA: ioaSilent}); !errors.Is(err, iec104.ErrBusy) ||
+		!errors.Is(err, iec104.ErrPending) {
+		t.Errorf("command while an identical one waits for its answer: %v, want ErrBusy and ErrPending", err)
+	}
+	select {
+	case err := <-overdue:
+		if !errors.Is(err, iec104.ErrConnectionLost) {
+			t.Errorf("connection ended with %v, want ErrConnectionLost as well", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection of the unanswered command did not end")
+	}
+	if n := c.StaleTimeouts(); n != 1 {
+		t.Errorf("StaleTimeouts %d, want 1", n)
+	}
+	testutil.Eventually(t, "reconnected", func() bool { return c.State() == iec104.StateStarted })
 	go func() { errc <- c.Command(ctx, stationCA, asdu.SingleCommand{IOA: ioaSilent}) }()
 	testutil.Eventually(t, "second silent command", func() bool { return len(st.recorded()) == 4 })
 	_ = c.Close()

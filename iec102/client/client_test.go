@@ -139,6 +139,11 @@ func TestTimeoutAndBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-st.seen
+	// The station never ends that answer: the next request is not sent,
+	// and fails after the bound; the one after it is no longer held.
+	if _, err := c.ReadTime(context.Background()); !errors.Is(err, iec102.ErrUnfinishedAnswer) {
+		t.Fatal(err)
+	}
 	// A second request waits for the first; its own context ends first.
 	first, release := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -154,6 +159,10 @@ func TestTimeoutAndBusy(t *testing.T) {
 	}
 	release()
 	<-done
+	// That request was abandoned in turn, and its answer never ends either.
+	if _, err := c.ReadTime(context.Background()); !errors.Is(err, iec102.ErrUnfinishedAnswer) {
+		t.Fatal(err)
+	}
 	// Closing ends a request in progress.
 	closed := make(chan error, 1)
 	go func() { <-st.seen; closed <- c.Close() }()

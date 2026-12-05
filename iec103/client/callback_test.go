@@ -67,7 +67,7 @@ func pair(t *testing.T, cfg Config, scfg server.Config) (*Client, *server.Server
 // and Err stays nil.
 func TestCloseFromCallbacksSynchronously(t *testing.T) {
 	for _, how := range closeHows {
-		for _, name := range []string{"Handler", "OnState"} {
+		for _, name := range []string{"Handler", "OnState", "OnEnded"} {
 			t.Run(how+"/"+name, func(t *testing.T) {
 				t.Cleanup(leakcheck.Check(t))
 				closed, ready := make(chan error, 1), make(chan struct{})
@@ -75,9 +75,12 @@ func TestCloseFromCallbacksSynchronously(t *testing.T) {
 				var c *Client
 				stop := func() { <-ready; once.Do(func() { closed <- closeBy(how, c) }) }
 				cfg := Config{}
-				if name == "Handler" {
+				switch name {
+				case "Handler":
 					cfg.Handler = func(*iec103.ASDU) { stop() } // the identification after the reset
-				} else {
+				case "OnEnded":
+					endedSoon(&cfg, func(Ended) { stop() })
+				default:
 					cfg.OnState = func(s iec103.State, _ error) {
 						if s == iec103.StateUp {
 							stop()
@@ -86,6 +89,9 @@ func TestCloseFromCallbacksSynchronously(t *testing.T) {
 				}
 				c, _ = pair(t, cfg, server.Config{})
 				close(ready) // c is set
+				if name == "OnEnded" {
+					provokeEnded(t, c)
+				}
 				if err := within(t, closed, "Close from the "+name); err != nil {
 					t.Fatal(err)
 				}
@@ -102,7 +108,7 @@ func TestCloseFromCallbacksSynchronously(t *testing.T) {
 // stack and stops the client only: Done closes, and Err wraps ErrClosed
 // and names the callback.
 func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
-	for _, name := range []string{"Handler", "OnState"} {
+	for _, name := range []string{"Handler", "OnState", "OnEnded"} {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(leakcheck.Check(t))
 			var mu sync.Mutex
@@ -112,9 +118,12 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 				defer mu.Unlock()
 				return logs.Write(p)
 			}), "", 0))}
-			if name == "Handler" {
+			switch name {
+			case "Handler":
 				cfg.Handler = func(*iec103.ASDU) { panic(stopValue) }
-			} else {
+			case "OnEnded":
+				endedSoon(&cfg, func(Ended) { panic(stopValue) })
+			default:
 				cfg.OnState = func(s iec103.State, _ error) {
 					if s == iec103.StateUp {
 						panic(stopValue)
@@ -122,6 +131,9 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 				}
 			}
 			c, _ := pair(t, cfg, server.Config{})
+			if name == "OnEnded" {
+				provokeEnded(t, c)
+			}
 			within(t, c.Done(), "the client to stop")
 			if err := c.Err(); !errors.Is(err, iec103.ErrClosed) || !strings.Contains(err.Error(), name) {
 				t.Errorf("Err = %v, want ErrClosed naming %s", err, name)
@@ -171,7 +183,7 @@ func requests(c *Client, ctx context.Context) map[string]func() error {
 // once, without being sent, instead of waiting for an answer that the
 // goroutine it runs on would have to let through.
 func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
-	for _, name := range []string{"Handler", "OnState"} {
+	for _, name := range []string{"Handler", "OnState", "OnEnded"} {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(leakcheck.Check(t))
 			got, ready := make(chan map[string]error, 1), make(chan struct{})
@@ -190,9 +202,12 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 				})
 			}
 			cfg := Config{}
-			if name == "Handler" {
+			switch name {
+			case "Handler":
 				cfg.Handler = func(*iec103.ASDU) { call() }
-			} else {
+			case "OnEnded":
+				endedSoon(&cfg, func(Ended) { call() })
+			default:
 				cfg.OnState = func(s iec103.State, _ error) {
 					if s == iec103.StateUp {
 						call()
@@ -201,6 +216,9 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 			}
 			c, _ = pair(t, cfg, server.Config{})
 			close(ready) // c is set
+			if name == "OnEnded" {
+				provokeEnded(t, c)
+			}
 			for m, err := range within(t, got, "the requests from the "+name) {
 				if !errors.Is(err, iec103.ErrInHandler) {
 					t.Errorf("%s from the %s: %v, want ErrInHandler", m, name, err)

@@ -16,7 +16,7 @@ IEC 60870-5-102 is request driven: the client polls only while a request is open
 
 A mirror with the P/N bit or a cause 13..18 ends any request with an [\*iec102.RefusedError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#RefusedError). A mirror is an ASDU of the station with the type identification, common address and record address of the request ([iec102.ASDU.Mirrors](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ASDU.Mirrors)) and its information object too: the requested addresses and time range. These procedures are those of the recorded traffic (innoWatt log: C\_AC\_NA\_2 confirmed with cause 7; C\_CI\_NU\_2 confirmed, 744 ASDUs M\_IT\_TK\_2 with cause 5, terminated with cause 10) and of gisce/iec870ree; the Beckhoff TS650x manual describes no application procedure. They are interpretations; see docs/iec102/INTEROPERABILITY.md.
 
-The link is initialized (request status of link, reset of remote link) by [Client.Init](#func-client-init) or the first request, and again after the station stopped answering (link.ErrTimeout, which link.ErrUnexpected also wraps when only answers to something else came until the last time-out). Requests run one at a time; a second waits. A request that ends before its answer is complete (its context ended, or the link failed) leaves the rest of that answer at the station: the next request first polls the station until it has no more data and drops what of it belongs to its common address, so that it is not taken for the next answer.
+The link is initialized (request status of link, reset of remote link) by [Client.Init](#func-client-init) or the first request, and again after the station stopped answering (link.ErrTimeout, which link.ErrUnexpected also wraps when only answers to something else came until the last time-out). Requests run one at a time; a second waits. A request that ends before its answer is complete (its context ended, or the link failed) leaves the rest of that answer at the station: the next request first polls the station until that answer has ended (its termination, its confirmation or its reply, by the rule of the abandoned request, or a refusal) and drops what of it arrives, so that it is never taken for the next answer. A poll the station answers without data does not end it: a station may still be building the answer. When the answer does not end within Config.RequestTimeout, the request fails with [iec102.ErrUnfinishedAnswer](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrUnfinishedAnswer) without being sent, and the next request no longer waits for it. [Client.StaleDropped](#func-client-staledropped) and [Client.StaleTimeouts](#func-client-staletimeouts) count both. A request the station's link layer refuses (NACK, link service not functioning or not implemented) leaves nothing behind.
 
 ## Constants
 
@@ -43,8 +43,13 @@ type Client struct {
 
 	// one request at a time
 
-	// dirty is set when a request to common address dirtyCA ended before
-	// its answer was complete: the next request drains the station first.
+	// abandoned is the request that ended before its answer was complete,
+	// nil when there is none: the next request first takes the rest of
+	// that answer from the station, up to its end (see drain).
+
+	// staleDropped counts the ASDUs of abandoned answers dropped;
+	// staleTimeouts the requests that failed because one did not end
+	// within the bound.
 
 	// tail completes the close once deliver, the notifier and the link
 	// have ended. Their close comes in two steps: once deliver and the
@@ -169,7 +174,7 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 
 Request sends a and collects the station's answers until the request is complete by rule until. It returns every ASDU of the station's common address received meanwhile, the mirrors included. A refusal returns the answers so far and an [\*iec102.RefusedError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#RefusedError). An answer of more ASDUs than Config.MaxResult ends the request with the ASDUs so far and an error wrapping [iec102.ErrResultLimit](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrResultLimit).
 
-When an earlier request ended before its answer was complete, Request first polls the station until it reports no more data, dropping what of that answer arrives (ASDUs of other common addresses still reach the Handler); the rest of an abandoned answer is never returned as the answer of this request.
+When an earlier request ended before its answer was complete, Request first polls the station until that answer has ended, dropping what of it arrives (ASDUs of other common addresses still reach the Handler); the rest of an abandoned answer is never returned as the answer of this request. When it does not end within Config.RequestTimeout, Request fails with [iec102.ErrUnfinishedAnswer](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrUnfinishedAnswer) and sends nothing.
 
 #### func (Client) Shutdown
 
@@ -178,6 +183,22 @@ func (c *Client) Shutdown(ctx context.Context) error
 ```
 
 Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+
+#### func (Client) StaleDropped
+
+```go
+func (c *Client) StaleDropped() uint64
+```
+
+StaleDropped returns how many ASDUs of answers that their request did not wait for (its context ended, or the link failed, before the answer was complete) the client dropped since it started, so that they were not taken for the answer of a later request.
+
+#### func (Client) StaleTimeouts
+
+```go
+func (c *Client) StaleTimeouts() uint64
+```
+
+StaleTimeouts returns how many requests failed with [iec102.ErrUnfinishedAnswer](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrUnfinishedAnswer) since the client started: the rest of an earlier answer had not ended within Config.RequestTimeout.
 
 #### func (Client) State
 

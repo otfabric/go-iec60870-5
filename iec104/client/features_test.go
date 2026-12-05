@@ -128,12 +128,33 @@ func TestRetryOfIdempotentRequests(t *testing.T) {
 	st := newFlaky(t, 2)
 	m := &requestLog{}
 	// The timeout is generous so that a loaded machine does not turn an
-	// answered attempt into a further retry.
+	// answered attempt into a further retry. An unanswered attempt ends
+	// its connection when its short abandon timeout passes; the client
+	// connects anew, and an attempt that finds it reconnecting is retried
+	// as well.
+	var starts atomic.Int64 // connections with data transfer started
 	c := dial(t, st.addr, client.WithMetrics(m), client.WithRequestTimeout(400*time.Millisecond),
-		client.WithRetry(client.Retry{Attempts: 4, Backoff: 10 * time.Millisecond}))
+		client.WithAbandonTimeout(50*time.Millisecond),
+		client.WithReconnect(client.Reconnect{MinDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond}),
+		client.WithRetry(client.Retry{Attempts: 50, Backoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}),
+		client.WithStateHandler(func(s iec104.State, _ error) {
+			if s == iec104.StateStarted {
+				starts.Add(1)
+			}
+		}))
 	ctx := context.Background()
+	// unanswered runs a request the station does not answer and waits
+	// until its connection has ended and the client has started another.
+	unanswered := func(what string, request func()) {
+		t.Helper()
+		ended, before := c.StaleTimeouts(), starts.Load()
+		request()
+		testutil.Eventually(t, what+": the connection ended and another started", func() bool {
+			return c.StaleTimeouts() == ended+1 && starts.Load() > before && c.State() == iec104.StateStarted
+		})
+	}
 
-	// The first two reads go unanswered; the third attempt succeeds.
+	// The first two reads go unanswered; the third one sent succeeds.
 	a, err := c.Read(ctx, 1, 10)
 	if err != nil {
 		t.Fatalf("Read: %v", err)
@@ -142,11 +163,14 @@ func TestRetryOfIdempotentRequests(t *testing.T) {
 		t.Errorf("answered by attempt %d, station saw %d reads", v, st.count(asdu.C_RD_NA_1))
 	}
 	requests, retries, done, last := m.snapshot()
-	if requests != 1 || retries != 2 || done != 1 || last != nil {
+	if requests != 1 || retries < 2 || done != 1 || last != nil {
 		t.Errorf("metrics: %d requests, %d retries, %d done, last error %v", requests, retries, done, last)
 	}
 	if m.remotes[0] == nil || m.remotes[0].String() != st.addr {
 		t.Errorf("metrics remote = %v, want %s", m.remotes[0], st.addr)
+	}
+	if n := c.StaleTimeouts(); n != 2 {
+		t.Errorf("StaleTimeouts %d after two unanswered reads, want 2", n)
 	}
 
 	// An interrogation is retried too, and returns only the data of the
@@ -157,20 +181,41 @@ func TestRetryOfIdempotentRequests(t *testing.T) {
 	}
 
 	// A command is never repeated: the station saw it once.
-	if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1, Value: true}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("unanswered command: %v, want deadline exceeded", err)
-	}
+	testutil.Eventually(t, "started", func() bool { return c.State() == iec104.StateStarted })
+	released := c.StaleTimeouts() // the unanswered attempts above
+	unanswered("command", func() {
+		if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1, Value: true}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("unanswered command: %v, want deadline exceeded", err)
+		}
+	})
 	if n := st.count(asdu.C_SC_NA_1); n != 1 {
 		t.Errorf("station saw the command %d times, want 1", n)
 	}
 	// Neither is a clock synchronization or a counter freeze.
-	_ = c.ClockSync(ctx, 1, time.Now())
+	unanswered("clock synchronization", func() { _ = c.ClockSync(ctx, 1, time.Now()) })
+	beforeFreeze := starts.Load()
 	_, _ = c.CounterInterrogate(ctx, 1, asdu.CounterGeneral, asdu.FreezeWithReset)
 	if st.count(asdu.C_CS_NA_1) != 1 || st.count(asdu.C_CI_NA_1) != 1 {
 		t.Errorf("clock sync sent %d times, counter freeze %d times, want 1 each",
 			st.count(asdu.C_CS_NA_1), st.count(asdu.C_CI_NA_1))
 	}
-	// A plain counter read is: one attempt was used up above.
+	// A plain counter read is, but not while the unanswered freeze waits
+	// for its confirmation, which could be taken for the read's: until
+	// then it is refused at once. Then the read is repeated (one attempt
+	// was used up above), each attempt after the earlier one's wait.
+	_, err = c.CounterInterrogate(ctx, 1, asdu.CounterGeneral, asdu.FreezeRead)
+	if !errors.Is(err, iec104.ErrBusy) || !errors.Is(err, iec104.ErrPending) || st.count(asdu.C_CI_NA_1) != 1 {
+		t.Errorf("counter read while the freeze waits: %v, want ErrBusy and ErrPending", err)
+	}
+	// StaleTimeouts counts the expiry; the end of the connection, which
+	// releases the freeze, follows: wait for the next connection.
+	testutil.Eventually(t, "the unanswered requests released", func() bool {
+		return c.StaleTimeouts() == released+3 && starts.Load() > beforeFreeze && c.State() == iec104.StateStarted
+	})
+	// The station confirms a counter read and sends nothing more: bounded
+	// by the caller's context, every attempt fails.
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
 	if _, err := c.CounterInterrogate(ctx, 1, asdu.CounterGeneral, asdu.FreezeRead); err != nil && st.count(asdu.C_CI_NA_1) < 3 {
 		t.Errorf("counter read not retried: %v after %d attempts", err, st.count(asdu.C_CI_NA_1))
 	}
@@ -189,29 +234,35 @@ func TestRetryStopsWhereItShould(t *testing.T) {
 	}
 
 	// The caller's context ends the retries, whatever is left of them.
+	// Every unanswered attempt ends its connection at its abandon timeout
+	// (the request timeout); an attempt that finds the client reconnecting
+	// fails with ErrNotConnected.
 	silent := newFlaky(t, 1000)
-	c2 := dial(t, silent.addr, client.WithMetrics(m), client.WithRequestTimeout(60*time.Millisecond),
+	again := client.WithReconnect(client.Reconnect{MinDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond})
+	c2 := dial(t, silent.addr, client.WithMetrics(m), client.WithRequestTimeout(60*time.Millisecond), again,
 		client.WithRetry(client.Retry{Attempts: 100, Backoff: 20 * time.Millisecond}))
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	begin := time.Now()
 	_, err := c2.Read(ctx, 1, 10)
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(begin) > 2*time.Second {
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, iec104.ErrNotConnected) || time.Since(begin) > 2*time.Second {
 		t.Errorf("Read against a silent station: %v after %s", err, time.Since(begin))
 	}
-	if n := silent.count(asdu.C_RD_NA_1); n < 2 || n > 6 {
+	if n := silent.count(asdu.C_RD_NA_1); n < 1 || n > 6 {
 		t.Errorf("silent station saw %d reads in 300ms with 60ms attempts", n)
 	}
 
 	// The attempts are exhausted: the last error is returned.
-	c3 := dial(t, silent.addr, client.WithRequestTimeout(40*time.Millisecond),
+	m3 := &requestLog{}
+	c3 := dial(t, silent.addr, client.WithMetrics(m3), client.WithRequestTimeout(40*time.Millisecond), again,
 		client.WithRetry(client.Retry{Attempts: 2, Backoff: 5 * time.Millisecond}))
 	before := silent.count(asdu.C_IC_NA_1)
-	if _, err := c3.Interrogate(context.Background(), 1, asdu.QOIStation); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Interrogate: %v", err)
+	_, err = c3.Interrogate(context.Background(), 1, asdu.QOIStation)
+	if _, retries, _, last := m3.snapshot(); err == nil || !errors.Is(last, err) || retries != 1 {
+		t.Errorf("Interrogate: %v after %d retries, last attempt %v", err, retries, last)
 	}
-	if n := silent.count(asdu.C_IC_NA_1) - before; n != 2 {
-		t.Errorf("%d attempts, want 2", n)
+	if n := silent.count(asdu.C_IC_NA_1) - before; n < 1 || n > 2 {
+		t.Errorf("%d attempts, want 1 or 2", n)
 	}
 
 	// Closing the client ends a retry that is waiting.
@@ -265,17 +316,23 @@ func TestCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancellation did not end the request")
 	}
-	// The connection is unaffected and the request slot is free again.
+	// The connection is unaffected. The cancelled interrogation waits for
+	// its answer, which must not be taken for an identical one's: until
+	// then such a request is refused.
 	if c.State() != iec104.StateStarted {
 		t.Errorf("state after cancellation: %s", c.State())
 	}
 	if err := c.TestLink(context.Background()); err != nil {
 		t.Errorf("TestLink after cancellation: %v", err)
 	}
+	if _, err := c.Interrogate(context.Background(), 1, asdu.QOIStation); !errors.Is(err, iec104.ErrBusy) ||
+		!errors.Is(err, iec104.ErrPending) {
+		t.Errorf("Interrogate while the cancelled one waits for its answer: %v, want ErrBusy and ErrPending", err)
+	}
 	done, cancel2 := context.WithCancel(context.Background())
 	cancel2()
-	if _, err := c.Interrogate(done, 1, asdu.QOIStation); !errors.Is(err, context.Canceled) {
-		t.Errorf("Interrogate with a cancelled context: %v", err)
+	if _, err := c.Read(done, 1, 10); !errors.Is(err, context.Canceled) {
+		t.Errorf("Read with a cancelled context: %v", err)
 	}
 	if err := c.Connect(done); !errors.Is(err, iec104.ErrBusy) {
 		t.Errorf("Connect on a connected client: %v", err)

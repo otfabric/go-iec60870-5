@@ -381,7 +381,10 @@ func TestConcurrentControl(t *testing.T) {
 	transports(t, func(t *testing.T, l *link) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		c := l.dial(t, client.WithRequestTimeout(2*time.Second))
+		// Requests that a STOPDT of the storm failed stay held for their
+		// answers, which this station may never send: the abandon timeout
+		// would end the connection.
+		c := l.dial(t, client.WithRequestTimeout(2*time.Second), client.WithAbandonTimeout(time.Minute))
 		session := onlySession(t, l.st.Server)
 
 		var calls atomic.Int64
@@ -435,7 +438,13 @@ func TestConcurrentControl(t *testing.T) {
 			if err := c.StartDT(ctx); err != nil {
 				t.Fatalf("round %d: StartDT after the storm: %v", round, err)
 			}
-			if _, err := c.Interrogate(ctx, l.ca, asdu.QOIStation); err != nil {
+			if err := c.TestLink(ctx); err != nil {
+				t.Fatalf("round %d: TestLink after the storm: %v", round, err)
+			}
+			// An interrogation that a STOPDT of the storm failed stays
+			// held until its answer arrives; this station does not send
+			// what it handles while data transfer is stopped.
+			if _, err := c.Interrogate(ctx, l.ca, asdu.QOIStation); err != nil && !errors.Is(err, iec104.ErrPending) {
 				t.Fatalf("round %d: Interrogate after the storm: %v", round, err)
 			}
 		}
@@ -620,20 +629,47 @@ func TestSwitchoverStaysInStep(t *testing.T) {
 	}
 }
 
-// A request that is waiting when data transfer stops is over: the station
-// cannot answer it any more. It fails at once, not at its timeout; an answer
-// that arrived before the stop is still delivered; and requests of the next
-// started period are left alone.
+// A request that is waiting when data transfer stops fails at once, not at
+// its timeout, and stays held: the station answers it once data transfer
+// is started again, and that answer is taken by no request of the next
+// started period. An answer that arrived before the stop is still
+// delivered.
 func TestPendingRequestsWhenTransferStops(t *testing.T) {
 	var silent atomic.Bool
-	var unanswered atomic.Int64
+	var mu sync.Mutex
+	var unanswered []*asdu.ASDU
+	var session *server.Session
+	answer := func(s *server.Session, req *asdu.ASDU, v int16) error {
+		return s.Send(s.Context(), asdu.New(asdu.CauseRequest, req.CommonAddr,
+			asdu.MeasuredScaled{IOA: req.First().Address(), Value: v}))
+	}
+	// owe sends an answer that a stop prevented once data transfer is
+	// started again, with a value that no request of that period is
+	// answered with.
+	owe := func(s *server.Session, req *asdu.ASDU) {
+		for {
+			for !s.Started() {
+				select {
+				case <-s.Context().Done():
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if err := answer(s, req, -1); !errors.Is(err, iec104.ErrNotStarted) {
+				return
+			}
+		}
+	}
 	_, addr := serve(t, server.HandlerFunc(func(s *server.Session, req *asdu.ASDU) {
 		if silent.Load() {
-			unanswered.Add(1)
-			return // never answered
+			mu.Lock()
+			unanswered, session = append(unanswered, req), s
+			mu.Unlock()
+			return // answered by the test, in the next started period
 		}
-		_ = s.Send(s.Context(), asdu.New(asdu.CauseRequest, req.CommonAddr,
-			asdu.MeasuredScaled{IOA: req.First().Address(), Value: 7}))
+		if err := answer(s, req, 7); errors.Is(err, iec104.ErrNotStarted) {
+			go owe(s, req)
+		}
 	}))
 	ctx := context.Background()
 	c := connect(t, addr, client.WithRequestTimeout(30*time.Second))
@@ -641,7 +677,6 @@ func TestPendingRequestsWhenTransferStops(t *testing.T) {
 	for round := range 50 {
 		// Unanswered requests, then STOPDT.
 		silent.Store(true)
-		unanswered.Store(0)
 		const waiting = 5
 		errs := make(chan error, waiting)
 		for i := range waiting {
@@ -650,7 +685,11 @@ func TestPendingRequestsWhenTransferStops(t *testing.T) {
 				errs <- err
 			}()
 		}
-		testutil.Eventually(t, "the requests at the station", func() bool { return unanswered.Load() == waiting })
+		testutil.Eventually(t, "the requests at the station", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(unanswered) == waiting
+		})
 		begin := time.Now()
 		if err := c.StopDT(ctx); err != nil {
 			t.Fatalf("round %d: StopDT: %v", round, err)
@@ -666,27 +705,42 @@ func TestPendingRequestsWhenTransferStops(t *testing.T) {
 			}
 		}
 
-		// The next started period: its requests are answered, whatever the
-		// end of the previous period is still doing.
+		// The next started period: the held requests keep their answers
+		// from its requests.
 		silent.Store(false)
 		if err := c.StartDT(ctx); err != nil {
 			t.Fatalf("round %d: StartDT: %v", round, err)
 		}
+		if _, err := c.Read(ctx, 1, 100); !errors.Is(err, iec104.ErrPending) {
+			t.Fatalf("round %d: Read of a held address: %v, want ErrPending", round, err)
+		}
+		mu.Lock()
+		for _, req := range unanswered {
+			_ = answer(session, req, -1)
+		}
+		unanswered = nil
+		mu.Unlock()
 		for i := range 5 {
 			a, err := c.Read(ctx, 1, asdu.IOA(200+i))
 			if err != nil || a.First().(asdu.MeasuredScaled).Value != 7 {
 				t.Fatalf("round %d: Read in the new period: %v", round, err)
 			}
 		}
+		testutil.Eventually(t, "the late answers", func() bool { return c.StaleDropped() == uint64(waiting*(round+1)) })
 	}
 
 	// An answer that is already there when the stop comes is not lost: the
-	// station confirms the stop after its last I frame.
+	// station confirms the stop after its last I frame. One the stop
+	// prevented, the station sends in the next started period: the read it
+	// answers is held for it, and no later read takes it.
 	lost := 0
 	for i := range 300 {
 		got := make(chan error, 1)
 		go func() {
-			_, err := c.Read(ctx, 1, 300)
+			a, err := c.Read(ctx, 1, 300)
+			if err == nil && a.First().(asdu.MeasuredScaled).Value != 7 {
+				err = fmt.Errorf("answered with %d, the answer of an earlier read", a.First().(asdu.MeasuredScaled).Value)
+			}
 			got <- err
 		}()
 		if i%2 == 0 {
@@ -699,7 +753,11 @@ func TestPendingRequestsWhenTransferStops(t *testing.T) {
 		case err == nil:
 		case errors.Is(err, iec104.ErrNotStarted):
 			// The stop won: the request never went out, or the station
-			// could not answer any more.
+			// had not answered yet.
+			lost++
+		case errors.Is(err, iec104.ErrPending):
+			// The read a stop failed before is still held: the station
+			// has not sent its answer in this started period yet.
 			lost++
 		default:
 			t.Fatalf("iteration %d: Read racing STOPDT: %v", i, err)
@@ -708,6 +766,7 @@ func TestPendingRequestsWhenTransferStops(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Logf("%d of 300 reads did not beat the stop", lost)
 	if lost == 300 {
 		t.Error("no read ever beat the stop: the race was not exercised")
 	}

@@ -9,6 +9,15 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 )
 
+// reconnected ends the waits of awaitReconnect: the connection is back,
+// or the client stopped re-establishing it. The caller holds c.mu.
+func (c *Client) reconnected() {
+	if c.back != nil {
+		close(c.back)
+		c.back = nil
+	}
+}
+
 // reconnectLoop re-establishes a lost connection with exponential backoff
 // and equal jitter. It runs until a connection is established or the client
 // is closed. The caller has set c.dialing and taken its hold on
@@ -35,6 +44,7 @@ func (c *Client) reconnectLoop() {
 			c.mu.Lock()
 			c.dialing = false
 			c.phase = PhaseIdle
+			c.reconnected()
 			c.mu.Unlock()
 			c.setState(context.Background(), iec104.StateDisconnected, c.failure())
 			return

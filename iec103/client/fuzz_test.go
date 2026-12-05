@@ -24,7 +24,8 @@ import (
 // 2 (command), 3 (generic read) and 4 (general interrogation of generic
 // data) in that order, so the seeds can answer them. It checks that
 // nothing panics, that every request returns by its deadline and that no
-// waiter is left behind.
+// waiter is left behind: those of requests that ended before their answer
+// are held until the abandon timeout, and released then.
 func FuzzReceive(f *testing.F) {
 	enc := func(as ...*iec103.ASDU) []byte {
 		var out []byte
@@ -70,7 +71,7 @@ func FuzzReceive(f *testing.F) {
 			rs := serialline.NewRawSecondary(serialline.NewPeer(t, b, ft12.Params{AddrSize: 1}), 3)
 			rs.Start()
 			c, err := New(a, Config{Link: link.Config{Timeout: 50 * time.Millisecond}, LinkAddr: 3, NoInitGI: true, NoInitTimeSync: true,
-				PollInterval: time.Millisecond, Handler: func(*iec103.ASDU) {}})
+				PollInterval: time.Millisecond, AbandonTimeout: 100 * time.Millisecond, Handler: func(*iec103.ASDU) {}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,8 +113,17 @@ func FuzzReceive(f *testing.F) {
 			synctest.Wait() // the disturbance transfer sent the orders the data called for
 			cancel()
 			wg.Wait()
+			c.mu.Lock()
+			for w := range c.waiters {
+				if !w.held {
+					t.Errorf("waiter of a returned request left, not held: %v", w.req)
+				}
+			}
+			c.mu.Unlock()
+			time.Sleep(c.cfg.AbandonTimeout + 10*time.Millisecond)
+			synctest.Wait()
 			if n := waiters(); n != 0 {
-				t.Fatalf("%d waiters left", n)
+				t.Fatalf("%d waiters left after the abandon timeout", n)
 			}
 		})
 	})

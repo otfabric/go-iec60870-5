@@ -4,7 +4,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/otfabric/go-iec60870-5/iec103"
@@ -15,21 +17,36 @@ import (
 // of the ASDU 23 the equipment answers with. The equipment also sends
 // ASDU 23 on its own (a new disturbance, after a transfer, after a general
 // interrogation, clause 7.4.7); those reach the Handler.
-func (c *Client) DisturbanceList(ctx context.Context, fun iec103.FunctionType) ([]iec103.RecordedFault, error) {
+//
+// The list carries nothing that tells which request it answers: there is
+// one request for a list at a time, a concurrent call waits for its turn
+// (within its context), and one called while an earlier one for the same
+// function type that ended before its answer still waits for it returns
+// an error wrapping [iec103.ErrBusy] and [iec103.ErrPending] (see
+// Config.AbandonTimeout).
+func (c *Client) DisturbanceList(ctx context.Context, fun iec103.FunctionType) (_ []iec103.RecordedFault, err error) {
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
-	w, err := c.request(ctx, iec103.New(iec103.CauseDisturbanceData, c.ca, fun, 0, iec103.DisturbanceOrder{TOO: iec103.TOORequestList}),
-		func(a *iec103.ASDU) bool {
-			return a.CommonAddr == c.ca && a.Fun == fun && a.Type == iec103.TypeDisturbanceList && a.Cause == iec103.CauseDisturbanceData
-		})
+	done, err := c.turn(ctx, c.listTurn)
 	if err != nil {
 		return nil, err
 	}
-	defer c.unwatch(w)
+	defer done()
+	w, err := c.request(ctx, iec103.New(iec103.CauseDisturbanceData, c.ca, fun, 0, iec103.DisturbanceOrder{TOO: iec103.TOORequestList}),
+		fmt.Sprintf("list of recorded disturbances FUN %d", fun), -1,
+		func(a *iec103.ASDU) bool {
+			return a.CommonAddr == c.ca && a.Fun == fun && a.Type == iec103.TypeDisturbanceList && a.Cause == iec103.CauseDisturbanceData
+		}, nil)
+	if err != nil {
+		return nil, err
+	}
+	answered := false
+	defer func() { c.settle(w, answered, err) }()
 	a, err := c.wait(ctx, w)
 	if err != nil {
 		return nil, fmt.Errorf("iec103: list of recorded disturbances: %w", err)
 	}
+	answered = true
 	return a.Body.(iec103.DisturbanceList).Faults, nil
 }
 
@@ -41,11 +58,31 @@ type transfer struct {
 	fun iec103.FunctionType
 	tov uint8
 	fan uint16
+	// awaiting are the types the transfer waits for (see ends).
+	awaiting []iec103.TypeID
+}
+
+func (t *transfer) orderASDU(ack bool, too iec103.TOO, acc uint8) *iec103.ASDU {
+	return iec103.New(iec103.CauseDisturbanceData, t.c.ca, t.fun, 0,
+		iec103.DisturbanceOrder{Ack: ack, TOO: too, TOV: t.tov, FAN: t.fan, ACC: acc})
 }
 
 func (t *transfer) order(ack bool, too iec103.TOO, acc uint8) error {
-	return t.c.Send(t.ctx, iec103.New(iec103.CauseDisturbanceData, t.c.ca, t.fun, 0,
-		iec103.DisturbanceOrder{Ack: ack, TOO: too, TOV: t.tov, FAN: t.fan, ACC: acc}))
+	return t.c.Send(t.ctx, t.orderASDU(ack, too, acc))
+}
+
+// ends reports whether a completes the answer the transfer waited for
+// when it ended: an end of transmission (ASDU 31) of its fault, or the
+// single ASDU it waited for. Tags and disturbance values come in series
+// that an ASDU 31 ends.
+func (t *transfer) ends(a *iec103.ASDU) bool {
+	if e, ok := a.Body.(iec103.EndOfTransmission); ok {
+		return e.FAN == t.fan
+	}
+	if slices.Contains(t.awaiting, iec103.TypeTags) || slices.Contains(t.awaiting, iec103.TypeDisturbanceValues) {
+		return false
+	}
+	return slices.Contains(t.awaiting, a.Type)
 }
 
 // next returns the next ASDU of the transfer of one of the given types; an
@@ -57,6 +94,7 @@ func (t *transfer) order(ack bool, too iec103.TOO, acc uint8) error {
 // of the disturbance data is acknowledged) and returns
 // [iec103.ErrAborted].
 func (t *transfer) next(types ...iec103.TypeID) (*iec103.ASDU, error) {
+	t.awaiting = types
 	for {
 		a, err := t.c.wait(t.ctx, t.w)
 		if err != nil {
@@ -118,22 +156,27 @@ func (t *transfer) next(types ...iec103.TypeID) (*iec103.ASDU, error) {
 // values that add nothing to the record (no values, or another fault)
 // count against Config.MaxResult per channel: beyond it the transfer ends
 // with an error wrapping [iec103.ErrResultLimit].
-func (c *Client) Disturbance(ctx context.Context, fun iec103.FunctionType, fan uint16) (*iec103.Disturbance, error) {
+func (c *Client) Disturbance(ctx context.Context, fun iec103.FunctionType, fan uint16) (_ *iec103.Disturbance, err error) {
 	if err := lock(&c.distMu); err != nil {
 		return nil, err
 	}
 	defer c.distMu.Unlock()
 	ctx, cancel := c.bound(ctx)
 	defer cancel()
-	w, err := c.watch(func(a *iec103.ASDU) bool {
+	w, err := c.watch("disturbance data transfer", func(a *iec103.ASDU) bool {
 		return a.CommonAddr == c.ca && a.Fun == fun && a.Cause == iec103.CauseDisturbanceData &&
 			a.Type >= iec103.TypeDisturbanceReady && a.Type <= iec103.TypeEndOfTransmission
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer c.unwatch(w)
 	t := &transfer{c: c, ctx: ctx, w: w, fun: fun, tov: iec103.TOVInstantaneous, fan: fan}
+	w.req = t.orderASDU(false, iec103.TOOSelectFault, iec103.ACCGlobal)
+	w.ends = t.ends
+	defer func() {
+		// A transfer that ran to its end, positive or not, has its answer.
+		c.settle(w, errors.Is(err, iec103.ErrNegative) || errors.Is(err, iec103.ErrAborted), err)
+	}()
 	rec, err := t.run()
 	if err != nil {
 		return rec, fmt.Errorf("iec103: disturbance data FAN %d: %w", fan, err)

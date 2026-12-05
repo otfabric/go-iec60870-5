@@ -32,6 +32,12 @@ const BroadcastAddr = 255
 
 BroadcastAddr is the link address of send/no reply to all stations (clause 6.2.3).
 
+```go
+const MaxAbandoned = 64
+```
+
+MaxAbandoned is how many requests that ended before their answer a client holds at a time (see Config.AbandonTimeout): while it holds as many, a new request returns an error wrapping [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy) and [iec103.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrPending).
+
 ## Types
 
 ### type Client
@@ -49,6 +55,12 @@ type Client struct {
 	// last ASDU 5 per cause
 
 	// RII and SCN
+	// staleDropped counts the ASDUs taken by ended requests,
+	// staleTimeouts the ended requests released by AbandonTimeout.
+
+	// syncTurn and listTurn hold the time synchronization and the request
+	// for a list of recorded disturbances in progress: the answers carry
+	// nothing that tells two of them apart, so they take turns.
 
 	// tail completes the close on the last of the client's goroutines:
 	// deliver, the link loop, the initialization after a reset, and the
@@ -99,10 +111,12 @@ BroadcastClockSync sends ASDU 6 with the global common address to link address 2
 #### func (Client) ClockSync
 
 ```go
-func (c *Client) ClockSync(ctx context.Context, t time.Time) (cp.Timestamp, error)
+func (c *Client) ClockSync(ctx context.Context, t time.Time) (_ cp.Timestamp, err error)
 ```
 
 ClockSync synchronizes the clock of the protection equipment with an addressed ASDU 6 (send/confirm, clause 7.4.2) and returns the time of the ASDU 6 it answers with: the time of the command, corrected by the equipment for transmission and processing. The command carries t advanced by the time it waited for the link, the time of its transmission.
+
+The answer carries nothing that tells which synchronization it answers: one runs at a time, a concurrent call waits for its turn (within its context), and one called while an earlier one that ended before its answer still waits for it returns an error wrapping [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy) and [iec103.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrPending) (see Config.AbandonTimeout).
 
 #### func (Client) Close
 
@@ -117,7 +131,7 @@ Called from a callback (the Handler, OnState, the link's OnFrame, OnDiscard and 
 #### func (Client) Command
 
 ```go
-func (c *Client) Command(ctx context.Context, fun iec103.FunctionType, inf iec103.InfoNumber, dco iec103.DPI) error
+func (c *Client) Command(ctx context.Context, fun iec103.FunctionType, inf iec103.InfoNumber, dco iec103.DPI) (err error)
 ```
 
 Command sends a general command (ASDU 20, clause 7.4.4) and waits for its acknowledgement: ASDU 1 with the same FUN and INF, cause 20 or 21 and the command's RII as SIN. A negative acknowledgement returns an error wrapping [iec103.ErrNegative](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrNegative). The change of state the command causes follows with cause 12 and reaches the Handler. Clause 7.4.4 allows one command procedure at a time: a second concurrent call returns [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy). A command that [iec103.CommandAllowed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#CommandAllowed) refuses (DCO 0 or 3, OFF where table 17 defines only ON, or an INF outside table 17 with a compatible function type) returns [iec103.ErrInvalid](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrInvalid).
@@ -133,7 +147,7 @@ CommonAddr returns the common address of ASDU the client uses.
 #### func (Client) Disturbance
 
 ```go
-func (c *Client) Disturbance(ctx context.Context, fun iec103.FunctionType, fan uint16) (*iec103.Disturbance, error)
+func (c *Client) Disturbance(ctx context.Context, fun iec103.FunctionType, fan uint16) (_ *iec103.Disturbance, err error)
 ```
 
 Disturbance transfers the recorded disturbance fan of function type fun with the procedure of clause 7.4.7 (figure 10):
@@ -151,10 +165,12 @@ The record holds at most what the ASDU 26 announced: NOC channels of NOE values 
 #### func (Client) DisturbanceList
 
 ```go
-func (c *Client) DisturbanceList(ctx context.Context, fun iec103.FunctionType) ([]iec103.RecordedFault, error)
+func (c *Client) DisturbanceList(ctx context.Context, fun iec103.FunctionType) (_ []iec103.RecordedFault, err error)
 ```
 
 DisturbanceList requests the list of recorded disturbances of function type fun (ASDU 24 with TOO 24, clause 7.2.6.26) and returns the faults of the ASDU 23 the equipment answers with. The equipment also sends ASDU 23 on its own (a new disturbance, after a transfer, after a general interrogation, clause 7.4.7); those reach the Handler.
+
+The list carries nothing that tells which request it answers: there is one request for a list at a time, a concurrent call waits for its turn (within its context), and one called while an earlier one for the same function type that ended before its answer still waits for it returns an error wrapping [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy) and [iec103.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrPending) (see Config.AbandonTimeout).
 
 #### func (Client) Done
 
@@ -175,7 +191,7 @@ Err returns the error that stopped the client: the transport's, or that of a cal
 #### func (Client) GenericInterrogation
 
 ```go
-func (c *Client) GenericInterrogation(ctx context.Context) ([]iec103.DataSet, error)
+func (c *Client) GenericInterrogation(ctx context.Context) (_ []iec103.DataSet, err error)
 ```
 
 GenericInterrogation runs the general interrogation of generic data (clause 7.4.8.7): ASDU 21 with INF 245 and cause 9, then collects the data sets of the ASDUs 10 with INF 244, cause 9 and the same RII until the end (ASDU 10, INF 245, cause 10). Spontaneous generic data in between reaches the Handler only.
@@ -183,7 +199,7 @@ GenericInterrogation runs the general interrogation of generic data (clause 7.4.
 #### func (Client) GenericRead
 
 ```go
-func (c *Client) GenericRead(ctx context.Context, inf iec103.InfoNumber, items ...iec103.Item) (*GenericResult, error)
+func (c *Client) GenericRead(ctx context.Context, inf iec103.InfoNumber, items ...iec103.Item) (_ *GenericResult, err error)
 ```
 
 GenericRead sends a generic read command (ASDU 21, cause 42) with information number inf (240, 241, 243 or 244, table 18) and the given generic identifiers, and collects the answers (ASDU 10, or ASDU 11 for 243) with the same RII until CONT = 0 (clauses 7.4.8.5 and 7.4.8.6). An answer with cause 43 is not an error: Cause reports it and the data sets carry the generic reply codes. Clause 7.4.8.4 allows one generic read at a time: a second concurrent call returns [iec103.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrBusy).
@@ -222,7 +238,7 @@ IdentificationFor returns the last identification (ASDU 5) the protection equipm
 #### func (Client) Interrogate
 
 ```go
-func (c *Client) Interrogate(ctx context.Context) ([]*iec103.ASDU, error)
+func (c *Client) Interrogate(ctx context.Context) (_ []*iec103.ASDU, err error)
 ```
 
 Interrogate runs a general interrogation (clause 7.4.3): ASDU 7 with a new scan number, then collects the answers with cause 9 until the termination (ASDU 8) with the same scan number. Time-tagged messages whose SIN is not the scan number are left out: clause 7.4.3 has the control system discard GI answers of an earlier cycle. Generic data (ASDU 10, the general interrogation of generic data) is not part of it. An answer of more ASDUs than Config.MaxResult ends it with the answers so far and an error wrapping [iec103.ErrResultLimit](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrResultLimit).
@@ -275,6 +291,22 @@ func (c *Client) Shutdown(ctx context.Context) error
 
 Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
+#### func (Client) StaleDropped
+
+```go
+func (c *Client) StaleDropped() uint64
+```
+
+StaleDropped returns how many ASDUs answered requests that had ended before them (see Config.AbandonTimeout): they were not taken for the answer of another request, and reached the Handler.
+
+#### func (Client) StaleTimeouts
+
+```go
+func (c *Client) StaleTimeouts() uint64
+```
+
+StaleTimeouts returns how many requests that ended before their answer were released because the answer did not come within Config.AbandonTimeout.
+
 #### func (Client) State
 
 ```go
@@ -323,6 +355,27 @@ type Config struct {
 	// Zero means [DefaultRequestTimeout]. A disturbance data transfer
 	// usually needs a longer context.
 	RequestTimeout time.Duration
+	// AbandonTimeout bounds how long a request that ended before its
+	// answer (its context ended, or it collected more than MaxResult)
+	// keeps that answer to itself. Until the answer has come or
+	// AbandonTimeout has passed, what answers the ended
+	// request is dropped from every request ([Client.StaleDropped]) and
+	// still reaches the Handler; a request whose answers could not be told
+	// apart from it (a general interrogation, a time synchronization, a
+	// list of recorded disturbances of the same function type, a
+	// disturbance data transfer) returns an error wrapping
+	// [iec103.ErrBusy] and [iec103.ErrPending] meanwhile. The link going
+	// down does not end the wait: the equipment may still answer once the
+	// link is initialized again, and so may it answer a request that was
+	// sent and failed because the link went down, which is held the same
+	// way. Requests the equipment answers with their RII or scan number
+	// are not held back. Zero means RequestTimeout.
+	//
+	// An answer that arrives later than RequestTimeout plus AbandonTimeout
+	// after its request was sent can be taken by a later request of the
+	// same kind. Set AbandonTimeout above the equipment's longest answer
+	// time.
+	AbandonTimeout time.Duration
 	// RetryInterval is the pause before the link is initialized again
 	// after a failure. Zero means [DefaultRetryInterval].
 	RetryInterval time.Duration
@@ -372,12 +425,44 @@ type Config struct {
 	// not return normally is logged and closes the client, as for the
 	// Handler.
 	OnState func(s iec103.State, err error)
+	// OnEnded is told what became of each request that ended before its
+	// answer (see AbandonTimeout): the answer came late ([Ended].Late), or
+	// it did not come within AbandonTimeout, and the outcome is unknown
+	// ([Ended].Err). For a command (and a
+	// generic write) an unknown outcome means the equipment may or may
+	// not have executed it: read the state again (Interrogate, a generic
+	// read) before acting on it. OnEnded runs on the goroutine of the
+	// Handler, in order with the ASDUs (a late answer first reaches the
+	// Handler, then OnEnded), under the same rules: it must not wait for
+	// the client, a request called from it returns [iec103.ErrInHandler],
+	// and one that does not return normally closes the client. It is not
+	// called after Close.
+	OnEnded func(e Ended)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
 }
 ```
 
 Config configures a client.
+
+### type Ended
+
+```go
+type Ended struct {
+	// Request is the ASDU of the request.
+	Request *iec103.ASDU
+	// Late is the answer that completed the request after it ended (a
+	// command's acknowledgement, the termination of an interrogation):
+	// the outcome is known. Nil when it is not.
+	Late *iec103.ASDU
+	// Err says why the outcome is unknown, when Late is nil: an error
+	// wrapping [iec103.ErrAnswerOverdue]: no answer within
+	// Config.AbandonTimeout.
+	Err error
+}
+```
+
+Ended is what became of a request that ended before its answer (see Config.AbandonTimeout and Config.OnEnded).
 
 ### type GenericResult
 

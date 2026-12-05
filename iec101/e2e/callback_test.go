@@ -80,6 +80,26 @@ func TestL10CallbackClosesSynchronously(t *testing.T) {
 				}
 				check()
 			})
+			t.Run(how+"/"+mode.String()+"/client OnEnded", func(t *testing.T) {
+				check := leakcheck.Check(t)
+				closed, ready := make(chan error, 1), make(chan struct{})
+				var once sync.Once
+				var c *client.Client
+				c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
+					cc.AbandonTimeout = 10 * time.Millisecond
+					cc.OnEnded = func(telecontrol.Ended) { <-ready; once.Do(func() { closed <- closeBy(how, c) }) }
+				})
+				close(ready) // c is set
+				endRequest(c)
+				if err := recv(t, closed, "Close from OnEnded"); err != nil {
+					t.Fatal(err)
+				}
+				recv(t, c.Done(), "the client to stop")
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				check()
+			})
 			t.Run(how+"/"+mode.String()+"/server Handler", func(t *testing.T) {
 				check := leakcheck.Check(t)
 				closed := make(chan error, 1)
@@ -151,6 +171,7 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 		_ = c.Send(ctx, asdu.New(asdu.CauseActivation, ca, asdu.SingleCommand{IOA: 500, Select: true}))
 	}
 	nothing := func(*testing.T, *client.Client, *server.Server) {}
+	ended := func(_ *testing.T, c *client.Client, _ *server.Server) { endRequest(c) }
 	sites := []site{
 		{"client Handler", true, func(cc *client.Config, sc *server.Config) {
 			cc.Handler = func(*asdu.ASDU) { panic(stopValue) }
@@ -165,6 +186,10 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 				}
 			}
 		}, nothing},
+		{"client OnEnded", true, func(cc *client.Config, _ *server.Config) {
+			cc.AbandonTimeout = 10 * time.Millisecond
+			cc.OnEnded = func(telecontrol.Ended) { panic(stopValue) }
+		}, ended},
 		{"server Handler", false, func(_ *client.Config, sc *server.Config) {
 			sc.Handler = server.HandlerFunc(func(*server.Server, *asdu.ASDU) { panic(stopValue) })
 		}, command},
@@ -269,6 +294,36 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 			_ = s.Close()
 			check()
 		})
+		t.Run(mode.String()+"/OnEnded", func(t *testing.T) {
+			check := leakcheck.Check(t)
+			got, ready := make(chan error, 2), make(chan struct{})
+			var once sync.Once
+			var c *client.Client
+			c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
+				cc.AbandonTimeout = 10 * time.Millisecond
+				cc.OnEnded = func(telecontrol.Ended) {
+					<-ready
+					once.Do(func() {
+						ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+						defer cancel()
+						_, err := c.Interrogate(ctx, ca, asdu.QOIStation)
+						got <- err
+						got <- c.Command(ctx, ca, asdu.SingleCommand{IOA: 500})
+					})
+				}
+			})
+			close(ready) // c is set
+			endRequest(c)
+			if err := recv(t, got, "the interrogation from OnEnded"); !errors.Is(err, iec101.ErrInHandler) {
+				t.Errorf("Interrogate from OnEnded: %v, want ErrInHandler", err)
+			}
+			if err := recv(t, got, "the command from OnEnded"); !errors.Is(err, iec101.ErrInHandler) {
+				t.Errorf("Command from OnEnded: %v, want ErrInHandler", err)
+			}
+			_ = c.Close()
+			_ = s.Close()
+			check()
+		})
 		t.Run(mode.String()+"/OnState", func(t *testing.T) {
 			check := leakcheck.Check(t)
 			got, ready := make(chan error, 2), make(chan struct{})
@@ -301,6 +356,12 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 			check()
 		})
 	}
+}
+
+// endRequest makes a command end without its answer: OnEnded is told of
+// it when its answer arrives or its abandon timeout passes.
+func endRequest(c *client.Client) {
+	_ = c.Command(expired(), ca, asdu.SingleCommand{IOA: 500})
 }
 
 // TestRequestsFailWithErrClosed: a request in flight when the client is

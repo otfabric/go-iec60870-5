@@ -12,6 +12,7 @@ import (
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
+	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
 // C11: Shutdown stops waiting for a callback that does not return when its
@@ -56,5 +57,16 @@ func TestC11ShutdownAbandonsAHeldCallback(t *testing.T) {
 		}
 		close(release)
 		_ = a.Close()
+	}
+}
+
+// TestEndedEventsQueuedTogether: requests released before the Handler's
+// goroutine runs give one wake-up; it delivers all their events.
+func TestEndedEventsQueuedTogether(t *testing.T) {
+	c := &Client{endedSig: make(chan struct{}, 1)}
+	c.queueEnded(telecontrol.Ended{Err: telecontrol.ErrAnswerOverdue})
+	c.queueEnded(telecontrol.Ended{Err: iec101.ErrClosed})
+	if len(c.ended) != 2 || len(c.endedSig) != 1 {
+		t.Errorf("%d events queued with %d wake-ups, want 2 with 1", len(c.ended), len(c.endedSig))
 	}
 }

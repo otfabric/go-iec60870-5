@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
+	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
 	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
@@ -29,6 +31,25 @@ type exchange struct {
 
 	// bound limits the ASDUs queued for the request.
 	bound queueBound
+	// done reports whether a, matched by the exchange, is the answer that
+	// ends the request (its own rule: the confirmation, the termination
+	// after the confirmation, the data read, a refusal). It is called with
+	// the client's lock held, in arrival order.
+	done func(a *asdu.ASDU) bool
+
+	// Under the client's lock. answered is set once done reported the
+	// answer that ends the request. abandoned is set when the request
+	// returned without that answer, or its started period ended first:
+	// the exchange stays registered until the answer arrives, the
+	// connection ends or the client is closed, and released is then
+	// closed; timer ends the connection when the answer is overdue.
+	answered  bool
+	abandoned bool
+	timer     *time.Timer
+	released  chan struct{}
+	// link is the connection the request was sent on: its answers arrive
+	// on it or not at all.
+	link *link.Link
 
 	mu    sync.Mutex
 	items []*asdu.ASDU
@@ -128,12 +149,23 @@ func (x *exchange) next(ctx context.Context) (*asdu.ASDU, error) {
 	}
 }
 
-// sameRequest reports whether two requests would be answered by
-// indistinguishable ASDUs.
-func sameRequest(a, b *asdu.ASDU) bool {
-	return a.Type == b.Type && a.CommonAddr == b.CommonAddr &&
-		a.First().Address() == b.First().Address()
+// conflicting reports whether two requests would be answered by ASDUs
+// that cannot be told apart ([telecontrol.Conflicting]: the same type
+// identification and first object address, for the same station or for a
+// station and the broadcast address). The steps of a file transfer are
+// recognised by the address of the file only, whichever request began
+// the transfer (a call or a file ready): two file transfer requests for
+// the same address conflict whatever their type identifications.
+func conflicting(p asdu.Params, a, b *asdu.ASDU) bool {
+	if a.Type != b.Type && a.Type.IsFileTransfer() && b.Type.IsFileTransfer() {
+		a = &asdu.ASDU{Type: b.Type, CommonAddr: a.CommonAddr, Objects: a.Objects}
+	}
+	return telecontrol.Conflicting(p, a, b)
 }
+
+// refused reports whether a, a mirror or a step of a file transfer, is
+// the station's refusal: the P/N bit or an "unknown ..." cause.
+func refused(a *asdu.ASDU) bool { return a.Negative || a.Cause.IsUnknown() }
 
 // mirrored reports whether a is the controlled station's mirror of req: a
 // confirmation, termination or rejection (the shared rules of
@@ -161,8 +193,10 @@ func (c *Client) processData(req, a *asdu.ASDU) bool {
 
 // begin registers an exchange for req, sends req and returns the exchange.
 // also, when not nil, selects further ASDUs to collect besides the mirrors
-// of req; bound limits how many are queued. The caller must call end.
-func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also func(a *asdu.ASDU) bool, bound queueBound) (*exchange, error) {
+// of req; done tells the answer that ends the request; bound limits how
+// many are queued. The caller must call end.
+func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also, done func(a *asdu.ASDU) bool,
+	bound queueBound) (*exchange, error) {
 	if err := c.allows(req.Type); err != nil {
 		return nil, err
 	}
@@ -176,7 +210,7 @@ func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also func(a *asdu.AS
 	if c.inCallback() {
 		return nil, fmt.Errorf("%w: %s", iec104.ErrInHandler, req.Type)
 	}
-	x := &exchange{req: req, bound: bound, sig: make(chan struct{}, 1)}
+	x := &exchange{req: req, bound: bound, done: done, sig: make(chan struct{}, 1)}
 	x.epoch.Store(math.MaxUint64)
 	x.match = func(a *asdu.ASDU) bool {
 		return c.mirrored(req, a) || (also != nil && also(a))
@@ -189,39 +223,218 @@ func (c *Client) begin(ctx context.Context, req *asdu.ASDU, also func(a *asdu.AS
 		c.mu.Unlock()
 		return nil, iec104.ErrClosed
 	case l == nil:
+		err := c.notConnected()
 		c.mu.Unlock()
-		return nil, iec104.ErrNotConnected
+		return nil, err
+	case c.abandoned >= telecontrol.MaxAbandoned:
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: %w: %d ended requests await their answers",
+			iec104.ErrBusy, iec104.ErrPending, telecontrol.MaxAbandoned)
 	}
 	for _, other := range c.exchanges {
-		if sameRequest(other.req, req) {
-			c.mu.Unlock()
-			return nil, fmt.Errorf("%w: %s ca=%d ioa=%d", iec104.ErrBusy,
+		if !conflicting(c.opts.asduParams, other.req, req) {
+			continue
+		}
+		abandoned := other.abandoned
+		c.mu.Unlock()
+		if abandoned {
+			return nil, fmt.Errorf("%w: %w: %s ca=%d ioa=%d", iec104.ErrBusy, iec104.ErrPending,
 				req.Type, req.CommonAddr, req.First().Address())
 		}
+		return nil, fmt.Errorf("%w: %s ca=%d ioa=%d", iec104.ErrBusy,
+			req.Type, req.CommonAddr, req.First().Address())
 	}
+	x.link = l
 	c.exchanges = append(c.exchanges, x)
 	c.mu.Unlock()
 
 	// The link stamps the exchange with the started period the request
 	// goes out in, at the moment it does: the end of that period cannot
-	// slip in between sending and stamping.
+	// slip in between sending and stamping. A request the link did not
+	// take is not answered.
 	if err := l.SendStamped(ctx, raw, &x.epoch); err != nil {
-		c.end(x)
+		c.mu.Lock()
+		c.remove(x, nil)
+		c.mu.Unlock()
 		return nil, err
 	}
 	return x, nil
 }
 
-func (c *Client) end(x *exchange) {
+// end unregisters the exchange of a request that returned err. A request
+// that returned without the answer that ends it, neither with success nor
+// with the station's refusal, keeps its exchange registered as abandoned:
+// its answers are taken by no other request until the answer that ends it
+// arrives, its connection ends or the client is closed. When the abandon
+// timeout ([WithAbandonTimeout]) passes first, overdue ends the
+// connection. The end of the started period held it already (failPending).
+func (c *Client) end(x *exchange, err error) {
+	var neg *iec104.NegativeError
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i, other := range c.exchanges {
-		if other == x {
-			c.exchanges = append(c.exchanges[:i], c.exchanges[i+1:]...)
-			return
+	switch {
+	case x.abandoned:
+	case x.answered || err == nil || errors.As(err, &neg) || !slices.Contains(c.exchanges, x):
+		c.remove(x, nil) // nothing when the end of its connection removed it
+	default:
+		c.hold(x)
+	}
+}
+
+// hold marks the registered exchange x abandoned: it waits for its answer
+// up to the abandon timeout. The caller holds c.mu.
+func (c *Client) hold(x *exchange) {
+	x.abandoned = true
+	x.released = make(chan struct{})
+	c.abandoned++
+	x.timer = time.AfterFunc(c.abandonTimeout(), func() { c.overdue(x) })
+}
+
+// overdue ends the connection of the abandoned exchange x when its answer
+// did not arrive within the abandon timeout: what the station sends on it
+// later could otherwise be taken for a later request. The exchange stays
+// registered until the end of the connection releases it, as it does every
+// request sent on it, so that no request can take its answer meanwhile.
+// It does nothing for an exchange that was released already.
+func (c *Client) overdue(x *exchange) {
+	c.mu.Lock()
+	registered := slices.Contains(c.exchanges, x)
+	c.mu.Unlock()
+	if !registered {
+		return
+	}
+	c.staleTimeouts.Add(1)
+	ioa := x.req.First().Address()
+	timeout := c.abandonTimeout()
+	c.log.Warn("answer of an ended request overdue, ending the connection", "type", x.req.Type.String(),
+		"ca", x.req.CommonAddr, "ioa", ioa, "abandon_timeout", timeout.String())
+	// A registered exchange was sent on the current connection: the end of
+	// any other one released it.
+	x.link.Abort(fmt.Errorf("%w: %w: %s ca=%d ioa=%d not answered within %s", iec104.ErrConnectionLost,
+		iec104.ErrAnswerOverdue, x.req.Type, x.req.CommonAddr, ioa, timeout))
+}
+
+// abandonTimeout is how long an abandoned exchange waits for its answer.
+func (c *Client) abandonTimeout() time.Duration {
+	switch {
+	case c.opts.abandonTimeout > 0:
+		return c.opts.abandonTimeout
+	case c.opts.requestTimeout > 0:
+		return c.opts.requestTimeout
+	}
+	return telecontrol.DefaultAbandonTimeout
+}
+
+// remove unregisters x and reports whether it was registered; an
+// abandoned x is released by late, its answer. The caller holds c.mu.
+func (c *Client) remove(x *exchange, late *asdu.ASDU) bool {
+	i := slices.Index(c.exchanges, x)
+	if i < 0 {
+		return false
+	}
+	c.exchanges = slices.Delete(c.exchanges, i, i+1)
+	if x.abandoned {
+		c.release(x, late, nil)
+	}
+	return true
+}
+
+// release ends the wait of an abandoned exchange that was unregistered,
+// by its late answer or, when late is nil, without it for err, and queues
+// the event for the ended handler ([WithEndedHandler]). The caller holds
+// c.mu.
+func (c *Client) release(x *exchange, late *asdu.ASDU, err error) {
+	c.abandoned--
+	x.timer.Stop()
+	close(x.released)
+	if c.opts.onEnded != nil {
+		if late != nil {
+			err = nil
+		}
+		c.ended = append(c.ended, telecontrol.Ended{Request: x.req, Late: late, Err: err})
+	}
+}
+
+// takeExchanges unregisters every exchange, as the end of the connection
+// or the close does, for err: it releases the abandoned ones and returns
+// those whose requests still wait, for the caller to fail. The caller
+// holds c.mu.
+func (c *Client) takeExchanges(err error) (waiting []*exchange) {
+	for _, x := range c.exchanges {
+		if x.abandoned {
+			c.release(x, nil, err)
+		} else {
+			waiting = append(waiting, x)
+		}
+	}
+	c.exchanges = nil
+	return waiting
+}
+
+// awaitRelease waits until no abandoned exchange conflicts with req, so
+// that a repeated attempt does not take the answer of an earlier one.
+// When it waited, it waits for a connection the client is re-establishing
+// as well (awaitReconnect): the end of the connection may have released
+// the exchange. It reports false when ctx ended or the client was closed
+// first.
+func (c *Client) awaitRelease(ctx context.Context, req *asdu.ASDU) bool {
+	for waited := false; ; waited = true {
+		var released chan struct{}
+		c.mu.Lock()
+		for _, x := range c.exchanges {
+			if x.abandoned && conflicting(c.opts.asduParams, x.req, req) {
+				released = x.released
+				break
+			}
+		}
+		c.mu.Unlock()
+		if released == nil {
+			return !waited || c.awaitReconnect(ctx)
+		}
+		c.at("retry-waits")
+		select {
+		case <-released:
+		case <-ctx.Done():
+			return false
+		case <-c.closeCh:
+			return false
 		}
 	}
 }
+
+// awaitReconnect waits, up to the request timeout, until the connection
+// the client is re-establishing after a loss is back, so that the next
+// attempt does not find it gone. It reports false when ctx ended or the
+// client was closed first.
+func (c *Client) awaitReconnect(ctx context.Context) bool {
+	c.mu.Lock()
+	back := c.back
+	c.mu.Unlock()
+	if back != nil {
+		bounded, cancel := c.bound(ctx)
+		defer cancel()
+		select {
+		case <-back:
+		case <-bounded.Done():
+		case <-c.closeCh:
+		}
+	}
+	return ctx.Err() == nil && !c.isClosed()
+}
+
+// StaleDropped returns how many ASDUs the station sent in answer to a
+// request that had already ended without its answer (at its deadline,
+// say) since the client was created. No other request took them; they
+// reached the [Handler].
+func (c *Client) StaleDropped() uint64 { return c.staleDropped.Load() }
+
+// StaleTimeouts returns how many times since the client was created the
+// answer of a request that ended without it did not arrive within the
+// abandon timeout ([WithAbandonTimeout]). Each time the client ended the
+// connection the request was sent on, with an error wrapping
+// [iec104.ErrAnswerOverdue]; the end of the connection released the
+// request.
+func (c *Client) StaleTimeouts() uint64 { return c.staleTimeouts.Load() }
 
 // rejected returns the error for a mirror that refuses the request, or nil.
 func rejected(a *asdu.ASDU) error {
@@ -286,7 +499,7 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 		case <-c.closeCh:
 		}
 		timer.Stop()
-		if ctx.Err() != nil || c.isClosed() {
+		if ctx.Err() != nil || c.isClosed() || !c.awaitRelease(ctx, req) {
 			break // the last error says why the request did not succeed
 		}
 		delay = min(delay*2, maxDelay)
@@ -311,12 +524,16 @@ func (c *Client) confirmed(ctx context.Context, req *asdu.ASDU, idempotent bool)
 	return c.run(ctx, req, idempotent, func(ctx context.Context) error { return c.confirmedOnce(ctx, req) })
 }
 
-func (c *Client) confirmedOnce(ctx context.Context, req *asdu.ASDU) error {
-	x, err := c.begin(ctx, req, nil, answering(req))
+// confirming ends a request that waits for its confirmation: any mirror
+// but an activation termination, which concludes an earlier request.
+func confirming(a *asdu.ASDU) bool { return a.Cause != asdu.CauseActivationTerm }
+
+func (c *Client) confirmedOnce(ctx context.Context, req *asdu.ASDU) (err error) {
+	x, err := c.begin(ctx, req, nil, confirming, answering(req))
 	if err != nil {
 		return err
 	}
-	defer c.end(x)
+	defer func() { c.end(x, err) }()
 	for {
 		a, err := x.next(ctx)
 		if err != nil {
@@ -397,16 +614,27 @@ func (c *Client) collect(ctx context.Context, req *asdu.ASDU, cause asdu.Cause, 
 	return data, err
 }
 
-func (c *Client) collectOnce(ctx context.Context, req *asdu.ASDU, cause asdu.Cause) ([]*asdu.ASDU, error) {
+func (c *Client) collectOnce(ctx context.Context, req *asdu.ASDU, cause asdu.Cause) (data []*asdu.ASDU, err error) {
+	ended := false // the exchange's view, under the client's lock
 	x, err := c.begin(ctx, req, func(a *asdu.ASDU) bool {
 		return a.Cause == cause && c.processData(req, a)
+	}, func(a *asdu.ASDU) bool {
+		switch {
+		case a.Type != req.Type:
+			return false
+		case rejected(a) != nil:
+			return true
+		case a.Cause != asdu.CauseActivationTerm:
+			ended = true // confirmed: the next termination ends it
+			return false
+		}
+		return ended
 	}, c.collecting(req))
 	if err != nil {
 		return nil, err
 	}
-	defer c.end(x)
+	defer func() { c.end(x, err) }()
 
-	var data []*asdu.ASDU
 	confirmed := false
 	for {
 		a, err := x.next(ctx)
@@ -492,7 +720,7 @@ func (c *Client) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) (*a
 	return answer, err
 }
 
-func (c *Client) readOnce(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA) (*asdu.ASDU, error) {
+func (c *Client) readOnce(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA) (_ *asdu.ASDU, err error) {
 	x, err := c.begin(ctx, req, func(a *asdu.ASDU) bool {
 		if a.Cause != asdu.CauseRequest || !c.processData(req, a) {
 			return false
@@ -503,11 +731,11 @@ func (c *Client) readOnce(ctx context.Context, req *asdu.ASDU, ioa asdu.IOA) (*a
 			}
 		}
 		return false
-	}, answering(req))
+	}, func(a *asdu.ASDU) bool { return a.Type != req.Type || rejected(a) != nil }, answering(req))
 	if err != nil {
 		return nil, err
 	}
-	defer c.end(x)
+	defer func() { c.end(x, err) }()
 	for {
 		a, err := x.next(ctx)
 		if err != nil {

@@ -4,6 +4,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/otfabric/go-iec60870-5/iec103"
@@ -41,6 +42,17 @@ func genericMatch(ca uint8, inf iec103.InfoNumber, rii uint8, causes ...iec103.C
 		}
 		return false
 	}
+}
+
+// last reports whether a is the last ASDU of a generic answer: CONT = 0.
+func last(a *iec103.ASDU) bool {
+	switch b := a.Body.(type) {
+	case iec103.GenericData:
+		return !b.NGD.Cont
+	case iec103.GenericIdent:
+		return !b.NDE.Cont
+	}
+	return true
 }
 
 // collect reads the answers of w until one with CONT = 0, at most
@@ -81,7 +93,7 @@ func (c *Client) collect(ctx context.Context, w *waiter, res *GenericResult) err
 // answer with cause 43 is not an error: Cause reports it and the data sets
 // carry the generic reply codes. Clause 7.4.8.4 allows one generic read at
 // a time: a second concurrent call returns [iec103.ErrBusy].
-func (c *Client) GenericRead(ctx context.Context, inf iec103.InfoNumber, items ...iec103.Item) (*GenericResult, error) {
+func (c *Client) GenericRead(ctx context.Context, inf iec103.InfoNumber, items ...iec103.Item) (_ *GenericResult, err error) {
 	switch inf {
 	case iec103.InfReadHeadings, iec103.InfReadGroup, iec103.InfReadDirectory, iec103.InfReadEntry:
 	default:
@@ -95,11 +107,11 @@ func (c *Client) GenericRead(ctx context.Context, inf iec103.InfoNumber, items .
 	defer cancel()
 	rii := c.next()
 	w, err := c.request(ctx, iec103.New(iec103.CauseGenericRead, c.ca, iec103.FunGeneric, inf, iec103.GenericCommand{RII: rii, Items: items}),
-		genericMatch(c.ca, inf, rii, iec103.CauseGenericReadValid, iec103.CauseGenericReadInvalid))
+		"", int(rii), genericMatch(c.ca, inf, rii, iec103.CauseGenericReadValid, iec103.CauseGenericReadInvalid), last)
 	if err != nil {
 		return nil, err
 	}
-	defer c.unwatch(w)
+	defer func() { c.settle(w, false, err) }()
 	res := &GenericResult{}
 	if err := c.collect(ctx, w, res); err != nil {
 		return res, fmt.Errorf("iec103: generic read INF %d: %w", inf, err)
@@ -254,7 +266,7 @@ func (w *StagedWrite) send(ctx context.Context, inf iec103.InfoNumber, sets []ie
 	return nil
 }
 
-func (w *StagedWrite) finish(ctx context.Context, inf iec103.InfoNumber, sets []iec103.DataSet) (*GenericResult, error) {
+func (w *StagedWrite) finish(ctx context.Context, inf iec103.InfoNumber, sets []iec103.DataSet) (_ *GenericResult, err error) {
 	if w.done {
 		return nil, errWriteEnded
 	}
@@ -266,11 +278,13 @@ func (w *StagedWrite) finish(ctx context.Context, inf iec103.InfoNumber, sets []
 	causes, _ := writeCauses(inf)
 	var wt *waiter
 	if causes != nil {
-		var err error
-		if wt, err = c.watch(genericMatch(c.ca, inf, w.rii, causes...)); err != nil {
+		if wt, err = c.watch("", genericMatch(c.ca, inf, w.rii, causes...)); err != nil {
 			return nil, err
 		}
-		defer c.unwatch(wt)
+		wt.req = iec103.New(iec103.CauseGenericWrite, c.ca, iec103.FunGeneric, inf, iec103.GenericData{RII: w.rii})
+		wt.id, wt.ends = int(w.rii), last
+		// A negative answer is a complete one.
+		defer func() { c.settle(wt, errors.Is(err, iec103.ErrNegative), err) }()
 	}
 	if err := w.send(ctx, inf, sets, false); err != nil {
 		return nil, err
@@ -293,7 +307,7 @@ func (w *StagedWrite) finish(ctx context.Context, inf iec103.InfoNumber, sets []
 // data sets of the ASDUs 10 with INF 244, cause 9 and the same RII until
 // the end (ASDU 10, INF 245, cause 10). Spontaneous generic data in
 // between reaches the Handler only.
-func (c *Client) GenericInterrogation(ctx context.Context) ([]iec103.DataSet, error) {
+func (c *Client) GenericInterrogation(ctx context.Context) (_ []iec103.DataSet, err error) {
 	if err := lock(&c.ggiMu); err != nil {
 		return nil, err
 	}
@@ -304,11 +318,11 @@ func (c *Client) GenericInterrogation(ctx context.Context) ([]iec103.DataSet, er
 	data := genericMatch(c.ca, iec103.InfReadEntry, rii, iec103.CauseGI)
 	end := genericMatch(c.ca, iec103.InfGenericGI, rii, iec103.CauseGITermination)
 	w, err := c.request(ctx, iec103.New(iec103.CauseGI, c.ca, iec103.FunGeneric, iec103.InfGenericGI, iec103.GenericCommand{RII: rii}),
-		func(a *iec103.ASDU) bool { return data(a) || end(a) })
+		"", int(rii), func(a *iec103.ASDU) bool { return data(a) || end(a) }, end)
 	if err != nil {
 		return nil, err
 	}
-	defer c.unwatch(w)
+	defer func() { c.settle(w, false, err) }()
 	var out []iec103.DataSet
 	for n := 0; ; n++ {
 		a, err := c.wait(ctx, w)

@@ -13,12 +13,53 @@
 // address and cause of transmission. A [Requester] keeps the outstanding
 // requests and routes each received ASDU to the request it answers.
 //
-// A request that ended (at its deadline, say) is forgotten. An answer to
-// it that arrives later goes to the application or, when an identical
-// request was issued in the meantime, is taken as the answer to that
-// one: a late positive confirmation then completes the new request, and
-// the station's own answer to it, negative or not, reaches only the
-// application.
+// A confirmation is accepted only for the exchange it answers:
+//
+//   - Two requests whose answers could not be told apart ([Conflicting]:
+//     the same type identification and information object address, for
+//     the same station or for a station and the broadcast address) are
+//     not outstanding at the same time: the second returns [ErrBusy].
+//   - A request that ended without its answer (at its deadline, or
+//     because the link was lost: [Requester.FailAll]) stays registered as
+//     an ended exchange until that answer arrives or
+//     [Requester.AbandonTimeout] passes, also when the link is up again in
+//     the meantime: an answer that arrives after its request ended is not
+//     taken by a later request. [Requester.ReleaseAll] releases them when
+//     no answer can come any more. It goes to the application and is counted
+//     ([Requester.StaleDropped]), and a new request it could answer
+//     returns an error wrapping both [ErrBusy] and [ErrPending] until the
+//     ended exchange is released. [Requester.OnEnded] tells the
+//     application what became of every such request ([Ended]).
+//   - A mirror is taken for a request only if it carries, beyond the
+//     address of the object, what tells that command from another one for
+//     the same object ([Mirrored]).
+//
+// What [Mirrored] compares, by type identification:
+//
+//	C_SC_NA_1, C_SC_TA_1  single command          command state SCS, S/E bit
+//	C_DC_NA_1, C_DC_TA_1  double command          command state DCS, S/E bit
+//	C_RC_NA_1, C_RC_TA_1  regulating step command command state RCS, S/E bit
+//	C_SE_NA_1..C_SE_TC_1  set point command       S/E bit of QOS
+//	C_BO_NA_1, C_BO_TA_1  bitstring of 32 bits    the bitstring
+//	any other type                                nothing
+//
+// The qualifier of command (QU) and the value of a set point are not
+// compared: recorded stations answer QU 10 with QU 2, and confirm a set
+// point with another value than the one commanded. Every recorded mirror
+// of the capture corpus is a mirror by these rules, and none is taken for
+// a command with the other state or S/E bit (TestRecordedMirrors in the
+// internal capture packages).
+//
+// The comparison is defence in depth. The guarantee is the registration
+// of ended requests, and in IEC 60870-5-104 the end of the connection when
+// the abandon timeout passes without the answer (nothing that was sent on
+// it can arrive afterwards): that is what keeps a late confirmation of a
+// set point from being taken for a later set point of another value,
+// which no comparison can tell apart. A Requester alone, as IEC
+// 60870-5-101 uses it, releases the request when the abandon timeout
+// passes and the link stays up: an answer that arrives later than the
+// request timeout and the abandon timeout together can still be taken by
+// a later request it is a mirror of, and the comparison limits which one.
 //
 // The package is transport independent: the companion standard packages
 // supply a send function and feed received ASDUs to [Requester.Dispatch].
@@ -29,6 +70,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
@@ -37,6 +79,54 @@ import (
 // ErrBusy reports a request that cannot be issued because an identical one
 // is still awaiting its answer: the answers could not be told apart.
 var ErrBusy = errors.New("telecontrol: identical request pending")
+
+// ErrPending reports a request that cannot be issued yet because a request
+// whose answers could not be told apart from its own ended without its
+// answer and is still waiting for it, or because [MaxAbandoned] ended
+// requests are waiting. The error that reports it wraps [ErrBusy] as well.
+var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")
+
+// MaxAbandoned bounds the ended requests a [Requester] keeps registered
+// until their answers arrive: while that many are registered, every new
+// request returns an error wrapping [ErrBusy] and [ErrPending].
+const MaxAbandoned = 64
+
+// DefaultAbandonTimeout is how long an ended request stays registered for
+// its answer when neither [Requester.AbandonTimeout] nor
+// [Requester.Timeout] is set.
+const DefaultAbandonTimeout = 30 * time.Second
+
+// ErrAnswerOverdue is the reason ([Ended].Err) a request that ended
+// without its answer was released when the answer did not arrive within
+// the abandon timeout ([Requester.AbandonTimeout]).
+var ErrAnswerOverdue = errors.New("telecontrol: the answer of an ended request is overdue")
+
+// Ended tells of a request that returned to its caller without its answer
+// (at its deadline, say) and stayed registered for that answer: what
+// became of it. Each such request is told of once, when it is released:
+// by its answer, which arrived late (Late), or without it (Late nil), when
+// the abandon timeout passed, the link or connection ended or the station
+// was closed (Err).
+//
+// Commands are what it matters for: a command whose outcome is unknown
+// may or may not have operated the process. After such an event, as after
+// a reconnect, read the state of the process (an interrogation or a read)
+// before acting on it. A late answer reaches the application's handler of
+// received ASDUs as well.
+type Ended struct {
+	// Request is the request as it was sent. It is shared: treat it as
+	// read-only.
+	Request *asdu.ASDU
+	// Late is the answer that released the request after it had ended:
+	// its confirmation or refusal, the termination of an interrogation,
+	// the data of a read. Nil when no answer arrived: the outcome is
+	// unknown.
+	Late *asdu.ASDU
+	// Err is why the request was released without its answer
+	// ([ErrAnswerOverdue], the error the connection ended with, or the
+	// client's close error); nil when Late is set.
+	Err error
+}
 
 // ErrResultLimit reports a collecting request ([Requester.Collect]) whose
 // station sent more ASDUs than [Requester.MaxResult] allows: the request
@@ -89,6 +179,34 @@ func Confirmation(req *asdu.ASDU) asdu.Cause {
 // Mirrored reports whether a is the controlled station's mirror of req: a
 // confirmation, termination or rejection. p tells the broadcast common
 // address.
+//
+// A mirror has the type identification of req, its common address (any,
+// for a request to the broadcast address), a cause that answers req's
+// (an activation or deactivation confirmation of its own kind, an
+// activation termination, or a refusal) and the address of its first
+// information object. Of a command it carries the parts that tell one
+// command for that object from another (the qualifiers SCO, DCO, RCO and
+// QOS of IEC 60870-5-101):
+//
+//   - single, double and regulating step command (C_SC, C_DC, C_RC, with
+//     or without time tag): the command state (SCS, DCS, RCS) and the S/E
+//     bit. The qualifier of command (QU) is not compared: a recorded
+//     station answers QU 10 with QU 2.
+//   - set point command (C_SE_NA, C_SE_NB, C_SE_NC, with or without time
+//     tag): the S/E bit of the qualifier of set point command. The value
+//     is not compared: a recorded station confirms a floating point set
+//     point with another value than the one commanded.
+//   - bitstring of 32 bits (C_BO_NA, C_BO_TA): the bitstring, which every
+//     recorded station echoes.
+//   - anything else: nothing beyond the address of the object.
+//
+// The recordings are the captures of the internal capture packages
+// (TestRecordedMirrors): every recorded mirror is a mirror by these rules.
+// The comparison keeps a late confirmation of one command from being
+// taken for another command for the same object (ON for OFF, select for
+// execute). It is defence in depth: what keeps a late answer from a later
+// request is that a request that ended without its answer stays
+// registered for it (see the package documentation).
 func Mirrored(p asdu.Params, req, a *asdu.ASDU) bool {
 	if a.Type != req.Type {
 		return false
@@ -111,7 +229,37 @@ func Mirrored(p asdu.Params, req, a *asdu.ASDU) bool {
 		return false
 	}
 	f, r := a.First(), req.First()
-	return f != nil && r != nil && f.Address() == r.Address()
+	return f != nil && r != nil && f.Address() == r.Address() && sameCommand(f, r)
+}
+
+// sameCommand reports whether the object m of a mirror carries the parts
+// of the command object r that tell it from another command for the same
+// object; see [Mirrored].
+func sameCommand(m, r asdu.InformationObject) bool {
+	switch r := r.(type) {
+	case asdu.SingleCommand:
+		m, ok := m.(asdu.SingleCommand)
+		return ok && m.Value == r.Value && m.Select == r.Select
+	case asdu.DoubleCommand:
+		m, ok := m.(asdu.DoubleCommand)
+		return ok && m.Value == r.Value && m.Select == r.Select
+	case asdu.StepCommand:
+		m, ok := m.(asdu.StepCommand)
+		return ok && m.Value == r.Value && m.Select == r.Select
+	case asdu.SetpointNormalized:
+		m, ok := m.(asdu.SetpointNormalized)
+		return ok && m.Select == r.Select
+	case asdu.SetpointScaled:
+		m, ok := m.(asdu.SetpointScaled)
+		return ok && m.Select == r.Select
+	case asdu.SetpointFloat:
+		m, ok := m.(asdu.SetpointFloat)
+		return ok && m.Select == r.Select
+	case asdu.BitstringCommand:
+		m, ok := m.(asdu.BitstringCommand)
+		return ok && m.Value == r.Value
+	}
+	return true
 }
 
 // FromStation reports whether a is monitor-direction data from the
@@ -134,9 +282,16 @@ func processData(p asdu.Params, req, a *asdu.ASDU) bool {
 	return !a.Type.IsFileTransfer() && FromStation(p, req, a)
 }
 
-func sameRequest(a, b *asdu.ASDU) bool {
+// Conflicting reports whether the answers to requests a and b could not
+// be told apart: they have the same type identification and address of
+// the first information object, and the same common address or one of
+// them is the broadcast address of p, whose mirrors may carry any.
+func Conflicting(p asdu.Params, a, b *asdu.ASDU) bool {
 	fa, fb := a.First(), b.First()
-	return a.Type == b.Type && a.CommonAddr == b.CommonAddr && fa != nil && fb != nil && fa.Address() == fb.Address()
+	if a.Type != b.Type || fa == nil || fb == nil || fa.Address() != fb.Address() {
+		return false
+	}
+	return a.CommonAddr == b.CommonAddr || p.IsBroadcast(a.CommonAddr) || p.IsBroadcast(b.CommonAddr)
 }
 
 type exchange struct {
@@ -150,6 +305,14 @@ type exchange struct {
 	// Requester's lock held, in arrival order.
 	done  func(a *asdu.ASDU) bool
 	ended bool
+	// failed is set when FailAll ended the exchange; its answer may still
+	// come, and is taken from everyone else as an abandoned exchange's.
+	failed bool
+	// abandoned is set when the request ended without its answer: the
+	// exchange stays registered, taking its own answers from everyone
+	// else, until the answer that ends it arrives, ReleaseAll, or timer.
+	abandoned bool
+	timer     *time.Timer
 	// limit, when positive, bounds the ASDUs queued for the request: an
 	// ASDU beyond it is not queued, and the request ends with overflow
 	// once it has taken what is queued.
@@ -223,7 +386,11 @@ func (x *exchange) next(ctx context.Context) (*asdu.ASDU, error) {
 type Requester struct {
 	// Params are the ASDU parameters (for the broadcast address).
 	Params asdu.Params
-	// Send transmits a request. It is called without locks held.
+	// Send transmits a request. It is called without locks held. A
+	// request whose Send fails is forgotten, unless the error wraps
+	// ctx's error: a transport that returns at the deadline may still
+	// deliver it, so it is kept as a request that ended without its
+	// answer.
 	Send func(ctx context.Context, a *asdu.ASDU) error
 	// Timeout bounds every request whose context has no earlier deadline.
 	// Zero means no bound beyond the context.
@@ -232,23 +399,79 @@ type Requester struct {
 	// that would exceed it ends the request with [ErrResultLimit]. Zero
 	// means no bound beyond the context.
 	MaxResult int
+	// AbandonTimeout bounds how long a request that ended without its
+	// answer stays registered for it. Zero or negative means Timeout, or
+	// [DefaultAbandonTimeout] when Timeout is not set.
+	AbandonTimeout time.Duration
+	// OnEnded, when set, is told of every request that ended without its
+	// answer once it is released ([Ended]). It is called without locks
+	// held, on the goroutine that released the request: the caller of
+	// Dispatch or ReleaseAll, or a goroutine of the abandon timeout. It must
+	// not wait for the Requester: the companion standard clients queue the
+	// event for the application.
+	OnEnded func(Ended)
 
 	mu        sync.Mutex
 	exchanges []*exchange
+	abandoned int  // exchanges in exchanges that are abandoned
+	released  bool // ReleaseAll was called: no request is held any more
 	testSeq   uint16
+
+	staleDropped  atomic.Uint64
+	staleTimeouts atomic.Uint64
+}
+
+// StaleDropped returns how many received ASDUs answered a request that
+// had already ended without its answer. They were taken by no other
+// request; Dispatch reported them as not consumed, for the application.
+func (r *Requester) StaleDropped() uint64 { return r.staleDropped.Load() }
+
+// StaleTimeouts returns how many requests that ended without their answer
+// were released because the answer did not arrive within the abandon
+// timeout ([Requester.AbandonTimeout]).
+func (r *Requester) StaleTimeouts() uint64 { return r.staleTimeouts.Load() }
+
+func (r *Requester) abandonTimeout() time.Duration {
+	switch {
+	case r.AbandonTimeout > 0:
+		return r.AbandonTimeout
+	case r.Timeout > 0:
+		return r.Timeout
+	}
+	return DefaultAbandonTimeout
 }
 
 // Dispatch hands a received ASDU to the requests it answers and reports
 // whether one consumed it as a mirror (a confirmation, termination or
 // rejection). Process data that answers an interrogation or read is
 // delivered to the request and reported as not consumed, so the caller
-// passes it on to the application as well.
+// passes it on to the application as well. An ASDU that answers a request
+// that ended without its answer is handed to no request, counted
+// ([Requester.StaleDropped]) and reported as not consumed; the answer that
+// ends that request releases it, and [Requester.OnEnded] is told.
 func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool) {
 	r.mu.Lock()
+	for _, x := range r.exchanges {
+		if (x.abandoned || x.failed) && !x.ended && (Mirrored(r.Params, x.req, a) || (x.match != nil && x.match(a))) {
+			r.staleDropped.Add(1)
+			released := x.done(a)
+			if released && x.abandoned {
+				r.remove(x)
+			}
+			// A failed exchange whose request has not returned yet: end
+			// unregisters it.
+			x.ended = released
+			r.mu.Unlock()
+			if released {
+				r.ended(Ended{Request: x.req, Late: a})
+			}
+			return false
+		}
+	}
 	defer r.mu.Unlock()
 	for _, x := range r.exchanges {
 		switch {
-		case x.ended:
+		case x.ended || x.abandoned:
 			continue
 		case Mirrored(r.Params, x.req, a):
 			consumed = true
@@ -263,12 +486,47 @@ func (r *Requester) Dispatch(a *asdu.ASDU) (consumed bool) {
 }
 
 // FailAll ends every outstanding request with err, for example when the
-// link is lost.
+// link is lost. The station may still answer a request that was sent once
+// the link is up again: it stays registered as ended, as one that ended
+// at its deadline does, and so do the requests that had already ended;
+// their answers or [Requester.AbandonTimeout] release them.
 func (r *Requester) FailAll(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, x := range r.exchanges {
+		if !x.abandoned {
+			x.failed = true
+			x.fail(err)
+		}
+	}
+}
+
+// ReleaseAll ends every outstanding request with err and releases every
+// request that ended without its answer, for when no answer can come any
+// more (the client is closed): [Requester.OnEnded] is told of each, with
+// err. Requests that end afterwards are not held.
+func (r *Requester) ReleaseAll(err error) {
+	r.mu.Lock()
+	r.released = true
+	var released []*exchange
+	for _, x := range append([]*exchange(nil), r.exchanges...) {
+		if x.abandoned {
+			r.remove(x)
+			released = append(released, x)
+			continue
+		}
 		x.fail(err)
+	}
+	r.mu.Unlock()
+	for _, x := range released {
+		r.ended(Ended{Request: x.req, Err: err})
+	}
+}
+
+// ended tells OnEnded of e. The caller holds no lock.
+func (r *Requester) ended(e Ended) {
+	if f := r.OnEnded; f != nil {
+		f(e)
 	}
 }
 
@@ -285,8 +543,17 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 	}
 	x := &exchange{req: req, match: also, done: done, limit: limit, overflow: overflow, sig: make(chan struct{}, 1)}
 	r.mu.Lock()
+	if r.abandoned >= MaxAbandoned {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: %w: %d ended requests await their answers", ErrBusy, ErrPending, r.abandoned)
+	}
 	for _, o := range r.exchanges {
-		if sameRequest(o.req, req) {
+		switch {
+		case !Conflicting(r.Params, o.req, req):
+		case o.abandoned:
+			r.mu.Unlock()
+			return nil, fmt.Errorf("%w: %w: %s to %d", ErrBusy, ErrPending, req.Type, req.CommonAddr)
+		default:
 			r.mu.Unlock()
 			return nil, fmt.Errorf("%w: %s to %d", ErrBusy, req.Type, req.CommonAddr)
 		}
@@ -294,7 +561,14 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 	r.exchanges = append(r.exchanges, x)
 	r.mu.Unlock()
 	if err := r.Send(ctx, req); err != nil {
-		r.end(x)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// The transport may have taken req and still deliver it.
+			r.end(x)
+		} else {
+			r.mu.Lock()
+			r.remove(x)
+			r.mu.Unlock()
+		}
 		return nil, err
 	}
 	return x, nil
@@ -305,15 +579,43 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 // the same object.
 func confirming(a *asdu.ASDU) bool { return a.Cause != asdu.CauseActivationTerm }
 
+// end unregisters the exchange of a request that returned. One that ended
+// without its answer (FailAll included) stays registered as abandoned
+// until that answer, ReleaseAll or the abandon timeout releases it.
 func (r *Requester) end(x *exchange) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if x.ended || r.released {
+		r.remove(x)
+		return
+	}
+	x.abandoned = true
+	r.abandoned++
+	x.timer = time.AfterFunc(r.abandonTimeout(), func() {
+		r.mu.Lock()
+		released := r.remove(x)
+		r.mu.Unlock()
+		if released {
+			r.staleTimeouts.Add(1)
+			r.ended(Ended{Request: x.req, Err: ErrAnswerOverdue})
+		}
+	})
+}
+
+// remove unregisters x and reports whether it was registered. The caller
+// holds r.mu.
+func (r *Requester) remove(x *exchange) bool {
 	for i, o := range r.exchanges {
 		if o == x {
 			r.exchanges = append(r.exchanges[:i], r.exchanges[i+1:]...)
-			return
+			if x.abandoned {
+				r.abandoned--
+				x.timer.Stop()
+			}
+			return true
 		}
 	}
+	return false
 }
 
 func (r *Requester) bound(ctx context.Context) (context.Context, context.CancelFunc) {

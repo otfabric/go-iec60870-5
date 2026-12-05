@@ -36,8 +36,16 @@
 // Requests run one at a time; a second waits. A request that ends before
 // its answer is complete (its context ended, or the link failed) leaves the
 // rest of that answer at the station: the next request first polls the
-// station until it has no more data and drops what of it belongs to its
-// common address, so that it is not taken for the next answer.
+// station until that answer has ended (its termination, its confirmation
+// or its reply, by the rule of the abandoned request, or a refusal) and
+// drops what of it arrives, so that it is never taken for the next answer.
+// A poll the station answers without data does not end it: a station may
+// still be building the answer. When the answer does not end within
+// Config.RequestTimeout, the request fails with
+// [iec102.ErrUnfinishedAnswer] without being sent, and the next request no
+// longer waits for it. [Client.StaleDropped] and [Client.StaleTimeouts]
+// count both. A request the station's link layer refuses (NACK, link
+// service not functioning or not implemented) leaves nothing behind.
 package client
 
 import (
@@ -152,10 +160,15 @@ type Client struct {
 	mu    sync.Mutex
 	state iec102.State
 	acd   bool
-	// dirty is set when a request to common address dirtyCA ended before
-	// its answer was complete: the next request drains the station first.
-	dirty   bool
-	dirtyCA uint16
+	// abandoned is the request that ended before its answer was complete,
+	// nil when there is none: the next request first takes the rest of
+	// that answer from the station, up to its end (see drain).
+	abandoned *unfinished
+	// staleDropped counts the ASDUs of abandoned answers dropped;
+	// staleTimeouts the requests that failed because one did not end
+	// within the bound.
+	staleDropped  atomic.Uint64
+	staleTimeouts atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -268,6 +281,17 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 // addresses that came with the answers to requests (each is also logged,
 // as "handler queue full, ASDU dropped", once the request ended).
 func (c *Client) HandlerDropped() uint64 { return c.handlerDropped.Load() }
+
+// StaleDropped returns how many ASDUs of answers that their request did
+// not wait for (its context ended, or the link failed, before the answer
+// was complete) the client dropped since it started, so that they were not
+// taken for the answer of a later request.
+func (c *Client) StaleDropped() uint64 { return c.staleDropped.Load() }
+
+// StaleTimeouts returns how many requests failed with
+// [iec102.ErrUnfinishedAnswer] since the client started: the rest of an
+// earlier answer had not ended within Config.RequestTimeout.
+func (c *Client) StaleTimeouts() uint64 { return c.staleTimeouts.Load() }
 
 // State returns the link state.
 func (c *Client) State() iec102.State {
@@ -537,10 +561,11 @@ func (c *Client) init(ctx context.Context) error {
 // error wrapping [iec102.ErrResultLimit].
 //
 // When an earlier request ended before its answer was complete, Request
-// first polls the station until it reports no more data, dropping what of
-// that answer arrives (ASDUs of other common addresses still reach the
-// Handler); the rest of an abandoned answer is never returned as the
-// answer of this request.
+// first polls the station until that answer has ended, dropping what of it
+// arrives (ASDUs of other common addresses still reach the Handler); the
+// rest of an abandoned answer is never returned as the answer of this
+// request. When it does not end within Config.RequestTimeout, Request
+// fails with [iec102.ErrUnfinishedAnswer] and sends nothing.
 func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []*iec102.ASDU, err error) {
 	raw, err := a.Encode(c.cfg.Params)
 	if err != nil {
@@ -550,6 +575,7 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 	if err != nil {
 		return nil, err
 	}
+	caller := ctx
 	ctx, release, err := c.acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -566,17 +592,22 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 			return nil, err
 		}
 	}
-	if ca, dirty := c.isDirty(); dirty {
-		if err := c.drain(ctx, ca, &notes); err != nil {
+	if u := c.getAbandoned(); u != nil {
+		if err := c.drain(ctx, caller, u, &notes); err != nil {
 			return nil, err
 		}
 	}
 	// From the first transmission on, an answer may be under way: a
-	// request that ends without it complete leaves the link dirty.
+	// request that ends without it complete leaves the rest of it at the
+	// station, for the next request to drain.
+	// A request the station's link layer refused (NACK, link service not
+	// functioning or not implemented) never reached its application: no
+	// answer is under way.
+	notAccepted := false
 	defer func() {
 		var refused *iec102.RefusedError
-		if err != nil && !errors.As(err, &refused) {
-			c.setDirty(true, a.CommonAddr)
+		if err != nil && !notAccepted && !errors.As(err, &refused) {
+			c.setAbandoned(&unfinished{a: a, obj: obj, until: until})
 		}
 	}()
 	addr := c.cfg.LinkAddr
@@ -586,13 +617,18 @@ func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []
 			c.setACD(st.ACD)
 			break
 		}
+		if errors.Is(err, link.ErrNotFunctioning) || errors.Is(err, link.ErrNotImplemented) {
+			notAccepted = true
+		}
 		if !errors.Is(err, link.ErrNack) {
 			return nil, c.linkErr(err)
 		}
+		notAccepted = true
 		// NACK: the station is busy (DFC); try again later.
 		if err := c.pause(ctx); err != nil {
 			return nil, err
 		}
+		notAccepted = false
 	}
 	var out []*iec102.ASDU
 	for {
@@ -658,12 +694,53 @@ func (c *Client) mirrors(r, a *iec102.ASDU, obj []byte) bool {
 	return err == nil && bytes.Equal(got, obj)
 }
 
-// drain polls the station until it has no more data, after a request to
-// common address ca that ended before its answer was complete. ASDUs of
-// other common addresses go to the Handler; those of ca are the rest of
-// that answer and are dropped.
-func (c *Client) drain(ctx context.Context, ca uint16, notes *requestNotes) error {
+// unfinished is a request that ended before its answer was complete.
+type unfinished struct {
+	a     *iec102.ASDU
+	obj   []byte // a's encoded information object
+	until Until
+}
+
+// ends reports whether r, an ASDU of u's common address, is the last of
+// u's answer: its refusal, or by u's rule its termination, its
+// confirmation or its reply.
+func (c *Client) ends(u *unfinished, r *iec102.ASDU) bool {
+	if !c.mirrors(r, u.a, u.obj) {
+		return u.until == UntilReply
+	}
+	switch {
+	case r.Cause.Refusal(), r.Cause.Code() == iec102.CauseActivationTerm:
+		return true
+	case r.Cause.Code() == iec102.CauseActivationCon:
+		return u.until == UntilConfirmation
+	}
+	return false
+}
+
+// drain polls the station until the answer of u, a request that ended
+// before its answer was complete, has ended. ASDUs of other common
+// addresses go to the Handler; those of u's are the rest of that answer
+// and are dropped and counted. A poll answered without data does not end
+// it: the station may still be building the answer. drain gives up with
+// iec102.ErrUnfinishedAnswer after Config.RequestTimeout, whatever ctx
+// allows, and then forgets u: the station may have lost the request, and
+// the client must stay usable. When caller, the context the application
+// gave the request, ends first, u stays recorded for the next request.
+func (c *Client) drain(ctx, caller context.Context, u *unfinished, notes *requestNotes) error {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
+	defer cancel()
 	addr := c.cfg.LinkAddr
+	bound := func(err error) error {
+		if c.ctx.Err() == nil && caller.Err() == nil && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The station may have lost the request (a restart, say):
+			// this request fails, and the next one is no longer held.
+			c.setAbandoned(nil)
+			c.staleTimeouts.Add(1)
+			return fmt.Errorf("%w: %s to common address %d, after %v: %w",
+				iec102.ErrUnfinishedAnswer, u.a.Type, u.a.CommonAddr, c.cfg.RequestTimeout, err)
+		}
+		return err
+	}
 	for {
 		class := link.Class2
 		if c.getACD() {
@@ -671,26 +748,33 @@ func (c *Client) drain(ctx context.Context, ca uint16, notes *requestNotes) erro
 		}
 		data, st, err := c.pri.RequestData(ctx, addr, class)
 		if err != nil {
-			return c.linkErr(err)
+			return bound(c.linkErr(err))
 		}
 		c.setACD(st.ACD)
 		if data == nil {
 			if st.ACD {
 				continue
 			}
-			c.setDirty(false, 0)
-			return nil
+			if err := c.pause(ctx); err != nil {
+				return bound(err)
+			}
+			continue
 		}
 		r, err := iec102.Decode(data, c.cfg.Params)
 		if err != nil {
 			notes.undecodable(err)
 			continue
 		}
-		if r.CommonAddr != ca {
+		if r.CommonAddr != u.a.CommonAddr {
 			c.handoff(r, notes)
 			continue
 		}
 		notes.restDropped++
+		c.staleDropped.Add(1)
+		if c.ends(u, r) {
+			c.setAbandoned(nil)
+			return nil
+		}
 	}
 }
 
@@ -723,15 +807,15 @@ func (n *requestNotes) log(l *logx.Logger) {
 	}
 }
 
-func (c *Client) isDirty() (uint16, bool) {
+func (c *Client) getAbandoned() *unfinished {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.dirtyCA, c.dirty
+	return c.abandoned
 }
 
-func (c *Client) setDirty(v bool, ca uint16) {
+func (c *Client) setAbandoned(u *unfinished) {
 	c.mu.Lock()
-	c.dirty, c.dirtyCA = v, ca
+	c.abandoned = u
 	c.mu.Unlock()
 }
 

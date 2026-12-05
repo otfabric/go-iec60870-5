@@ -40,6 +40,9 @@ type Client struct {
 
 	// user data for the poller or the supervisor
 
+	// ended holds the events for OnEnded, which deliver takes when
+	// endedSig is signalled and finish takes at the close.
+
 	// closed while the link is up and OnState was told
 	// OnState(StateUp) returned for the current up period
 	// the link went down: re-initialize now
@@ -198,6 +201,22 @@ func (c *Client) Shutdown(ctx context.Context) error
 
 Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
+#### func (Client) StaleDropped
+
+```go
+func (c *Client) StaleDropped() uint64
+```
+
+StaleDropped returns how many ASDUs the station sent in answer to a request that had already ended without its answer (at its deadline, say) since the client started. No other request took them; they reached the Handler.
+
+#### func (Client) StaleTimeouts
+
+```go
+func (c *Client) StaleTimeouts() uint64
+```
+
+StaleTimeouts returns how many requests that ended without their answer were released since the client started because the answer did not arrive within Config.AbandonTimeout.
+
 #### func (Client) State
 
 ```go
@@ -254,10 +273,46 @@ type Config struct {
 	// so far, instead of growing until its deadline. Zero means
 	// [DefaultMaxResult]; negative means no bound, as before v0.6.0.
 	MaxResult int
+	// AbandonTimeout bounds how long a request that ended without its
+	// answer (at its deadline, say) stays registered for that answer, so
+	// that a later request does not take it; meanwhile a new request the
+	// answer could be taken for returns an error wrapping
+	// [telecontrol.ErrBusy] and [telecontrol.ErrPending]. The answer
+	// itself and Close release it earlier; the loss of the link does not:
+	// the station may still answer once the link is initialized again, and
+	// so may it answer a request that was sent and failed because the link
+	// went down, which is held the same way. Zero or negative means
+	// RequestTimeout.
+	//
+	// When it passes the request is released and the link stays up: an
+	// answer that arrives later than RequestTimeout and AbandonTimeout
+	// together can still be taken by a later request it is a mirror of
+	// (telecontrol.Mirrored limits which: a confirmation of ON is not
+	// taken for OFF, nor one of a select for an execute, but one of a set
+	// point is taken for a set point of another value). Set
+	// AbandonTimeout above the longest time the station takes to answer;
+	// OnEnded tells of every request released without its answer.
+	AbandonTimeout time.Duration
+	// OnEnded, when set, is told of every request that returned without
+	// its answer (at its deadline, say), once it is released: its answer
+	// arrived late (the answer is also given to the Handler), or it did
+	// not and the outcome is unknown, released by AbandonTimeout or Close
+	// ([telecontrol.Ended]). It matters for commands:
+	// after an unknown outcome, read the state of the process before
+	// acting on it.
+	//
+	// It runs on the Handler's goroutine, one call at a time, between the
+	// Handler's calls and not in order with them, and is subject to what
+	// the Handler is: it must not wait for the station, a request method
+	// called from it returns [iec101.ErrInHandler], it may call Close, and
+	// one that does not return normally closes the client. What is
+	// released by Close is told before OnState reports StateClosed.
+	OnEnded func(e telecontrol.Ended)
 
 	// Handler receives every monitor-direction ASDU that is not a mirror of
-	// a request: spontaneous and cyclic data, and the data that answers an
-	// interrogation or read (also returned by those calls). It runs on a
+	// a waiting request: spontaneous and cyclic data, the data that answers
+	// an interrogation or read (also returned by those calls), and the
+	// answers to requests that ended before them (StaleDropped). It runs on a
 	// goroutine of its own, in order, and the ASDUs wait for it in a queue
 	// of 256 (in balanced transmission the link refuses user data, DFC
 	// set, while more than half of them wait; user data without reply

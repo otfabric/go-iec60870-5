@@ -43,10 +43,26 @@ type Client struct {
 	// call; nil without metrics.
 
 	// the most recent link, current or ended
+	// lost is the error the last connection ended with when the peer, the
+	// transport or the client's own checks ended it (an answer overdue,
+	// say), until the next connection: requests meanwhile wrap it.
+
 	// of the current or the last connection
 
 	// a connect attempt owns the connection state
 	// what the connection is doing, see Phase
+
+	// exchanges in exchanges that are abandoned
+	// ended are the events of released abandoned exchanges that are not
+	// queued for the ended handler yet (queueEnded).
+
+	// back is closed when the connection the client is re-establishing
+	// after a loss is back, or the reconnection ends; nil when none is
+	// being re-established (awaitReconnect).
+
+	// staleDropped and staleTimeouts count the ASDUs that answered an
+	// abandoned exchange and the abandoned exchanges released by their
+	// timeout (StaleDropped, StaleTimeouts).
 
 	// State notifications are queued and delivered one at a time, in
 	// order, by whichever goroutine finds the queue idle (see notify).
@@ -194,7 +210,7 @@ It selects and calls the file, then calls every section the station announces, c
 
 A station that refuses the file (unknown address or name, file not ready) is reported as [\*iec104.NegativeError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#NegativeError). A length or checksum that does not match is acknowledged negatively and reported as [iec104.ErrProtocol](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrProtocol).
 
-The request timeout bounds every wait for the station, not the whole transfer; ctx bounds the transfer. The ASDUs of the transfer are also delivered to the [Handler](#type-handler). Two transfers of the same file at once fail with [iec104.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrBusy), and a download is never repeated by [WithRetry](#func-withretry).
+The request timeout bounds every wait for the station, not the whole transfer; ctx bounds the transfer. The ASDUs of the transfer are also delivered to the [Handler](#type-handler). Two transfers of the same file address at once, a download and an upload included, fail with [iec104.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrBusy): the station's steps would not tell them apart. A transfer that ended without completing holds the address until the station refuses it, the connection ends or the abandon timeout passes ([WithAbandonTimeout](#func-withabandontimeout)). A download is never repeated by [WithRetry](#func-withretry).
 
 #### func (Client) Interrogate
 
@@ -280,6 +296,22 @@ func (c *Client) Shutdown(ctx context.Context) error
 
 Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (the Handler, the state and start handlers, the Dialer, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes, on the client's goroutine that ends last, when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
+#### func (Client) StaleDropped
+
+```go
+func (c *Client) StaleDropped() uint64
+```
+
+StaleDropped returns how many ASDUs the station sent in answer to a request that had already ended without its answer (at its deadline, say) since the client was created. No other request took them; they reached the [Handler](#type-handler).
+
+#### func (Client) StaleTimeouts
+
+```go
+func (c *Client) StaleTimeouts() uint64
+```
+
+StaleTimeouts returns how many times since the client was created the answer of a request that ended without it did not arrive within the abandon timeout ([WithAbandonTimeout](#func-withabandontimeout)). Each time the client ended the connection the request was sent on, with an error wrapping [iec104.ErrAnswerOverdue](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrAnswerOverdue); the end of the connection released the request.
+
 #### func (Client) StartDT
 
 ```go
@@ -310,7 +342,7 @@ State returns the current connection state.
 func (c *Client) StopDT(ctx context.Context) error
 ```
 
-StopDT stops data transfer (STOPDT act) and waits for the confirmation. The connection stays open and is supervised with test frames.
+StopDT stops data transfer (STOPDT act) and waits for the confirmation. The connection stays open and is supervised with test frames. A request still waiting for its answer then returns [iec104.ErrNotStarted](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrNotStarted); its answer, which the station may send once data transfer is started again, is taken by no later request ([WithAbandonTimeout](#func-withabandontimeout)).
 
 #### func (Client) TestCommand
 
@@ -380,6 +412,8 @@ This is what the protocol offers in place of a connection pool. An IEC 60870-5-1
 The group starts data transfer on the first connection that becomes established; when several are, on the one whose address comes first. When the active connection is lost it starts another one and re-establishes the lost one in the background as a standby. A path that returns does not take data transfer back by itself: see [Group.Switchover](#func-group-switchover). Every connection delivers to the same [Handler](#type-handler).
 
 The request methods act on the active connection and fail with [iec104.ErrNotConnected](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrNotConnected) when there is none. A Group is safe for concurrent use.
+
+A request belongs to the connection it was sent on, and so does a request that ended without its answer ([WithAbandonTimeout](#func-withabandontimeout)): only an answer on that connection releases it. When its abandon timeout passes the connection ends, as a lost one; when it was the active one, the group switches to a standby. A switchover does not release it: it stays held on the connection the switchover leaves, and its abandon timeout ends that connection, a standby by then, unless the answer arrives first. Either way the ended handler ([WithEndedHandler](#func-withendedhandler)) is told, and no request on another connection takes its answer.
 
 #### func NewGroup
 
@@ -619,6 +653,18 @@ func WithASDUParams(p asdu.Params) Option
 
 WithASDUParams overrides the ASDU layout. IEC 60870-5-104 fixes it to [asdu.IEC104](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#IEC104), so this is only needed for non-conformant devices or to set the time zone of time tags with [asdu.Params.In](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#Params.In).
 
+#### func WithAbandonTimeout
+
+```go
+func WithAbandonTimeout(d time.Duration) Option
+```
+
+WithAbandonTimeout bounds how long a request that ended without its answer (at its deadline, say, or when its context was cancelled) waits for that answer, so that a later request does not take it: meanwhile the answer goes to the [Handler](#type-handler) only ([Client.StaleDropped](#func-client-staledropped)), and a new request it could be taken for (the same type identification and first object address, for the same station or with the broadcast address) returns an error wrapping [iec104.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrBusy) and [iec104.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrPending); [WithRetry](#func-withretry) waits for it instead. The answer that ends the request, the end of the connection and Close release it. The end of the started period (STOPDT) does not: a request still waiting for its answer then returns [iec104.ErrNotStarted](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrNotStarted) and is held in the same way, because the station sends a confirmation it still owes once data transfer is started again on that connection. At most [telecontrol.MaxAbandoned](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#MaxAbandoned) requests wait so; while they do every new request returns that error. Zero or negative means the request timeout ([WithRequestTimeout](#func-withrequesttimeout)), or [telecontrol.DefaultAbandonTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#DefaultAbandonTimeout) without one: the wait is always bounded.
+
+When the abandon timeout passes without the answer, the client ends the connection the request was sent on, with an error wrapping [iec104.ErrAnswerOverdue](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrAnswerOverdue) and [iec104.ErrConnectionLost](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrConnectionLost), logged at Warn and counted by [Client.StaleTimeouts](#func-client-staletimeouts): an answer the station sends later would arrive on that connection, where a later request could take it for its own (a set point's confirmation does not tell its value). No option turns this off, with or without [WithSecurity](#func-withsecurity). The end takes the path of any lost connection: the requests still waiting on it fail with that error, the state handler is told, the ended handler ([WithEndedHandler](#func-withendedhandler)) is told of the released requests first, and with [WithReconnect](#func-withreconnect) the client connects anew; without it the client stays disconnected, and its requests return an error wrapping [iec104.ErrNotConnected](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrNotConnected) and the error the connection ended with, so errors.Is(err, iec104.ErrAnswerOverdue) tells this end from one the station or the network caused. In a [Group](#type-group) it is the loss of that connection: when it was the active one, the group starts data transfer on a standby and establishes the lost one again in the background. A switchover ([Group.Switchover](#func-group-switchover)) ends the started period of the connection it leaves: the requests held on it stay with that connection. The answer the station sends there when data transfer is started on it again releases them; when their abandon timeout passes first, that connection, now a standby, ends as a lost one, the group establishes it again, and they are released with their outcome unknown ([WithEndedHandler](#func-withendedhandler)). A request on the new active connection cannot take an answer sent on the old one.
+
+Choose it above the longest time the station takes to answer.
+
 #### func WithAllowedTypes
 
 ```go
@@ -642,6 +688,18 @@ func WithDialer(d Dialer) Option
 ```
 
 WithDialer replaces the transport dialer, for example to bind a local address, go through a proxy or connect over an in-memory pipe in tests. When combined with [WithTLS](#func-withtls) the TLS handshake runs on top of the connection the dialer returns. A dialer that returns neither a connection nor an error fails the connect with [iec104.ErrConnectFailed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrConnectFailed). One that does not return normally is logged with its stack and closes the client, as for the [Handler](#type-handler): the connect fails with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed).
+
+#### func WithEndedHandler
+
+```go
+func WithEndedHandler(f func(e telecontrol.Ended)) Option
+```
+
+WithEndedHandler registers a callback that is told of every request that returned without its answer (at its deadline, say, or when its context was cancelled) once it is released ([telecontrol.Ended](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#Ended)): its answer arrived late (Late, which the [Handler](#type-handler) receives as well), or it did not and the outcome is unknown (Err says why: the abandon timeout ended the connection, [iec104.ErrAnswerOverdue](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrAnswerOverdue); the connection ended otherwise; the client was closed). A request whose started period ended before its answer returned [iec104.ErrNotStarted](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrNotStarted) and is told the same way, when its answer arrives or its connection ends. The requests released by the end of a connection are told before the state handler is told of that end.
+
+It matters for commands: a command whose outcome is unknown may or may not have operated the process. After such an event, and after a reconnect, read the state of the process ([Client.Interrogate](#func-client-interrogate), [Client.Read](#func-client-read)) before acting on it.
+
+The calls are delivered as the state handler's are ([WithStateHandler](#func-withstatehandler)), in one order with them, one at a time; they may run on the goroutine that receives from the connection, so the callback should return soon. It may call [Client.Send](#func-client-send), [Client.State](#func-client-state) and [Client.Close](#func-client-close); the request methods return [iec104.ErrInHandler](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrInHandler). One that does not return normally closes the client, as for the [Handler](#type-handler).
 
 #### func WithHandler
 
@@ -719,7 +777,7 @@ Retried: [Client.Interrogate](#func-client-interrogate), [Client.CounterInterrog
 
 Never retried: [Client.Command](#func-client-command), [Client.Deactivate](#func-client-deactivate), [Client.ClockSync](#func-client-clocksync), [Client.ResetProcess](#func-client-resetprocess), [Client.GetFile](#func-client-getfile), [Client.PutFile](#func-client-putfile) and [Client.Send](#func-client-send). A command whose confirmation was lost may already have operated the process, and IEC 60870-5-104 has no way to ask; repeating it is the application's decision.
 
-A request is repeated when the connection was lost or is not established, or when the station did not answer within the request timeout. It is not repeated when the station refused it ([\*iec104.NegativeError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#NegativeError)), when an identical request is pending or when the caller's context ended. Combine with [WithReconnect](#func-withreconnect): the backoff gives the client time to come back.
+A request is repeated when the connection was lost or is not established, or when the station did not answer within the request timeout. It is not repeated when the station refused it ([\*iec104.NegativeError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#NegativeError)), when an identical request is pending (also one that ended without its answer, [iec104.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrPending)) or when the caller's context ended. Combine with [WithReconnect](#func-withreconnect): the backoff gives the client time to come back. An attempt that ended without its answer stays registered for it ([WithAbandonTimeout](#func-withabandontimeout)): the next attempt waits until that answer has arrived or the wait has ended, bounded by the caller's context and Close, so that it does not take the answer of the earlier attempt. When that wait ended the connection ([iec104.ErrAnswerOverdue](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrAnswerOverdue)), the next attempt also waits for the reconnect, bounded by the request timeout, the caller's context and Close.
 
 With retries enabled the request timeout bounds each attempt, also when the caller's context has a deadline; that deadline bounds the whole call.
 

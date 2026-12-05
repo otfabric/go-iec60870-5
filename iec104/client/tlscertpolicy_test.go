@@ -372,9 +372,12 @@ func TestTLSCertPolicyInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	testutil.Eventually(t, "disconnected", func() bool { return c.State() == iec104.StateDisconnected })
-	if !log.sawErr(revoked) || !log.sawErr(iec104.ErrTLSCertificateRefused) {
-		t.Errorf("state handler errors: %v", log.errs)
+	// The state is "disconnected" before the state handler is told so.
+	testutil.Eventually(t, "the state handler told of the end", func() bool {
+		return log.sawErr(revoked) && log.sawErr(iec104.ErrTLSCertificateRefused)
+	})
+	if c.State() != iec104.StateDisconnected {
+		t.Errorf("state %v", c.State())
 	}
 	if c.Phase() != client.PhaseIdle {
 		t.Errorf("phase %v", c.Phase())
@@ -478,9 +481,11 @@ func TestTLSCertPolicyRevalidateGoexit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	testutil.Eventually(t, "disconnected", func() bool { return c.State() == iec104.StateDisconnected })
-	if !log.sawErr(iec104.ErrCallbackExited) || !log.sawErr(iec104.ErrTLSCertificateRefused) {
-		t.Errorf("errors %v", log.errs)
+	testutil.Eventually(t, "the state handler told of the end", func() bool {
+		return log.sawErr(iec104.ErrCallbackExited) && log.sawErr(iec104.ErrTLSCertificateRefused)
+	})
+	if c.State() != iec104.StateDisconnected {
+		t.Errorf("state %v", c.State())
 	}
 }
 

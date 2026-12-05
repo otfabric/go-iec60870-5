@@ -7,16 +7,18 @@ import (
 	"errors"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/iec101/client"
 	"github.com/otfabric/go-iec60870-5/iec101/server"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
+	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
 // TestC10ClientCallbackGoexit (row C10 of the callback matrix): a client
-// Handler or OnState that ends its goroutine with runtime.Goexit stops the
+// Handler, OnState or OnEnded that ends its goroutine with runtime.Goexit stops the
 // client, as a panic does: Done is closed, Err wraps ErrClosed and
 // ErrCallbackExited, requests fail with ErrClosed and nothing is left
 // running. Before, the goroutine ended and the client went on without
@@ -47,6 +49,19 @@ func TestC10ClientCallbackGoexit(t *testing.T) {
 					}
 				}
 			})
+			clientExited(t, c)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			check()
+		})
+		t.Run(mode.String()+"/OnEnded", func(t *testing.T) {
+			check := leakcheck.Check(t)
+			c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
+				cc.AbandonTimeout = 10 * time.Millisecond
+				cc.OnEnded = func(telecontrol.Ended) { runtime.Goexit() }
+			})
+			endRequest(c)
 			clientExited(t, c)
 			if err := s.Close(); err != nil {
 				t.Fatal(err)

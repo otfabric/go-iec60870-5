@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
+	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
 // The tests in this file call back into the client from its own callbacks,
@@ -174,7 +175,10 @@ func TestReentrantCloseFromHandlerStopsReconnecting(t *testing.T) {
 
 // Requests issued while another goroutine stops and starts data transfer
 // are answered or fail at once with the reason; none is left to time out,
-// and none issued after a restart is failed by the stop before it.
+// and none issued after a restart is failed by the stop before it. A
+// command that the stop failed is held until the station's confirmation
+// in the next started period: the same command meanwhile is refused at
+// once with ErrPending.
 func TestReentrantRequestsAcrossStops(t *testing.T) {
 	addr := orderingServe(t, server.HandlerFunc(confirming))
 	c := dial(t, addr, client.WithRequestTimeout(4*time.Second))
@@ -195,7 +199,7 @@ func TestReentrantRequestsAcrossStops(t *testing.T) {
 				switch {
 				case err == nil:
 					ok.Add(1)
-				case errors.Is(err, iec104.ErrNotStarted):
+				case errors.Is(err, iec104.ErrNotStarted), errors.Is(err, iec104.ErrPending):
 					refused.Add(1)
 					if d := time.Since(begin); d > time.Second {
 						t.Errorf("a command failed with %v only after %v", err, d)
@@ -515,6 +519,45 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 	// From outside the same requests go through.
 	if _, err := cl.Interrogate(context.Background(), stationCA, asdu.QOIStation); err != nil {
 		t.Errorf("Interrogate from outside the Handler: %v", err)
+	}
+}
+
+// The ended handler is a callback as the Handler is: a request from it
+// fails at once, Send goes through.
+func TestRequestFromEndedHandlerFailsAtOnce(t *testing.T) {
+	st := newStation(t)
+	var c atomic.Pointer[client.Client]
+	ready := make(chan struct{})
+	got := make(chan error, 4)
+	var once sync.Once
+	cl := dial(t, st.addr, client.WithEndedHandler(func(telecontrol.Ended) {
+		once.Do(func() {
+			<-ready
+			ctx := context.Background()
+			_, err := c.Load().Interrogate(ctx, 1, asdu.QOIStation)
+			got <- err
+			got <- c.Load().Command(ctx, 1, asdu.SingleCommand{IOA: 1, Value: true})
+			_, err = c.Load().Read(ctx, 1, ioaMeasurand)
+			got <- err
+			got <- c.Load().Send(ctx, asdu.New(asdu.CauseActivation, 1, asdu.SingleCommand{IOA: 3, Value: true}))
+		})
+	}))
+	c.Store(cl)
+	close(ready)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := cl.Command(ctx, stationCA, asdu.SingleCommand{IOA: ioaSlow}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("command answered late: %v", err)
+	}
+	for i, want := range []error{iec104.ErrInHandler, iec104.ErrInHandler, iec104.ErrInHandler, nil} {
+		select {
+		case err := <-got:
+			if !errors.Is(err, want) {
+				t.Errorf("call %d from the ended handler: %v, want %v", i, err, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("call %d from the ended handler did not return", i)
+		}
 	}
 }
 

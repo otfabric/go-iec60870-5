@@ -16,7 +16,9 @@ import (
 // many octets, decoded with the IEC 101 parameters (undecodable ones are
 // skipped, as the stations drop them). It checks that nothing panics,
 // that every request returns by its deadline, that a request reports data
-// only of the station it addressed, and that no exchange is left behind.
+// only of the station it addressed, and that no exchange is left behind
+// but those of requests that ended without their answer, which ReleaseAll
+// releases.
 func FuzzDispatch(f *testing.F) {
 	enc := func(as ...*asdu.ASDU) []byte {
 		var out []byte
@@ -97,11 +99,20 @@ func FuzzDispatch(f *testing.F) {
 		}
 		cancel() // what the stream did not answer ends now
 		wg.Wait()
+		// What is left ended without its answer and waits for it, until
+		// the client is closed.
 		r.mu.Lock()
-		left := len(r.exchanges)
+		left, waiting := len(r.exchanges), r.abandoned
 		r.mu.Unlock()
-		if left != 0 {
-			t.Fatalf("%d exchanges left", left)
+		if left != waiting {
+			t.Fatalf("%d exchanges left, %d of them ended without their answer", left, waiting)
+		}
+		r.ReleaseAll(context.Canceled)
+		r.mu.Lock()
+		left, waiting = len(r.exchanges), r.abandoned
+		r.mu.Unlock()
+		if left != 0 || waiting != 0 {
+			t.Fatalf("%d exchanges (%d ended) left after ReleaseAll", left, waiting)
 		}
 	})
 }

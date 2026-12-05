@@ -235,33 +235,49 @@ func TestRetry(t *testing.T) {
 			commands.Add(1)
 		}
 	}))
+	// An unanswered attempt ends its connection when its abandon timeout
+	// (the request timeout) passes: the client connects anew, and an
+	// attempt that finds it reconnecting is retried as well.
 	m := &counters{}
-	c := connect(t, addr, client.WithMetrics(m), client.WithRequestTimeout(150*time.Millisecond),
-		client.WithRetry(client.Retry{Attempts: 4, Backoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}))
+	again := client.WithReconnect(client.Reconnect{MinDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond})
+	c := connect(t, addr, client.WithMetrics(m), client.WithRequestTimeout(150*time.Millisecond), again,
+		client.WithRetry(client.Retry{Attempts: 50, Backoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}))
 	ctx := context.Background()
+	started := func() {
+		t.Helper()
+		testutil.Eventually(t, "started", func() bool { return c.State() == iec104.StateStarted })
+	}
 
 	a, err := c.Read(ctx, 1, 7)
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if v, ok := a.First().(asdu.MeasuredScaled); !ok || v.Value != 42 || reads.Load() != 3 || m.retries.Load() != 2 {
-		t.Errorf("Read: %s after %d attempts and %d retries", a, reads.Load(), m.retries.Load())
+	if v, ok := a.First().(asdu.MeasuredScaled); !ok || v.Value != 42 || reads.Load() != 3 || m.retries.Load() < 2 ||
+		c.StaleTimeouts() != 2 {
+		t.Errorf("Read: %s after %d attempts, %d retries and %d connections ended", a, reads.Load(), m.retries.Load(),
+			c.StaleTimeouts())
 	}
+	started()
 
 	err = c.Command(ctx, 1, asdu.SingleCommand{IOA: 1, Value: true})
 	if !errors.Is(err, context.DeadlineExceeded) || commands.Load() != 1 {
 		t.Errorf("unanswered command: %v, sent %d times; want one attempt and a deadline error", err, commands.Load())
 	}
 
-	// Every attempt of an interrogation that is never terminated times out.
-	before := m.retries.Load()
-	if _, err := c.Interrogate(ctx, 1, asdu.QOIStation); !errors.Is(err, context.DeadlineExceeded) {
+	// Every attempt of an interrogation that is never terminated fails,
+	// and every one is retried up to the bound.
+	m4 := &counters{}
+	c4 := connect(t, addr, client.WithMetrics(m4), client.WithRequestTimeout(150*time.Millisecond), again,
+		client.WithRetry(client.Retry{Attempts: 4, Backoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond}))
+	if _, err := c4.Interrogate(ctx, 1, asdu.QOIStation); !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, iec104.ErrNotConnected) {
 		t.Errorf("interrogation without termination: %v", err)
 	}
-	if got := m.retries.Load() - before; got != 3 {
+	if got := m4.retries.Load(); got != 3 {
 		t.Errorf("%d retries of the interrogation, want 3", got)
 	}
-	// The connection survived all of it.
+	// The client is connected again after all of it.
+	started()
 	if err := c.TestLink(ctx); err != nil {
 		t.Errorf("TestLink: %v", err)
 	}
@@ -620,7 +636,7 @@ func TestRequestFailures(t *testing.T) {
 				}
 				return // never answered
 			}
-			if o.IOA == 1 {
+			if o.IOA == 1 || o.IOA == 6 {
 				return // never answered
 			}
 			_ = s.Confirm(req)
@@ -639,9 +655,15 @@ func TestRequestFailures(t *testing.T) {
 	if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("unanswered command: %v", err)
 	}
+	// The command waits for its answer, which must not be taken for an
+	// identical command's: until it arrives or the wait ends such a
+	// command is refused.
+	if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1}); !errors.Is(err, iec104.ErrBusy) || !errors.Is(err, iec104.ErrPending) {
+		t.Errorf("command while an identical one waits for its answer: %v, want ErrBusy and ErrPending", err)
+	}
 	// The caller's deadline and the caller's cancellation.
 	dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-	err := c.Command(dctx, 1, asdu.SingleCommand{IOA: 1})
+	err := c.Command(dctx, 1, asdu.SingleCommand{IOA: 6})
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("command with a deadline: %v", err)
