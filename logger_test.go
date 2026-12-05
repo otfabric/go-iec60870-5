@@ -5,11 +5,12 @@ package iec60870
 import (
 	"bytes"
 	"context"
-	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"log"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 func TestLoggers(t *testing.T) {
