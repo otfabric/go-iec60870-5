@@ -162,7 +162,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	}
 	srv.tail = lifecycle.NewTail(func() {})
 	srv.closer = lifecycle.Closer{Tail: srv.tail, Stop: srv.stop, Inside: srv.inCallback, FinishInline: true, Drain: o.drain}
-	srv.running.Lanes(srv.tail, &srv.obs, srv.log.Lane())
+	srv.running.Lanes(srv.tail, append([]*lane.Lane{&srv.obs}, srv.log.Lanes()...)...)
 	groups, err := newGroups(srv, o.groups, o.queueSize)
 	if err != nil {
 		return nil, err
@@ -193,7 +193,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 // warnWeakTLS logs that redundancy groups, the default one included,
 // switch only to connections with a verified TLS client certificate.
 func (s *Server) warnWeakTLS() {
-	s.log.Warn("redundancy groups switch only to connections with a verified TLS client certificate",
+	s.log.Security().Warn("redundancy groups switch only to connections with a verified TLS client certificate",
 		"client_auth", s.opts.tls.ClientAuth.String())
 }
 
@@ -369,7 +369,7 @@ func (s *Server) reportRefused() {
 		if pending > 0 {
 			err := fmt.Errorf("%w: %d connections closed (%d pending; limit %d)",
 				errAdmissionLimit, pending, admitting, s.opts.maxPending)
-			s.log.Warn("connections rejected", "reason", "admission limit reached", "count", pending,
+			s.log.Security().Warn("connections rejected", "reason", "admission limit reached", "count", pending,
 				"limit", s.opts.maxPending)
 			h.Outside(func() {
 				s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAdmissionLimit, Err: err})
@@ -378,14 +378,14 @@ func (s *Server) reportRefused() {
 		if address > 0 {
 			err := fmt.Errorf("%w: %d connections closed (limit %d per address)",
 				errAddressLimit, address, s.opts.maxPerAddr)
-			s.log.Warn("connections rejected", "reason", "address admission limit reached", "count", address,
+			s.log.Security().Warn("connections rejected", "reason", "address admission limit reached", "count", address,
 				"limit", s.opts.maxPerAddr)
 			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAddressLimit, Err: err}) })
 		}
 		if sessions > 0 {
 			err := fmt.Errorf("%w: %d connections closed (%d sessions, %d pending; limit %d)",
 				errSessionLimit, sessions, open, admitting, s.opts.maxSessions)
-			s.log.Warn("connections rejected", "reason", "session limit reached", "count", sessions,
+			s.log.Security().Warn("connections rejected", "reason", "session limit reached", "count", sessions,
 				"limit", s.opts.maxSessions)
 			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectSessionLimit, Err: err}) })
 		}
@@ -436,7 +436,7 @@ func (s *Server) accept(conn net.Conn) {
 	var grp *group
 	defer func() {
 		if !handed {
-			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "callback ended its goroutine")
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "reason", "callback ended its goroutine")
 			h.Outside(func() { s.reject(conn, grp, RejectCallback, iec104.ErrCallbackExited) })
 		}
 	}()
@@ -446,13 +446,13 @@ func (s *Server) accept(conn net.Conn) {
 		h.Outside(func() { err = s.running.Call(s.log, "accept filter", func() { ok = f(remote) }) })
 		if err != nil {
 			handed = true
-			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "accept filter did not return normally")
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "reason", "accept filter did not return normally")
 			h.Outside(func() { s.reject(conn, nil, RejectCallback, err) })
 			return
 		}
 		if !ok {
 			handed = true
-			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "not accepted")
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "reason", "not accepted")
 			h.Outside(func() { s.reject(conn, nil, RejectNotAccepted, nil) })
 			return
 		}
@@ -465,7 +465,7 @@ func (s *Server) accept(conn net.Conn) {
 	}
 	if grp == nil {
 		handed = true
-		s.log.Warn("connection rejected", "remote", remote.String(), "reason", "no redundancy group allows the client")
+		s.log.Security().Warn("connection rejected", "remote", remote.String(), "reason", "no redundancy group allows the client")
 		h.Outside(func() { s.reject(conn, nil, RejectNoGroup, nil) })
 		return
 	}
@@ -482,16 +482,16 @@ func (s *Server) accept(conn net.Conn) {
 		handed = true
 		switch {
 		case errors.Is(err, errTLSCallback):
-			s.log.Warn("connection rejected", "remote", remote.String(), "reason", "tls.Config callback did not return normally")
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "reason", "tls.Config callback did not return normally")
 			h.Outside(func() { s.reject(conn, grp, RejectCallback, err) })
 		case errors.Is(err, ErrServerClosed):
-			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "error", err)
 			h.Outside(func() { s.reject(conn, grp, RejectServerClosed, err) })
 		case errors.Is(err, iec104.ErrTLSCertificateRefused):
-			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "error", err)
 			h.Outside(func() { s.reject(conn, grp, RejectTLSCertificate, err) })
 		default:
-			s.log.Warn("connection rejected", "remote", remote.String(), "error", err)
+			s.log.Security().Warn("connection rejected", "remote", remote.String(), "error", err)
 			h.Outside(func() { s.reject(conn, grp, RejectTLSHandshake, err) })
 		}
 		return
@@ -791,6 +791,17 @@ func (s *Server) inCallback() bool {
 // without returning normally. Neither runs on a goroutine of the
 // protocol; each has a lane of its own that holds 1024 calls.
 func (s *Server) DroppedObservations() uint64 { return s.obs.Dropped() + s.log.Dropped() }
+
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the server dropped: refusals of a request or a connection, by
+// the authorizer, the roles, an admission limit, the accept filter or the
+// TLS certificate policy, ASDUs that the security association discarded,
+// and what binds a connection to an association.
+// They have a queue of their own, with its own goroutine, that holds 256
+// entries: ordinary entries never take its room, and a Logger call for an
+// ordinary entry that blocks does not hold them. A cumulative total, apart
+// from DroppedObservations.
+func (s *Server) DroppedSecurityLogEntries() uint64 { return s.log.DroppedSecurity() }
 
 // FlushObservations returns nil once every call of the Logger and of the
 // Metrics hooks that the server queued before the call has been made or

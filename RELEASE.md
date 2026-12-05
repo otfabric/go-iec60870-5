@@ -6,11 +6,12 @@
 **Previous release:** v0.23.0
 
 A minor release of where the stations call the Logger and the IEC 104
-Metrics: on a goroutine of their own, behind a bounded queue, with a
-flush that waits for the queue within a context. gorelease against
-v0.23.0 reports only additions (`DroppedObservations`,
+Metrics: on goroutines of their own, behind bounded queues, with
+security entries kept apart from ordinary ones, and a flush that waits
+for the queues within a context. gorelease against v0.23.0 reports only
+additions (`DroppedObservations`, `DroppedSecurityLogEntries`,
 `DroppedLogEntries`, `FlushObservations`, `FlushLogEntries`,
-`ErrFlushFromObserver`); one behaviour changes as listed under Breaking.
+`ErrFlushFromObserver`); two behaviours change as listed under Breaking.
 
 ### Breaking
 
@@ -23,29 +24,49 @@ v0.23.0 reports only additions (`DroppedObservations`,
   server and group, `DroppedLogEntries` of the link stations). The
   `*asdu.ASDU` bytes given to `OnFrameSent` and `OnFrameReceived` are a
   copy. `DebugEnabled` is asked when the station is made and after each
-  entry; a `FieldLogger`'s `With` is called on the logging goroutine.
+  entry; a `FieldLogger`'s `With` is called on a logging goroutine.
   Before, these calls ran on the goroutine of the link or the session:
   while one blocked, that link sent no acknowledgement, no test frame and
   no answer, `Server.Broadcast` waited for it, and `Close` waited for it
-  up to the drain timeout. Who notices: an application
-  that reads its log or its Metrics counts right after the call that
-  produced them returns (the entry may not be written yet); one that
-  writes more than 1024 entries faster than its logger takes them (the
-  rest are dropped, where they used to slow the station down); one whose
-  logger or Metrics relies on running on the station's goroutine; one
-  that closes its log sink right after `Close` returns (entries already
-  queued may still be written). Migration: wait for the entry or the
-  count rather than read it at once; read `DroppedObservations` to see
-  what was dropped; make the logger tolerate a call after its sink is
-  closed, or call `FlushObservations` (link stations:
-`FlushLogEntries`) after `Close` with a context that bounds the wait,
-before reading the log or the counts or closing the sink. Close from a
-Logger or Metrics method now waits for the
-  station, as from any goroutine that is not one of its callbacks. No
-  close waits for the queue: a Logger or Metrics call still running when
+  up to the drain timeout. Who notices: an application that reads its log
+  or its Metrics counts right after the call that produced them returns
+  (the entry may not be written yet); one that writes more than 1024
+  entries faster than its logger takes them (the rest are dropped, where
+  they used to slow the station down); one whose logger or Metrics relies
+  on running on the station's goroutine; one that closes its log sink
+  right after `Close` returns (entries already queued may still be
+  written). Migration: call `FlushObservations` (link stations:
+  `FlushLogEntries`) after `Close`, or before reading the log or the
+  counts, with a context of your own that bounds the wait; read
+  `DroppedObservations` to see what was dropped; or make the logger
+  tolerate a call after its sink is closed. Close from a Logger or
+  Metrics method now waits for the station, as from any goroutine that is
+  not one of its callbacks. No close waits for the queue, and none
+  discards what is queued: a Logger or Metrics call still running when
   the close completes is counted in `AbandonedTotal`, and in `Abandoned`
   until it returns, as a callback that a close stopped waiting for. See
   [docs/upgrading.md](docs/upgrading.md).
+- **Security entries have a queue and a goroutine of their own, so the
+  Logger is called on two goroutines at once, in order per kind.** A
+  security entry is a refusal of a request or a connection (by an
+  authorizer, the IEC 104 roles, an admission limit, the accept filter or
+  a TLS certificate policy), a TLS certificate expiry warning, an ASDU the
+  security association discarded, or what binds a connection to an
+  association; ARCHITECTURE.md and OBSERVABILITY.md list them. Their
+  queue holds 256 entries, and one that finds it full is dropped and
+  counted in the new `DroppedSecurityLogEntries`, not in
+  `DroppedObservations`. A flood of ordinary entries, such as the
+  per-frame debug entries a peer's traffic drives, no longer takes their
+  room, and a Logger call for an ordinary entry that blocks no longer
+  holds them. Before (the lanes are new in this release; at v0.23.0 the
+  Logger was called on the protocol's goroutine), every entry of a station
+  was written in one order on one goroutine. Now the order holds within
+  each kind, not across them, and a security entry may be written while
+  an ordinary one is. Who notices: a Logger that relied on the total
+  order of entries, or one that is not safe for concurrent use (a
+  `slog.Handler` must already be, so `NewSlogLogger` loggers are not
+  affected). Migration: make the Logger safe for concurrent use; order by
+  a timestamp or the fields when a total order matters.
 
 ### Added
 
@@ -53,6 +74,21 @@ Logger or Metrics method now waits for the
   and Metrics calls dropped at a full queue), and `DroppedLogEntries` on
   the link stations (`link.Balanced`, `link.Primary`, `link.Secondary`).
   Both are cumulative totals.
+- `DroppedSecurityLogEntries` on every client, server and group: the
+  security entries dropped at their full queue (256), a cumulative total
+  apart from `DroppedObservations`. Tests (OBS-R03):
+  `iec104/e2e.TestSecurityEntriesPassAFloodOfOrdinaryOnes` (the Logger
+  held on an ordinary entry, more than 1024 ordinary entries driven by a
+  controlling station's traffic: an authorizer's refusal and a TLS
+  certificate refusal still reach the Logger, no security entry is
+  dropped, ordinary ones are counted), `TestSecurityFloodLeavesOrdinaryEntries`
+  (the Logger held on a security entry, 300 refused requests: 43 security
+  entries dropped and counted, ordinary entries written on, none
+  dropped), `TestCloseWithBothLoggerLanesHeld` (`Close` and `Shutdown`
+  return at once; `Abandoned` 2 and `AbandonedTotal` 2 while both are
+  held, 0 and 2 after). Each fails before the change: the refusal is
+  never written, the ordinary entries are not written, the close test
+  never sees the security call.
 - `FlushObservations(ctx)` on every client, server and group, and
   `FlushLogEntries(ctx)` on the link stations: it returns nil once every
   entry and Metrics call queued before it has been made, or dropped and
@@ -62,7 +98,8 @@ Logger or Metrics method now waits for the
   `ctx` ends, and a Flush that `ctx` ends changes no count. No goroutine
   of this module calls it. Called from a Logger or Metrics method it
   returns the new `iec60870.ErrFlushFromObserver` at once: the calls run
-  in order on one goroutine, so the flush would wait for itself.
+  in order on their goroutines, so the flush would wait for itself. It
+  waits for the security entries too.
   Tests: `iec104/e2e.TestFlushObservationsLeavesTheLinkRunning` (the
   link engine of the side whose Metrics are held, server and client,
   goes on exchanging more than k I-frames each way, acknowledging them

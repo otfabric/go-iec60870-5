@@ -298,7 +298,7 @@ func (s *Session) onASDU(raw []byte) {
 		if !s.call(onEvent, func() { ep.Refused(a.Type) }) {
 			return // the security event handler ended the session
 		}
-		s.log.Warn("request not permitted by the roles of the controlling station", "asdu", a.String())
+		s.log.Security().Warn("request not permitted by the roles of the controlling station", "asdu", a.String())
 		s.observe(seq, a, OutcomeNotPermitted, sec.ErrNotPermitted)
 		_ = s.Reply(a, asdu.CauseNotAuthorized, true)
 		return

@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // Class is the class of user data a primary requests.
@@ -109,7 +110,9 @@ func (pr *Primary) DroppedLogEntries() uint64 { return pr.p.log.Dropped() }
 // call that does not return is waited for only until ctx ends. Called from
 // the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
 // goroutine of this module calls it.
-func (pr *Primary) FlushLogEntries(ctx context.Context) error { return pr.p.log.Lane().Wait(ctx) }
+func (pr *Primary) FlushLogEntries(ctx context.Context) error {
+	return lane.WaitAll(ctx, pr.p.log.Lanes()...)
+}
 
 // nextFCB toggles and returns the FCB for a new message to addr.
 func (pr *Primary) nextFCB(addr uint16) bool {

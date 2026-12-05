@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -336,7 +337,7 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	c.closer = lifecycle.Closer{Tail: tail, Stop: c.stopParts, Inside: c.own, Drain: c.cfg.DrainTimeout}
 	c.closer.StopAside = c.running.Aside
 	c.closer.Prepare = func() { c.cancel() }
-	c.running.Lanes(tail, c.log.Lane(), linklane.Of(pri))
+	c.running.Lanes(tail, slices.Concat(c.log.Lanes(), linklane.Of(pri))...)
 	tail.Go(c.deliver)
 	tail.Go(c.run)
 	return c, nil
@@ -460,6 +461,14 @@ func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
 // its own, never on a goroutine of the protocol, and its queue holds 1024
 // entries.
 func (c *Client) DroppedObservations() uint64 { return c.log.Dropped() + c.pri.DroppedLogEntries() }
+
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the client dropped, a cumulative total apart from
+// DroppedObservations. The client writes none at present: the refusals of
+// its controlled station reach it as negative confirmations. Security
+// entries have a queue of their own, with its own goroutine, that holds
+// 256 entries.
+func (c *Client) DroppedSecurityLogEntries() uint64 { return c.log.DroppedSecurity() }
 
 // FlushObservations returns nil once every entry for Config.Logger that the
 // client queued before the call, its link's included, has been written or

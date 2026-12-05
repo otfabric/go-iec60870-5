@@ -229,6 +229,14 @@ func (c *Client) DroppedObservations() uint64
 
 DroppedObservations returns how many calls of the Logger and of the Metrics hooks the client dropped: queued on a full lane, or ended without returning normally. Neither runs on a goroutine of the protocol; each has a lane of its own that holds 1024 calls.
 
+#### func (Client) DroppedSecurityLogEntries
+
+```go
+func (c *Client) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the client dropped: requests refused by WithAllowedTypes, ASDUs that the security association discarded, and the TLS certificate policy's refusals and expiry warnings. They have a queue of their own, with its own goroutine, that holds 256 entries: ordinary entries never take its room, and a Logger call for an ordinary entry that blocks does not hold them. A cumulative total, apart from DroppedObservations.
+
 #### func (Client) FlushObservations
 
 ```go
@@ -553,6 +561,14 @@ func (g *Group) DroppedObservations() uint64
 ```
 
 DroppedObservations returns how many calls of the Logger and of the Metrics hooks the connections of the group dropped (see [Client.DroppedObservations](#func-client-droppedobservations)).
+
+#### func (Group) DroppedSecurityLogEntries
+
+```go
+func (g *Group) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the connections of the group dropped (see [Client.DroppedSecurityLogEntries](#func-client-droppedsecuritylogentries)).
 
 #### func (Group) FlushObservations
 

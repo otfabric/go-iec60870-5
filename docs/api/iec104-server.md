@@ -919,6 +919,14 @@ func (s *Server) DroppedObservations() uint64
 
 DroppedObservations returns how many calls of the Logger and of the Metrics hooks the server dropped: queued on a full lane, or ended without returning normally. Neither runs on a goroutine of the protocol; each has a lane of its own that holds 1024 calls.
 
+#### func (Server) DroppedSecurityLogEntries
+
+```go
+func (s *Server) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the server dropped: refusals of a request or a connection, by the authorizer, the roles, an admission limit, the accept filter or the TLS certificate policy, ASDUs that the security association discarded, and what binds a connection to an association. They have a queue of their own, with its own goroutine, that holds 256 entries: ordinary entries never take its room, and a Logger call for an ordinary entry that blocks does not hold them. A cumulative total, apart from DroppedObservations.
+
 #### func (Server) Enqueue
 
 ```go

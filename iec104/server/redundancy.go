@@ -286,11 +286,11 @@ func (g *group) releaseAll(s *Session) {
 func (g *group) started(s *Session) {
 	if !g.eligible(s) {
 		if s.unverified {
-			g.srv.log.Debug("session not made the active connection: no verified TLS client certificate",
+			g.srv.log.Security().Debug("session not made the active connection: no verified TLS client certificate",
 				"group", g.name, "session", s.id)
 		} else {
 			// Not before its association is bound: see bound.
-			g.srv.log.Debug("event queue not handed to a session that is not bound to its association",
+			g.srv.log.Security().Debug("event queue not handed to a session that is not bound to its association",
 				"group", g.name, "session", s.id)
 		}
 		return
@@ -430,7 +430,7 @@ func (g *group) pump() {
 			// The roles of the controlling station exclude the event
 			// (IEC TS 60870-5-7:2025 8.2, MONITOR DATA): it is not for
 			// this association, and would be refused again.
-			g.srv.log.Debug("event not sent: the controlling station's roles lack MONITOR DATA", "group", g.name)
+			g.srv.log.Security().Debug("event not sent: the controlling station's roles lack MONITOR DATA", "group", g.name)
 			g.acked(item)
 			continue
 		}

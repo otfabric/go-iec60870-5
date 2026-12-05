@@ -19,7 +19,13 @@ import (
 // client, server or link station), which calls the logger in order. The
 // queue holds 1024 entries; an entry that finds it full is dropped and
 // counted (DroppedObservations of the station, DroppedLogEntries of a
-// link station). A logger that blocks delays only later entries. Its
+// link station). A logger that blocks delays only later entries.
+// Security entries (refusals of a request or a connection, TLS
+// certificate refusals and the like) have a queue of 256 and a goroutine
+// of their own, counted apart (DroppedSecurityLogEntries), so that
+// ordinary entries neither take their room nor hold them: the logger is
+// called on two goroutines at once, in order per kind, and must be safe
+// for concurrent use, as a slog.Handler is. Its
 // DebugEnabled is asked when the station is made and again after each
 // entry, on that goroutine; a FieldLogger's With is called there too, at
 // the first entry that needs it. Close of a station does not wait for the

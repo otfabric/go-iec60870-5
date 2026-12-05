@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // BalancedHandler is the user of a balanced station: it receives the
@@ -125,7 +126,9 @@ func (b *Balanced) DroppedLogEntries() uint64 { return b.p.log.Dropped() }
 // call that does not return is waited for only until ctx ends. Called from
 // the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
 // goroutine of this module calls it.
-func (b *Balanced) FlushLogEntries(ctx context.Context) error { return b.p.log.Lane().Wait(ctx) }
+func (b *Balanced) FlushLogEntries(ctx context.Context) error {
+	return lane.WaitAll(ctx, b.p.log.Lanes()...)
+}
 
 func (b *Balanced) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle || !Control(f.Control).PRM() {

@@ -9,20 +9,20 @@ import (
 
 func init() { linklane.Of = loggerLane }
 
-// loggerLane is linklane.Of: the lane of a station's logger.
-func loggerLane(station any) *lane.Lane {
+// loggerLane is linklane.Of: the lanes of a station's logger.
+func loggerLane(station any) []*lane.Lane {
 	switch x := station.(type) {
 	case *Primary:
 		if x != nil {
-			return x.p.log.Lane()
+			return x.p.log.Lanes()
 		}
 	case *Secondary:
 		if x != nil {
-			return x.p.log.Lane()
+			return x.p.log.Lanes()
 		}
 	case *Balanced:
 		if x != nil {
-			return x.p.log.Lane()
+			return x.p.log.Lanes()
 		}
 	}
 	return nil

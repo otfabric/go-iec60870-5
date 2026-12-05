@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -228,7 +229,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("%w: %w", iec101.ErrInvalidConfig, err)
 	}
 	close(s.built)
-	s.running.Lanes(s.tail, s.log.Lane(), linklane.Of(s.sec), linklane.Of(s.bal))
+	s.running.Lanes(s.tail, slices.Concat(s.log.Lanes(), linklane.Of(s.sec), linklane.Of(s.bal))...)
 	s.tail.Go(s.handle)
 	if s.bal != nil {
 		s.tail.Go(s.runBalanced)
@@ -287,6 +288,14 @@ func (s *Server) AbandonedTotal() uint64 { return s.running.AbandonedTotal() }
 // its own, never on a goroutine of the protocol, and its queue holds 1024
 // entries.
 func (s *Server) DroppedObservations() uint64 { return s.log.Dropped() + linkDropped(s.sec, s.bal) }
+
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the server dropped: requests refused by Config.Authorizer.
+// They have a queue of their own, with its own goroutine, that holds 256
+// entries: ordinary entries never take its room, and a Logger call for an
+// ordinary entry that blocks does not hold them. A cumulative total, apart
+// from DroppedObservations.
+func (s *Server) DroppedSecurityLogEntries() uint64 { return s.log.DroppedSecurity() }
 
 // FlushObservations returns nil once every entry for Config.Logger that the
 // server queued before the call, its link's included, has been written or

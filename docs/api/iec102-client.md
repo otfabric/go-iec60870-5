@@ -136,6 +136,14 @@ func (c *Client) DroppedObservations() uint64
 
 DroppedObservations returns how many entries for Config.Logger the client dropped, its link's included: the Logger runs on a goroutine of its own, never on a goroutine of the protocol, and its queue holds 1024 entries.
 
+#### func (Client) DroppedSecurityLogEntries
+
+```go
+func (c *Client) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the client dropped, a cumulative total apart from DroppedObservations. The client writes none at present: the refusals of its controlled station reach it as negative confirmations. Security entries have a queue of their own, with its own goroutine, that holds 256 entries.
+
 #### func (Client) Err
 
 ```go

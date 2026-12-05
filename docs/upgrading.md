@@ -37,6 +37,23 @@ Every client, server, group and link station.
   }
   ```
 
+- **Security entries have a queue of their own: the Logger is called on
+  two goroutines at once, in order per kind.** Refusals of a request or a
+  connection, TLS certificate refusals and the other security entries
+  (OBSERVABILITY.md lists them) are written on their own goroutine, from a
+  queue of 256 that ordinary entries cannot fill;
+  `DroppedSecurityLogEntries()` counts what it dropped. Nothing to change
+  if your Logger is safe for concurrent use, as a `slog.Handler` behind
+  `iec60870.NewSlogLogger` is. A Logger that is not must take a lock; one
+  that needs the entries of both kinds in one order must order them by
+  time or by the fields.
+
+  ```go
+  if n := srv.DroppedSecurityLogEntries(); n > 0 {
+      alert("%d security log entries dropped", n)
+  }
+  ```
+
 ## v0.22.0
 
 The IEC 101 client.

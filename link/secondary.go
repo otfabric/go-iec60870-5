@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // SecondaryHandler is the user of a secondary station: it receives the
@@ -161,7 +162,9 @@ func (s *Secondary) DroppedLogEntries() uint64 { return s.p.log.Dropped() }
 // call that does not return is waited for only until ctx ends. Called from
 // the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
 // goroutine of this module calls it.
-func (s *Secondary) FlushLogEntries(ctx context.Context) error { return s.p.log.Lane().Wait(ctx) }
+func (s *Secondary) FlushLogEntries(ctx context.Context) error {
+	return lane.WaitAll(ctx, s.p.log.Lanes()...)
+}
 
 func (s *Secondary) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle {

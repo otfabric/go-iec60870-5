@@ -8,7 +8,12 @@
 // The application's logger is application code. It is called on a lane
 // of its own (internal/lane), never on the goroutine that logs: an entry
 // is queued and the call returns, and a full lane drops the entry,
-// counted (Dropped). Every call of the logger is guarded: a call that does
+// counted (Dropped). Security entries (Security) have a lane of their own,
+// with its own goroutine, bound and count (DroppedSecurity): ordinary
+// entries never take its room, and an ordinary call of the logger that
+// blocks does not hold them (OBS-R03 of otfabric/engineering). So the
+// logger may be called on two goroutines at once, in order per kind.
+// Every call of the logger is guarded: a call that does
 // not return normally loses its entry, and the failure is written once
 // more, with the value and the stack, through the logger's Errorf (see
 // rescue). The station that logged goes on.
@@ -38,8 +43,19 @@ type Logger struct {
 	// debugOn is what debug last said: asked when the Logger is made, on
 	// the caller's goroutine, and again on the lane after each entry.
 	debugOn *atomic.Bool
-	lane    *lane.Lane // shared by the loggers With derives
+	// ord and sec are the lanes of ordinary and of security entries,
+	// shared by the loggers With and Security derive; security says
+	// which one this logger writes on.
+	ord, sec *lane.Lane
+	security bool
 }
+
+// SecurityLength is the number of security entries a logger holds: room
+// for a burst of refusals and rejections that ordinary entries cannot
+// take. A security entry follows a decision about a peer's connection or
+// request, and repeated admission rejections are written as one entry
+// with a count, so 256 covers a burst while it bounds the memory.
+const SecurityLength = 256
 
 // New returns a logger for a component, named "<standard>.<role>" (for
 // example "iec104.client", "iec101.server"). kv are fields every entry of
@@ -48,7 +64,8 @@ func New(base iec60870.Logger, component string, kv ...any) *Logger {
 	if base == nil {
 		return nil
 	}
-	l := &Logger{base: base, prefix: strings.ReplaceAll(component, ".", " "), lane: &lane.Lane{}, debugOn: &atomic.Bool{}}
+	l := &Logger{base: base, prefix: strings.ReplaceAll(component, ".", " "), debugOn: &atomic.Bool{},
+		ord: &lane.Lane{}, sec: &lane.Lane{Max: SecurityLength}}
 	l.static = append([]any{"component", component}, kv...)
 	if fl, ok := base.(iec60870.FieldLogger); ok {
 		l.fields = &fields{root: fl, kv: l.static, l: l}
@@ -87,40 +104,75 @@ func (l *Logger) DebugEnabled() bool {
 	return l != nil && l.debugOn.Load()
 }
 
-// Lane returns the lane the logger writes on, for the station to account
-// at its close; nil for a nil logger.
-func (l *Logger) Lane() *lane.Lane {
+// Security returns a logger that writes on the lane of security entries:
+// refusals of a request or a connection, by an authorizer, a role, an
+// admission limit, an accept filter or a TLS certificate policy, and what
+// binds a connection to an association.
+func (l *Logger) Security() *Logger {
 	if l == nil {
 		return nil
 	}
-	return l.lane
+	c := *l
+	c.security = true
+	return &c
 }
 
-// Dropped returns how many entries were lost: queued on a full lane, or
-// their call of the application's logger did not return normally.
+// Lanes returns the lanes the logger writes on, ordinary and security,
+// for the station to account at its close and to flush; nil for a nil
+// logger.
+func (l *Logger) Lanes() []*lane.Lane {
+	if l == nil {
+		return nil
+	}
+	return []*lane.Lane{l.ord, l.sec}
+}
+
+// Dropped returns how many ordinary entries were lost: queued on a full
+// lane, or their call of the application's logger did not return
+// normally.
 func (l *Logger) Dropped() uint64 {
 	if l == nil {
 		return 0
 	}
-	return l.lane.Dropped()
+	return l.ord.Dropped()
 }
 
-// Flush returns a channel closed once the entries written before it have
-// reached the application's logger (or were dropped). For tests.
-func (l *Logger) Flush() <-chan struct{} {
+// DroppedSecurity returns how many security entries were lost, as
+// Dropped counts ordinary ones.
+func (l *Logger) DroppedSecurity() uint64 {
 	if l == nil {
-		done := make(chan struct{})
+		return 0
+	}
+	return l.sec.Dropped()
+}
+
+// Flush returns a channel closed once the entries written before it, of
+// both kinds, have reached the application's logger (or were dropped).
+// For tests.
+func (l *Logger) Flush() <-chan struct{} {
+	done := make(chan struct{})
+	if l == nil {
 		close(done)
 		return done
 	}
-	return l.lane.Flush()
+	ord, sec := l.ord.Flush(), l.sec.Flush()
+	go func() {
+		<-ord
+		<-sec
+		close(done)
+	}()
+	return done
 }
 
 // put queues write for the lane, with a copy of kv: the caller may reuse a
 // byte slice it logged.
 func (l *Logger) put(kv []any, write func(kv []any)) {
 	kv = snapshot(kv)
-	l.lane.Put(func() {
+	target := l.ord
+	if l.security {
+		target = l.sec
+	}
+	target.Put(func() {
 		write(kv)
 		if l.debug != nil {
 			l.debugOn.Store(l.debugEnabled())

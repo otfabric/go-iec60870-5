@@ -406,6 +406,17 @@ func (g *Group) DroppedObservations() uint64 {
 	return n
 }
 
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the connections of the group dropped (see
+// [Client.DroppedSecurityLogEntries]).
+func (g *Group) DroppedSecurityLogEntries() uint64 {
+	var n uint64
+	for _, c := range g.clients {
+		n += c.DroppedSecurityLogEntries()
+	}
+	return n
+}
+
 // FlushObservations is [Client.FlushObservations] for every connection of
 // the group: it returns nil once every call of the Logger and of the
 // Metrics hooks that they queued before the call has been made or dropped

@@ -221,7 +221,7 @@ func (w *Watch) ended(ctx context.Context, reason iec104.TLSCheckReason, ev iec1
 // refuse reports the refusal err of a check and returns it.
 func (w *Watch) refuse(reason iec104.TLSCheckReason, ev iec104.TLSCertEvent, err error) error {
 	ev.Kind, ev.Err = iec104.TLSCertRefused, err
-	w.Log.Warn("TLS certificate refused", "check", reason.String(), "error", err)
+	w.Log.Security().Warn("TLS certificate refused", "check", reason.String(), "error", err)
 	w.emit(ev)
 	return err
 }
@@ -231,9 +231,9 @@ func (w *Watch) refuse(reason iec104.TLSCheckReason, ev iec104.TLSCertEvent, err
 func (w *Watch) emit(ev iec104.TLSCertEvent) {
 	switch ev.Kind {
 	case iec104.TLSCertExpiring:
-		w.Log.Warn("TLS certificate expiring", "not_after", ev.NotAfter.Format(time.RFC3339))
+		w.Log.Security().Warn("TLS certificate expiring", "not_after", ev.NotAfter.Format(time.RFC3339))
 	case iec104.TLSCertExpired:
-		w.Log.Warn("TLS certificate expired", "not_after", ev.NotAfter.Format(time.RFC3339))
+		w.Log.Security().Warn("TLS certificate expired", "not_after", ev.NotAfter.Format(time.RFC3339))
 	case iec104.TLSCertRevalidated, iec104.TLSCertRefused:
 		// A revalidation is not logged; a refusal is logged by check.
 	}

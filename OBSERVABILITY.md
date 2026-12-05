@@ -139,7 +139,31 @@ per logger writes them in order. An entry that finds the queue full is
 dropped and counted (`DroppedObservations()` of a client, server or group,
 `DroppedLogEntries()` of a link station). A logger that blocks delays only
 the entries after it, and `Close` does not wait for it; entries queued
-before `Close` returned may be written after it. `DebugEnabled` is asked
+before `Close` returned may be written after it, and
+`FlushObservations(ctx)` (`FlushLogEntries(ctx)` of a link station)
+waits for them within a context.
+
+Security entries have a queue and a goroutine of their own, of 256
+entries, counted apart (`DroppedSecurityLogEntries()` of a client, server
+or group): the IEC 104 server's refusals by the authorizer
+(`request refused by the authorizer`, `request refused: the authorizer
+did not return normally`) and by the roles (`request not permitted by the
+roles of the controlling station`), its connection rejections
+(`connections rejected`, `connection rejected`), the TLS certificate
+policy's `TLS certificate refused`, `TLS certificate expiring` and
+`TLS certificate expired` (client and server), `security discarded an
+ASDU`, `dropping ASDU: the association is carried by another connection`,
+the association entries of the server (`no association for the
+controlling station`, `session bound to the association of the
+controlling station`, `security endpoint factory returned after every
+connection stopped waiting: discarded`), its redundancy entries about
+verified certificates and associations, the client's `request refused:
+type not allowed`, and the refusals of the IEC 101, 102 and 103 servers'
+authorizers. A flood of ordinary entries, such as per-frame debug entries
+that a peer's traffic drives, never takes their room, and a logger call
+for an ordinary entry that blocks does not hold them. So the logger may be
+called on two goroutines at once, in order per kind. Why 256: see
+ARCHITECTURE.md. `DebugEnabled` is asked
 when the station is made and after each entry. Per-frame debug entries are
 not built at all when the logger is not enabled for debug.
 

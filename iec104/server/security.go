@@ -238,7 +238,7 @@ func (a *associations) settle(aim uint16, m *making, ep *sec.Endpoint, err error
 	a.mu.Unlock()
 	close(m.done)
 	if discarded {
-		log.Warn("security endpoint factory returned after every connection stopped waiting: discarded",
+		log.Security().Warn("security endpoint factory returned after every connection stopped waiting: discarded",
 			"aim", aim, "abandoned", wasAbandoned)
 	}
 }
@@ -416,7 +416,7 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 			if errors.Is(err, errFactory) && r.abort != nil {
 				r.abort()
 			}
-			r.log.Warn("no association for the controlling station", "aim", aim, "error", err)
+			r.log.Security().Warn("no association for the controlling station", "aim", aim, "error", err)
 			return nil, nil, err
 		}
 		r.cand, r.candAIM, r.candPending = ep, aim, pending
@@ -440,7 +440,7 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 		r.cand, r.candPending = nil, false
 		r.ep.Store(ep)
 		r.owner = nil
-		r.log.Debug("session bound to the association of the controlling station", "aim", r.candAIM)
+		r.log.Security().Debug("session bound to the association of the controlling station", "aim", r.candAIM)
 		if r.bound != nil {
 			r.bound()
 		}

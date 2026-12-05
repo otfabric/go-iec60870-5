@@ -187,7 +187,7 @@ func New(addr string, opts ...Option) (*Client, error) {
 	c.workers = lifecycle.NewTail(c.finish)
 	c.tail.Hold() // workers', released when the close is told
 	c.closer = lifecycle.Closer{Tail: c.workers, Stop: c.stopParts, Inside: c.inCallback}
-	c.running.Lanes(c.workers, &c.obs, c.log.Lane())
+	c.running.Lanes(c.workers, append([]*lane.Lane{&c.obs}, c.log.Lanes()...)...)
 	if o.metrics != nil {
 		c.metrics = clientMetrics{c: c, m: o.metrics}
 	}
@@ -977,6 +977,16 @@ func (c *Client) observeMetrics(name string, f func()) {
 // protocol; each has a lane of its own that holds 1024 calls.
 func (c *Client) DroppedObservations() uint64 { return c.obs.Dropped() + c.log.Dropped() }
 
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the client dropped: requests refused by WithAllowedTypes, ASDUs
+// that the security association discarded, and the TLS certificate
+// policy's refusals and expiry warnings.
+// They have a queue of their own, with its own goroutine, that holds 256
+// entries: ordinary entries never take its room, and a Logger call for an
+// ordinary entry that blocks does not hold them. A cumulative total, apart
+// from DroppedObservations.
+func (c *Client) DroppedSecurityLogEntries() uint64 { return c.log.DroppedSecurity() }
+
 // FlushObservations returns nil once every call of the Logger and of the
 // Metrics hooks that the client queued before the call has been made or
 // dropped and counted (DroppedObservations), or ctx.Err() when ctx ends
@@ -1241,7 +1251,7 @@ func (c *Client) allows(t asdu.TypeID) error {
 	if _, ok := c.opts.allowed[t]; ok {
 		return nil
 	}
-	c.log.Warn("request refused: type not allowed", "type", t.String())
+	c.log.Security().Warn("request refused: type not allowed", "type", t.String())
 	return fmt.Errorf("%w: %s", iec104.ErrTypeNotAllowed, t)
 }
 

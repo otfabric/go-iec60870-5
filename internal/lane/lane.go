@@ -32,13 +32,18 @@ import (
 // never end. The root package sets it to iec60870.ErrFlushFromObserver.
 var ErrWaitFromLane = errors.New("iec60870: flush called from a Logger or Metrics method")
 
-// Length is the number of functions a Lane holds.
+// Length is the number of functions a Lane holds unless its Max says
+// otherwise.
 const Length = 1024
 
 // Lane is a bounded queue of observational calls with its own goroutine.
 // The zero value is ready to use; a nil *Lane runs nothing and counts
 // nothing.
 type Lane struct {
+	// Max is the number of functions the lane holds; zero or less is
+	// Length. Set before the first Put.
+	Max int
+
 	mu      sync.Mutex
 	items   []func()
 	running bool
@@ -56,13 +61,17 @@ type Lane struct {
 }
 
 // Put queues f and reports whether it did. It never calls f and never
-// blocks: when Length functions are queued, f is dropped and counted.
+// blocks: when the lane holds Max functions, f is dropped and counted.
 func (l *Lane) Put(f func()) bool {
 	if l == nil {
 		return false
 	}
+	limit := l.Max
+	if limit <= 0 {
+		limit = Length
+	}
 	l.mu.Lock()
-	if len(l.items) >= Length {
+	if len(l.items) >= limit {
 		l.mu.Unlock()
 		l.dropped.Add(1)
 		return false
