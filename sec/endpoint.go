@@ -292,7 +292,7 @@ func (e *Endpoint) unlock() {
 	if f := e.cfg.OnEvent; f != nil {
 		for _, x := range ev {
 			// An observation: a panic changes nothing (OBS-R02).
-			_ = callback.Call(e.log, "sec.Config.OnEvent", func() { f(x) })
+			_ = callback.Call(e.log.Security(), "sec.Config.OnEvent", func() { f(x) })
 		}
 	}
 }

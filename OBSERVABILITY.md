@@ -158,8 +158,10 @@ controlling station`, `session bound to the association of the
 controlling station`, `security endpoint factory returned after every
 connection stopped waiting: discarded`), its redundancy entries about
 verified certificates and associations, the client's `request refused:
-type not allowed`, and the refusals of the IEC 101, 102 and 103 servers'
-authorizers. A flood of ordinary entries, such as per-frame debug entries
+type not allowed`, the refusals of the IEC 101, 102 and 103 servers'
+authorizers, and the report of a security callback that did not return
+normally (the IEC 104 server's security endpoint factory; on
+`sec.Config.Logger`, `OnEvent`, `KeyStore.Save` and `Rand`). A flood of ordinary entries, such as per-frame debug entries
 that a peer's traffic drives, never takes their room, and a logger call
 for an ordinary entry that blocks does not hold them. So the logger may be
 called on two goroutines at once, in order per kind. Why 256: see

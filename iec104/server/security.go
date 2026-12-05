@@ -195,7 +195,7 @@ func (a *associations) make(aim uint16, m *making, log *logx.Logger) {
 		}
 		a.settle(aim, m, ep, err, log)
 	}()
-	if cerr := callback.Call(log, "security endpoint factory", func() { ep, err = a.newEndpoint(a.group, aim) }); cerr != nil {
+	if cerr := callback.Call(log.Security(), "security endpoint factory", func() { ep, err = a.newEndpoint(a.group, aim) }); cerr != nil {
 		ep, err = nil, fmt.Errorf("%w: %w", errFactory, cerr)
 	} else if err == nil && (ep == nil || ep.Role() != sec.Controlled) {
 		ep, err = nil, fmt.Errorf("%w: security of redundancy group %q, AIM %d: the endpoint needs the controlled role",

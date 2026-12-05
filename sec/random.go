@@ -174,7 +174,7 @@ func (e *Endpoint) runFill(f *randFill) {
 		e.unlock()
 		close(f.done)
 	}()
-	if cerr := callback.Call(e.log, "sec.Config.Rand", func() { _, err = io.ReadFull(e.cfg.Rand, buf) }); cerr != nil {
+	if cerr := callback.Call(e.log.Security(), "sec.Config.Rand", func() { _, err = io.ReadFull(e.cfg.Rand, buf) }); cerr != nil {
 		err = cerr
 	}
 	normal = true

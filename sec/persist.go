@@ -131,7 +131,7 @@ func (e *Endpoint) runSave(j *saveJob) {
 		}
 		close(j.done)
 	}()
-	if cerr := callback.Call(e.log, "sec.KeyStore.Save", func() { err = e.store(j.st) }); cerr != nil {
+	if cerr := callback.Call(e.log.Security(), "sec.KeyStore.Save", func() { err = e.store(j.st) }); cerr != nil {
 		err = cerr
 	}
 	normal = true
