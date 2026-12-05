@@ -183,6 +183,14 @@ func (b *Balanced) Err() error
 
 Err returns the error that stopped the station, if any (see [Primary.Err](#func-primary-err)).
 
+#### func (Balanced) FlushLogEntries
+
+```go
+func (b *Balanced) FlushLogEntries(ctx context.Context) error
+```
+
+FlushLogEntries returns nil once every entry for Config.Logger that the station queued before the call has been written or dropped and counted (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works after the station stopped. While it waits it holds no lock of the station and stops nothing: the reader and the writer go on. A Logger call that does not return is waited for only until ctx ends. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+
 #### func (Balanced) Init
 
 ```go
@@ -564,6 +572,14 @@ func (pr *Primary) Err() error
 
 Err returns the error that stopped the station, if any: a transport error, or a callback that did not return normally (wrapping ErrClosed).
 
+#### func (Primary) FlushLogEntries
+
+```go
+func (pr *Primary) FlushLogEntries(ctx context.Context) error
+```
+
+FlushLogEntries returns nil once every entry for Config.Logger that the station queued before the call has been written or dropped and counted (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works after the station stopped. While it waits it holds no lock of the station and stops nothing: the reader and the writer go on. A Logger call that does not return is waited for only until ctx ends. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+
 #### func (Primary) Init
 
 ```go
@@ -689,6 +705,14 @@ func (s *Secondary) Err() error
 ```
 
 Err returns the error that stopped the station, if any (see [Primary.Err](#func-primary-err)).
+
+#### func (Secondary) FlushLogEntries
+
+```go
+func (s *Secondary) FlushLogEntries(ctx context.Context) error
+```
+
+FlushLogEntries returns nil once every entry for Config.Logger that the station queued before the call has been written or dropped and counted (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works after the station stopped. While it waits it holds no lock of the station and stops nothing: the reader and the writer go on. A Logger call that does not return is waited for only until ctx ends. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Secondary) NoReplyDropped
 

@@ -18,8 +18,21 @@ Every client, server, group and link station.
   the Logger or Metrics still running when the close completes is counted
   in `AbandonedTotal()`, and in `Abandoned()` until it returns.
 
+  To have every entry and Metrics call made before you read the log or
+  the counts, or close the logger's sink, call `FlushObservations` after
+  `Close` (`FlushLogEntries` on a link station), with a context of your
+  own that bounds the wait: a Logger or Metrics method that does not
+  return holds it until that context ends. Do not call it from a Logger
+  or Metrics method; there it returns `iec60870.ErrFlushFromObserver`.
+
   ```go
-  if n := srv.DroppedObservations(); n > 0 {
+  _ = c.Close()
+  ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+  defer cancel()
+  if err := c.FlushObservations(ctx); err != nil {
+      log.Printf("log entries or Metrics calls still queued: %v", err)
+  }
+  if n := c.DroppedObservations(); n > 0 {
       log.Printf("%d log entries or Metrics calls dropped", n)
   }
   ```

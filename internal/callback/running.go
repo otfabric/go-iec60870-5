@@ -227,6 +227,15 @@ func (r *Running) Lanes(tail interface{ After(func()) }, ls ...*lane.Lane) {
 	tail.After(r.LeaveLanes)
 }
 
+// LaneList returns the station's lanes, for a group that flushes its
+// members'.
+func (r *Running) LaneList() []*lane.Lane { return r.lanes }
+
+// FlushLanes returns nil once what was queued on the station's lanes
+// before the call has run or been dropped, or ctx.Err() (see
+// lane.WaitAll). No goroutine of the library calls it.
+func (r *Running) FlushLanes(ctx context.Context) error { return lane.WaitAll(ctx, r.lanes...) }
+
 // LeaveLanes records the calls running on the station's lanes, once: each
 // is counted in AbandonedTotal, and in Abandoned until it returns.
 func (r *Running) LeaveLanes() {

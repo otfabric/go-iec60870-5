@@ -117,6 +117,16 @@ func (b *Balanced) Err() error { return b.p.err() }
 // the reader or the writer, and its queue holds 1024 entries.
 func (b *Balanced) DroppedLogEntries() uint64 { return b.p.log.Dropped() }
 
+// FlushLogEntries returns nil once every entry for Config.Logger that the
+// station queued before the call has been written or dropped and counted
+// (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works
+// after the station stopped. While it waits it holds no lock of the
+// station and stops nothing: the reader and the writer go on. A Logger
+// call that does not return is waited for only until ctx ends. Called from
+// the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
+// goroutine of this module calls it.
+func (b *Balanced) FlushLogEntries(ctx context.Context) error { return b.p.log.Lane().Wait(ctx) }
+
 func (b *Balanced) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle || !Control(f.Control).PRM() {
 		b.x.offer(f)

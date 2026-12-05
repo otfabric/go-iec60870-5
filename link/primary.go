@@ -101,6 +101,16 @@ func (pr *Primary) Err() error { return pr.p.err() }
 // the reader or the writer, and its queue holds 1024 entries.
 func (pr *Primary) DroppedLogEntries() uint64 { return pr.p.log.Dropped() }
 
+// FlushLogEntries returns nil once every entry for Config.Logger that the
+// station queued before the call has been written or dropped and counted
+// (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works
+// after the station stopped. While it waits it holds no lock of the
+// station and stops nothing: the reader and the writer go on. A Logger
+// call that does not return is waited for only until ctx ends. Called from
+// the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
+// goroutine of this module calls it.
+func (pr *Primary) FlushLogEntries(ctx context.Context) error { return pr.p.log.Lane().Wait(ctx) }
+
 // nextFCB toggles and returns the FCB for a new message to addr.
 func (pr *Primary) nextFCB(addr uint16) bool {
 	pr.mu.Lock()

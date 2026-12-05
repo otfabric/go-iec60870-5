@@ -462,6 +462,14 @@ func (s *Server) Event(cause iec103.Cause, fun iec103.FunctionType, inf iec103.I
 
 Event queues a time-tagged message (ASDU 1) with the station's time as class 1 data.
 
+#### func (Server) FlushObservations
+
+```go
+func (s *Server) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every entry for Config.Logger that the server queued before the call, its link's included, has been written or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the entries still queued. While it waits it holds no lock of the server and stops nothing: the protocol goes on. A Logger call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+
 #### func (Server) GenericAnswer
 
 ```go

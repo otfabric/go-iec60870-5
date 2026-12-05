@@ -12,6 +12,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 )
@@ -403,6 +404,18 @@ func (g *Group) DroppedObservations() uint64 {
 		n += c.DroppedObservations()
 	}
 	return n
+}
+
+// FlushObservations is [Client.FlushObservations] for every connection of
+// the group: it returns nil once every call of the Logger and of the
+// Metrics hooks that they queued before the call has been made or dropped
+// and counted, or ctx.Err() when ctx ends first.
+func (g *Group) FlushObservations(ctx context.Context) error {
+	var ls []*lane.Lane
+	for _, c := range g.clients {
+		ls = append(ls, c.running.LaneList()...)
+	}
+	return lane.WaitAll(ctx, ls...)
 }
 
 // AbandonedTotal returns how many of the group's callbacks were running

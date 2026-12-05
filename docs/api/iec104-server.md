@@ -935,6 +935,14 @@ In the "default" group with [WithSecurity](#func-withsecurity), only a connectio
 
 Enqueue never blocks. Compare [Server.Broadcast](#func-server-broadcast), which sends immediately to every started session and buffers nothing.
 
+#### func (Server) FlushObservations
+
+```go
+func (s *Server) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every call of the Logger and of the Metrics hooks that the server queued before the call has been made or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the calls still queued. While it waits it holds no lock of the server and takes no worker: the link goes on sending, acknowledging and timing. A call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger or a Metrics hook, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+
 #### func (Server) ListenAndServe
 
 ```go

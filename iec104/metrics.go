@@ -21,7 +21,9 @@ import (
 // Close does not wait for it. The frame given to OnFrameSent and
 // OnFrameReceived is a copy that the method may keep. Close may be called
 // from a method; it waits for the station as from any other goroutine
-// that is not one of its callbacks.
+// that is not one of its callbacks. To have every queued call made, for
+// example before reading the counts after Close, call FlushObservations
+// of the client, group or server with a context that bounds the wait.
 //
 // Embed [NopMetrics] to implement only the callbacks you need and to stay
 // compatible when methods are added.

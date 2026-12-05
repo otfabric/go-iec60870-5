@@ -977,6 +977,19 @@ func (c *Client) observeMetrics(name string, f func()) {
 // protocol; each has a lane of its own that holds 1024 calls.
 func (c *Client) DroppedObservations() uint64 { return c.obs.Dropped() + c.log.Dropped() }
 
+// FlushObservations returns nil once every call of the Logger and of the
+// Metrics hooks that the client queued before the call has been made or
+// dropped and counted (DroppedObservations), or ctx.Err() when ctx ends
+// first. It also works after Close, which does not wait for the calls
+// still queued. While it waits it holds no lock of the client and takes
+// no worker: the link goes on sending, acknowledging and timing. A call
+// that does not return is waited for only until ctx ends; one still
+// running when the close completed is counted in Abandoned and
+// AbandonedTotal. Called from the Logger or a Metrics hook, it returns
+// [iec60870.ErrFlushFromObserver] at once. No goroutine of this module
+// calls it.
+func (c *Client) FlushObservations(ctx context.Context) error { return c.running.FlushLanes(ctx) }
+
 // abort closes the client after one of its callbacks did not return
 // normally, from any goroutine and without waiting: it may run on one that
 // Close waits for (Connect, the reconnect loop, the link's). Nothing more

@@ -144,6 +144,14 @@ func (c *Client) Err() error
 
 Err returns the error that stopped the station: the transport's, or that of a callback that did not return normally (wrapping [iec102.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrClosed)); nil while it runs or after Close.
 
+#### func (Client) FlushObservations
+
+```go
+func (c *Client) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every entry for Config.Logger that the client queued before the call, its link's included, has been written or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the entries still queued. While it waits it holds no lock of the client and stops nothing: the protocol goes on. A Logger call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+
 #### func (Client) HandlerDropped
 
 ```go

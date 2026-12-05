@@ -420,6 +420,18 @@ func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
 // entries.
 func (c *Client) DroppedObservations() uint64 { return c.log.Dropped() + linkDropped(c.pri, c.bal) }
 
+// FlushObservations returns nil once every entry for Config.Logger that the
+// client queued before the call, its link's included, has been written or
+// dropped and counted (DroppedObservations), or ctx.Err() when ctx ends
+// first. It also works after Close, which does not wait for the entries
+// still queued. While it waits it holds no lock of the client and stops
+// nothing: the protocol goes on. A Logger call that does not return is
+// waited for only until ctx ends; one still running when the close
+// completed is counted in Abandoned and AbandonedTotal. Called from the
+// Logger, it returns [iec60870.ErrFlushFromObserver] at once. No goroutine
+// of this module calls it.
+func (c *Client) FlushObservations(ctx context.Context) error { return c.running.FlushLanes(ctx) }
+
 // linkDropped is DroppedLogEntries of the link in use.
 func linkDropped(pri *link.Primary, bal *link.Balanced) uint64 {
 	if bal != nil {

@@ -229,6 +229,14 @@ func (c *Client) DroppedObservations() uint64
 
 DroppedObservations returns how many calls of the Logger and of the Metrics hooks the client dropped: queued on a full lane, or ended without returning normally. Neither runs on a goroutine of the protocol; each has a lane of its own that holds 1024 calls.
 
+#### func (Client) FlushObservations
+
+```go
+func (c *Client) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every call of the Logger and of the Metrics hooks that the client queued before the call has been made or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the calls still queued. While it waits it holds no lock of the client and takes no worker: the link goes on sending, acknowledging and timing. A call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger or a Metrics hook, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+
 #### func (Client) GetFile
 
 ```go
@@ -545,6 +553,14 @@ func (g *Group) DroppedObservations() uint64
 ```
 
 DroppedObservations returns how many calls of the Logger and of the Metrics hooks the connections of the group dropped (see [Client.DroppedObservations](#func-client-droppedobservations)).
+
+#### func (Group) FlushObservations
+
+```go
+func (g *Group) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations is [Client.FlushObservations](#func-client-flushobservations) for every connection of the group: it returns nil once every call of the Logger and of the Metrics hooks that they queued before the call has been made or dropped and counted, or ctx.Err() when ctx ends first.
 
 #### func (Group) GetFile
 

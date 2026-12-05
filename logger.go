@@ -22,7 +22,10 @@ import (
 // link station). A logger that blocks delays only later entries. Its
 // DebugEnabled is asked when the station is made and again after each
 // entry, on that goroutine; a FieldLogger's With is called there too, at
-// the first entry that needs it.
+// the first entry that needs it. Close of a station does not wait for the
+// queue: to have every entry written, for example before closing the
+// logger's sink, call FlushObservations of the station (FlushLogEntries of
+// a link station) with a context that bounds the wait.
 //
 // A call that does not return normally, of this interface or of
 // [FieldLogger], [ContextLogger] or DebugEnabled, loses its entry; the

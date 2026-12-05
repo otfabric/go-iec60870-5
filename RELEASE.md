@@ -6,9 +6,11 @@
 **Previous release:** v0.23.0
 
 A minor release of where the stations call the Logger and the IEC 104
-Metrics: on a goroutine of their own, behind a bounded queue. gorelease
-against v0.23.0 reports only additions (`DroppedObservations`,
-`DroppedLogEntries`); one behaviour changes as listed under Breaking.
+Metrics: on a goroutine of their own, behind a bounded queue, with a
+flush that waits for the queue within a context. gorelease against
+v0.23.0 reports only additions (`DroppedObservations`,
+`DroppedLogEntries`, `FlushObservations`, `FlushLogEntries`,
+`ErrFlushFromObserver`); one behaviour changes as listed under Breaking.
 
 ### Breaking
 
@@ -35,7 +37,10 @@ against v0.23.0 reports only additions (`DroppedObservations`,
   queued may still be written). Migration: wait for the entry or the
   count rather than read it at once; read `DroppedObservations` to see
   what was dropped; make the logger tolerate a call after its sink is
-  closed. Close from a Logger or Metrics method now waits for the
+  closed, or call `FlushObservations` (link stations:
+`FlushLogEntries`) after `Close` with a context that bounds the wait,
+before reading the log or the counts or closing the sink. Close from a
+Logger or Metrics method now waits for the
   station, as from any goroutine that is not one of its callbacks. No
   close waits for the queue: a Logger or Metrics call still running when
   the close completes is counted in `AbandonedTotal`, and in `Abandoned`
@@ -48,6 +53,26 @@ against v0.23.0 reports only additions (`DroppedObservations`,
   and Metrics calls dropped at a full queue), and `DroppedLogEntries` on
   the link stations (`link.Balanced`, `link.Primary`, `link.Secondary`).
   Both are cumulative totals.
+- `FlushObservations(ctx)` on every client, server and group, and
+  `FlushLogEntries(ctx)` on the link stations: it returns nil once every
+  entry and Metrics call queued before it has been made, or dropped and
+  counted, and `ctx.Err()` when `ctx` ends first. It works after `Close`.
+  While it waits it holds no lock of the station and takes no goroutine
+  of the protocol; a call that does not return is waited for only until
+  `ctx` ends, and a Flush that `ctx` ends changes no count. No goroutine
+  of this module calls it. Called from a Logger or Metrics method it
+  returns the new `iec60870.ErrFlushFromObserver` at once: the calls run
+  in order on one goroutine, so the flush would wait for itself.
+  Tests: `iec104/e2e.TestFlushObservationsLeavesTheLinkRunning` (the
+  link engine of the side whose Metrics are held, server and client,
+  goes on exchanging more than k I-frames each way, acknowledging them
+  and exchanging test frames past t3 within t1 during the Flush),
+  `TestFlushObservationsAbandonedAtItsContext` (no goroutine left, counts
+  unchanged), `TestFlushObservationsAfterClose`,
+  `TestFlushObservationsFromAnObserver`, `TestGroupFlushObservations`,
+  `iec101/e2e.TestFlushObservationsAfterCloseOfASerialClient`,
+  `link.TestFlushLogEntries`, `internal/lane.TestWait`,
+  `TestWaitFromLane`.
 
 ### Fixed
 
