@@ -243,7 +243,7 @@ DroppedSecurityLogEntries returns how many security entries for the Logger the c
 func (c *Client) FlushObservations(ctx context.Context) error
 ```
 
-FlushObservations returns nil once every call of the Logger and of the Metrics hooks that the client queued before the call has been made or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the calls still queued. While it waits it holds no lock of the client and takes no worker: the link goes on sending, acknowledging and timing. A call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger or a Metrics hook, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
+FlushObservations returns nil once every call of the Logger and of the Metrics hooks that the client queued before the call, and every call of sec.Config.OnEvent of its endpoint ([WithSecurity](#func-withsecurity); for a connection of a [Group](#type-group), see [Group.FlushObservations](#func-group-flushobservations)), has been made or dropped and counted (DroppedObservations, sec.Endpoint.DroppedSecurityEvents), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the calls still queued. While it waits it holds no lock of the client and takes no worker: the link goes on sending, acknowledging and timing. A call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger, a Metrics hook or OnEvent, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Client) GetFile
 
@@ -478,7 +478,7 @@ NewGroup returns a redundancy group over the given station addresses, which are 
 func (g *Group) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks (the switch handler and those of every connection) a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed. Calls of the Logger and of the Metrics hooks of the connections still running when their close completed count too, until they return.
+Abandoned returns how many of the application's callbacks (the switch handler and those of every connection) a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed. Calls of the Logger and of the Metrics hooks of the connections still running when their close completed count too, until they return, and so does a call of sec.Config.OnEvent of their shared endpoint still running when the group's close completed.
 
 #### func (Group) AbandonedTotal
 
@@ -576,7 +576,7 @@ DroppedSecurityLogEntries returns how many security entries for the Logger the c
 func (g *Group) FlushObservations(ctx context.Context) error
 ```
 
-FlushObservations is [Client.FlushObservations](#func-client-flushobservations) for every connection of the group: it returns nil once every call of the Logger and of the Metrics hooks that they queued before the call has been made or dropped and counted, or ctx.Err() when ctx ends first.
+FlushObservations is [Client.FlushObservations](#func-client-flushobservations) for every connection of the group: it returns nil once every call of the Logger and of the Metrics hooks that they queued before the call, and every call of sec.Config.OnEvent of their shared endpoint, has been made or dropped and counted, or ctx.Err() when ctx ends first.
 
 #### func (Group) GetFile
 
@@ -888,7 +888,7 @@ WithSecurity applies the application-layer security of IEC 62351-5 (IEC TS 60870
 
 The clients of a [Group](#type-group) serve one controlled station and share one Endpoint: the station keeps one association per controlling station, and the connection with data transfer started carries it. Security can be combined with [WithTLS](#func-withtls).
 
-The endpoint tells its sec.Config.OnEvent of security events on the goroutine that drives it, the connection's. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing.
+The endpoint tells its sec.Config.OnEvent of security events in order on a goroutine of its own, never on the connection's: an OnEvent that blocks holds no connection, and at most sec.EventQueueLength events wait for it (see [sec.Endpoint.DroppedSecurityEvents](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/sec#Endpoint.DroppedSecurityEvents)). OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing, and one that ends its goroutine (runtime.Goexit) loses that event, counted. The client accounts the calls of OnEvent with those of the Logger and the Metrics: [Client.FlushObservations](#func-client-flushobservations) waits for them, and one still running when the close completes is counted in Abandoned and AbandonedTotal.
 
 #### func WithStartHandler
 

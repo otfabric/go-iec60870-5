@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
@@ -24,6 +23,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
+	"github.com/otfabric/go-iec60870-5/internal/secbind"
 	"github.com/otfabric/go-iec60870-5/sec"
 	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
@@ -187,7 +187,13 @@ func New(addr string, opts ...Option) (*Client, error) {
 	c.workers = lifecycle.NewTail(c.finish)
 	c.tail.Hold() // workers', released when the close is told
 	c.closer = lifecycle.Closer{Tail: c.workers, Stop: c.stopParts, Inside: c.inCallback}
+	// The endpoint's lane for security events is accounted with the
+	// Logger's and Metrics'; it takes no room of theirs and waits behind
+	// none of them.
 	c.running.Lanes(c.tail, append([]*lane.Lane{&c.obs}, c.log.Lanes()...)...)
+	if o.security != nil && !o.member {
+		c.running.AddLanes(secbind.Events(o.security))
+	}
 	if o.metrics != nil {
 		c.metrics = clientMetrics{c: c, m: o.metrics}
 	}
@@ -577,7 +583,7 @@ func (c *Client) security() link.Security {
 	if c.opts.security == nil {
 		return nil
 	}
-	return clientSecurity{c: c, ep: c.opts.security}
+	return c.opts.security
 }
 
 // connectFailed is what Connect reports for err: ErrClosed when Close stopped
@@ -988,16 +994,18 @@ func (c *Client) DroppedObservations() uint64 { return c.obs.Dropped() + c.log.D
 func (c *Client) DroppedSecurityLogEntries() uint64 { return c.log.DroppedSecurity() }
 
 // FlushObservations returns nil once every call of the Logger and of the
-// Metrics hooks that the client queued before the call has been made or
-// dropped and counted (DroppedObservations), or ctx.Err() when ctx ends
-// first. It also works after Close, which does not wait for the calls
+// Metrics hooks that the client queued before the call, and every call of
+// sec.Config.OnEvent of its endpoint ([WithSecurity]; for a connection of
+// a [Group], see [Group.FlushObservations]), has been made or dropped and
+// counted (DroppedObservations, sec.Endpoint.DroppedSecurityEvents), or
+// ctx.Err() when ctx ends first. It also works after Close, which does not wait for the calls
 // still queued. While it waits it holds no lock of the client and takes
 // no worker: the link goes on sending, acknowledging and timing. A call
 // that does not return is waited for only until ctx ends; one still
 // running when the close completed is counted in Abandoned and
-// AbandonedTotal. Called from the Logger or a Metrics hook, it returns
-// [iec60870.ErrFlushFromObserver] at once. No goroutine of this module
-// calls it.
+// AbandonedTotal. Called from the Logger, a Metrics hook or OnEvent, it
+// returns [iec60870.ErrFlushFromObserver] at once. No goroutine of this
+// module calls it.
 func (c *Client) FlushObservations(ctx context.Context) error { return c.running.FlushLanes(ctx) }
 
 // abort closes the client after one of its callbacks did not return
@@ -1052,53 +1060,6 @@ func (cm clientMetrics) OnFrameReceived(remote net.Addr, f apci.Frame, size int)
 func (cm clientMetrics) OnDecodeError(remote net.Addr, err error) {
 	cm.c.observeMetrics("Metrics.OnDecodeError", func() { cm.m.OnDecodeError(remote, err) })
 }
-
-// onEvent names the application's sec.Config.OnEvent in the log entry and
-// the error of one that does not return normally.
-const onEvent = "sec.Config.OnEvent"
-
-// clientSecurity is the security endpoint of the client ([WithSecurity]) as
-// the client's links use it. The endpoint tells the application's
-// sec.Config.OnEvent of security events on the goroutine that drives it,
-// the link's: the calls that may do so run through Client.call.
-type clientSecurity struct {
-	c  *Client
-	ep *sec.Endpoint
-}
-
-func (cs clientSecurity) Attach(owner any, now time.Time) (out [][]byte) {
-	cs.c.call(onEvent, func() { out = cs.ep.Attach(owner, now) })
-	return out
-}
-
-func (cs clientSecurity) Detach(owner any) {
-	cs.c.call(onEvent, func() { cs.ep.Detach(owner) })
-}
-
-func (cs clientSecurity) Owns(owner any) bool { return cs.ep.Owns(owner) }
-
-func (cs clientSecurity) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, err error) {
-	if !cs.c.call(onEvent, func() { data, out, err = cs.ep.Receive(now, raw) }) {
-		return nil, nil, cs.c.closedErr()
-	}
-	return data, out, err
-}
-
-func (cs clientSecurity) Protect(now time.Time, data []byte) (out [][]byte, err error) {
-	if !cs.c.call(onEvent, func() { out, err = cs.ep.Protect(now, data) }) {
-		return nil, cs.c.closedErr()
-	}
-	return out, err
-}
-
-func (cs clientSecurity) Tick(now time.Time) (out [][]byte) {
-	cs.c.call(onEvent, func() { out = cs.ep.Tick(now) })
-	return out
-}
-
-func (cs clientSecurity) Deadline() time.Time { return cs.ep.Deadline() }
-
-func (cs clientSecurity) Changed() <-chan struct{} { return cs.ep.Changed() }
 
 // failure returns why a callback closed the client, nil if none did.
 func (c *Client) failure() error {

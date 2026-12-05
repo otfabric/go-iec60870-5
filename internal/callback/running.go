@@ -4,6 +4,7 @@ package callback
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,8 @@ type Running struct {
 
 	// lanes are the station's observation lanes, which no close waits
 	// for; left are the calls running on them when the close completed.
+	// lanes is guarded by lmu: AddLanes adds to it while the station runs.
+	lmu       sync.Mutex
 	lanes     []*lane.Lane
 	left      atomic.Pointer[[]laneCall]
 	laneTotal atomic.Uint64
@@ -219,28 +222,42 @@ func (r *Running) LanesLeft() (now int, total uint64) {
 // completes. No close waits for a lane. Nil lanes are skipped; call it
 // before the station starts.
 func (r *Running) Lanes(tail interface{ After(func()) }, ls ...*lane.Lane) {
+	r.AddLanes(ls...)
+	tail.After(r.LeaveLanes)
+}
+
+// AddLanes adds lanes to those of [Running.Lanes] while the station runs:
+// the lanes of the security events of an association the station takes
+// up. A lane it has already is not added again; nil lanes are skipped.
+// One added after the close completed is not accounted.
+func (r *Running) AddLanes(ls ...*lane.Lane) {
+	r.lmu.Lock()
+	defer r.lmu.Unlock()
 	for _, l := range ls {
-		if l != nil {
+		if l != nil && !slices.Contains(r.lanes, l) {
 			r.lanes = append(r.lanes, l)
 		}
 	}
-	tail.After(r.LeaveLanes)
 }
 
 // LaneList returns the station's lanes, for a group that flushes its
 // members'.
-func (r *Running) LaneList() []*lane.Lane { return r.lanes }
+func (r *Running) LaneList() []*lane.Lane {
+	r.lmu.Lock()
+	defer r.lmu.Unlock()
+	return slices.Clone(r.lanes)
+}
 
 // FlushLanes returns nil once what was queued on the station's lanes
 // before the call has run or been dropped, or ctx.Err() (see
 // lane.WaitAll). No goroutine of the library calls it.
-func (r *Running) FlushLanes(ctx context.Context) error { return lane.WaitAll(ctx, r.lanes...) }
+func (r *Running) FlushLanes(ctx context.Context) error { return lane.WaitAll(ctx, r.LaneList()...) }
 
 // LeaveLanes records the calls running on the station's lanes, once: each
 // is counted in AbandonedTotal, and in Abandoned until it returns.
 func (r *Running) LeaveLanes() {
 	var left []laneCall
-	for _, l := range r.lanes {
+	for _, l := range r.LaneList() {
 		if id := l.Current(); id != 0 {
 			left = append(left, laneCall{l, id})
 		}

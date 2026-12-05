@@ -159,7 +159,7 @@ func (e *Endpoint) await(j *saveJob) {
 	} else {
 		j.abandoned, e.uncertain = true, true
 		e.abandonedSaves++
-		e.events = append(e.events, Event{Stat: NumStats, Mnemonic: "KEY_STORE_UNCERTAIN", Severity: Alarm,
+		e.pendingEvents = append(e.pendingEvents, Event{Stat: NumStats, Mnemonic: "KEY_STORE_UNCERTAIN", Severity: Alarm,
 			Err: fmt.Errorf("%w: KeyStore.Save did not return within %v", ErrKeyStoreUncertain, e.cfg.Settings.SaveTimeout)})
 	}
 	e.unlock()
@@ -169,14 +169,14 @@ func (e *Endpoint) await(j *saveJob) {
 func (e *Endpoint) settle(j *saveJob) {
 	e.saving = false
 	if j.err != nil {
-		e.events = append(e.events, Event{Stat: NumStats, Mnemonic: "KEY_STORE_ERR", Severity: Alarm,
+		e.pendingEvents = append(e.pendingEvents, Event{Stat: NumStats, Mnemonic: "KEY_STORE_ERR", Severity: Alarm,
 			Err: fmt.Errorf("sec: saving the association: %w", j.err)})
 		return
 	}
 	if e.uncertain && e.staged == nil {
 		// What the store holds is the current State.
 		e.uncertain = false
-		e.events = append(e.events, Event{Stat: NumStats, Mnemonic: "KEY_STORE_RECONCILED", Severity: Notice})
+		e.pendingEvents = append(e.pendingEvents, Event{Stat: NumStats, Mnemonic: "KEY_STORE_RECONCILED", Severity: Notice})
 		e.notify()
 	}
 }

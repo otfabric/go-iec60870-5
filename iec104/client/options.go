@@ -96,6 +96,9 @@ type options struct {
 	onStart    func(ctx context.Context, c *Client)
 	onSwitch   func(active *Client)
 	stateTap   func() // Group: called after every state change
+	// member is set for a connection of a Group, which accounts the lane
+	// of the shared endpoint's security events itself, once.
+	member bool
 	// failpoint, when not nil, is called at named points inside the client
 	// where a test wants to hold it: the windows between two steps that
 	// belong together. Tests only.
@@ -282,9 +285,16 @@ func WithDialer(d Dialer) Option {
 // the connection with data transfer started carries it. Security can be
 // combined with [WithTLS].
 //
-// The endpoint tells its sec.Config.OnEvent of security events on the
-// goroutine that drives it, the connection's. OnEvent is an observation:
-// one that panics is logged to sec.Config.Logger and changes nothing.
+// The endpoint tells its sec.Config.OnEvent of security events in order on
+// a goroutine of its own, never on the connection's: an OnEvent that
+// blocks holds no connection, and at most sec.EventQueueLength events wait
+// for it (see [sec.Endpoint.DroppedSecurityEvents]). OnEvent is an
+// observation: one that panics is logged to sec.Config.Logger and changes
+// nothing, and one that ends its goroutine (runtime.Goexit) loses that
+// event, counted. The client accounts the calls of OnEvent with those of
+// the Logger and the Metrics: [Client.FlushObservations] waits for them,
+// and one still running when the close completes is counted in Abandoned
+// and AbandonedTotal.
 func WithSecurity(ep *sec.Endpoint) Option {
 	return func(o *options) { o.security = ep }
 }

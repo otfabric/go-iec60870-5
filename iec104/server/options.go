@@ -296,13 +296,18 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 // a negative confirmation with cause [asdu.CauseNotAuthorized] before it
 // reaches the Handler. Security can be combined with [WithTLS].
 //
-// An association tells its sec.Config.OnEvent of security events on the
-// goroutine of the session that drives it. OnEvent is an observation: one
-// that panics is logged to sec.Config.Logger and changes nothing. One that
-// ends its goroutine (runtime.Goexit) ends that session with
-// [iec104.ErrCallbackExited]; the server goes on serving the others. The
-// factory is given the group and the AIM, so an OnEvent made in it can
-// key the events of its association.
+// An association tells its sec.Config.OnEvent of security events in order
+// on a goroutine of its own, never on a goroutine of a session: an OnEvent
+// that blocks holds no session and no other association, and at most
+// sec.EventQueueLength events wait for it (see
+// [sec.Endpoint.DroppedSecurityEvents]). OnEvent is an observation: one that
+// panics is logged to sec.Config.Logger and changes nothing, and one that
+// ends its goroutine (runtime.Goexit) loses that event, counted. The
+// server accounts the calls of OnEvent with those of the Logger and the
+// Metrics: [Server.FlushObservations] waits for them, and one still
+// running when the close completes is counted in Abandoned and
+// AbandonedTotal. The factory is given the group and the AIM, so an
+// OnEvent made in it can key the events of its association.
 //
 // newEndpoint is called on a goroutine of its own, never under a lock of
 // the server and never on a connection's goroutines, one call at a time

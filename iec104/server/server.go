@@ -22,6 +22,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
+	"github.com/otfabric/go-iec60870-5/internal/secbind"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
 
@@ -169,7 +170,8 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	}
 	if o.security != nil {
 		for _, g := range groups {
-			g.assoc = &associations{group: g.name, params: o.asduParams, newEndpoint: o.security, bound: o.params.T2}
+			g.assoc = &associations{group: g.name, params: o.asduParams, newEndpoint: o.security, bound: o.params.T2,
+				account: func(ep *sec.Endpoint) { srv.running.AddLanes(secbind.Events(ep)) }}
 		}
 	}
 	srv.groups = groups
@@ -804,16 +806,18 @@ func (s *Server) DroppedObservations() uint64 { return s.obs.Dropped() + s.log.D
 func (s *Server) DroppedSecurityLogEntries() uint64 { return s.log.DroppedSecurity() }
 
 // FlushObservations returns nil once every call of the Logger and of the
-// Metrics hooks that the server queued before the call has been made or
-// dropped and counted (DroppedObservations), or ctx.Err() when ctx ends
-// first. It also works after Close, which does not wait for the calls
+// Metrics hooks that the server queued before the call, and every call of
+// sec.Config.OnEvent of the endpoints of its associations
+// ([WithSecurity]), has been made or dropped and counted
+// (DroppedObservations, sec.Endpoint.DroppedSecurityEvents), or ctx.Err()
+// when ctx ends first. It also works after Close, which does not wait for the calls
 // still queued. While it waits it holds no lock of the server and takes
 // no worker: the link goes on sending, acknowledging and timing. A call
 // that does not return is waited for only until ctx ends; one still
 // running when the close completed is counted in Abandoned and
-// AbandonedTotal. Called from the Logger or a Metrics hook, it returns
-// [iec60870.ErrFlushFromObserver] at once. No goroutine of this module
-// calls it.
+// AbandonedTotal. Called from the Logger, a Metrics hook or OnEvent, it
+// returns [iec60870.ErrFlushFromObserver] at once. No goroutine of this
+// module calls it.
 func (s *Server) FlushObservations(ctx context.Context) error { return s.running.FlushLanes(ctx) }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the

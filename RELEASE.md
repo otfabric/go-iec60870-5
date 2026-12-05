@@ -5,13 +5,16 @@
 **Date:** 2026-12-05
 **Previous release:** v0.23.0
 
-A minor release of where the stations call the Logger and the IEC 104
-Metrics: on goroutines of their own, behind bounded queues, with
-security entries kept apart from ordinary ones, and a flush that waits
-for the queues within a context. gorelease against v0.23.0 reports only
-additions (`DroppedObservations`, `DroppedSecurityLogEntries`,
-`DroppedLogEntries`, `FlushObservations`, `FlushLogEntries`,
-`ErrFlushFromObserver`); two behaviours change as listed under Breaking.
+A minor release of where the stations call the Logger, the IEC 104
+Metrics and `sec.Config.OnEvent`: on goroutines of their own, behind
+bounded queues, with security entries and security events kept apart
+from ordinary entries, and a flush that waits for the queues within a
+context. gorelease against v0.23.0 reports only additions
+(`DroppedObservations`, `DroppedSecurityLogEntries`, `DroppedLogEntries`,
+`FlushObservations`, `FlushLogEntries`, `ErrFlushFromObserver`,
+`sec.EventQueueLength`, `sec.Endpoint.DroppedSecurityEvents`,
+`sec.Endpoint.FlushSecurityEvents`); three behaviours change as listed
+under Breaking.
 
 ### Breaking
 
@@ -67,6 +70,40 @@ additions (`DroppedObservations`, `DroppedSecurityLogEntries`,
   `slog.Handler` must already be, so `NewSlogLogger` loggers are not
   affected). Migration: make the Logger safe for concurrent use; order by
   a timestamp or the fields when a total order matters.
+- **`sec.Config.OnEvent` is called on a goroutine of its own, after the
+  call that made the event.** Each `sec.Endpoint` queues its security
+  events and tells them to `OnEvent` in order on the Endpoint's own
+  goroutine for security events. That goroutine is apart from the
+  Logger's and the Metrics': no log entry or Metrics call takes the
+  queue's room or runs before the events. The queue holds 256 events
+  (`sec.EventQueueLength`); one that finds it full is dropped and counted
+  in the new `Endpoint.DroppedSecurityEvents`, and so is the event of an
+  `OnEvent` that ends its goroutine (`runtime.Goexit`). Before,
+  `OnEvent` ran on the goroutine that called the Endpoint, before the
+  call returned: on an IEC 104 client or server, the link's own
+  goroutine. While it blocked, that link received, acknowledged, timed
+  and sent nothing: `Server.Broadcast` waited for that session until its
+  context ended and the sessions after it were not served,
+  `Session.Close` waited for it, and a client's link stopped answering
+  test frames. An `OnEvent` that ended its goroutine ended that session
+  or closed that client; now it loses that event, counted, and the
+  connection goes on. Who notices: an application that reads what
+  `OnEvent` recorded right after the call that made the event returns
+  (it may not be told yet); one whose `OnEvent` relied on running on the
+  Endpoint's caller; one whose `OnEvent` is not safe for concurrent use.
+  `OnEvent` may now run at the same time as the application's other
+  callbacks (the Logger, the Metrics, the handlers) and as calls of the
+  Endpoint, and must be safe for that. Migration: make `OnEvent` safe for
+  concurrent use; to have every event made so far, call
+  `FlushObservations` of the IEC 104 client or server, or
+  `Endpoint.FlushSecurityEvents`, with a context that bounds the wait;
+  read `DroppedSecurityEvents` to see what was lost. A client or server
+  accounts the calls of `OnEvent` of its endpoints with those of the
+  Logger and the Metrics: no close waits for them, and one still running
+  when the close completes is counted in `AbandonedTotal`, and in
+  `Abandoned` until it returns. The save of the association
+  (`KeyStore.Save`) is unchanged: the call that staged it waits for it at
+  most `SaveTimeout`, whatever `OnEvent` does.
 
 ### Added
 
@@ -110,6 +147,21 @@ additions (`DroppedObservations`, `DroppedSecurityLogEntries`,
   `iec101/e2e.TestFlushObservationsAfterCloseOfASerialClient`,
   `link.TestFlushLogEntries`, `internal/lane.TestWait`,
   `TestWaitFromLane`.
+- `sec.EventQueueLength` (256), `sec.Endpoint.DroppedSecurityEvents` and
+  `sec.Endpoint.FlushSecurityEvents(ctx)`: the bound of an Endpoint's
+  queue of security events, the events dropped at it or lost to an
+  `OnEvent` that ended its goroutine (a cumulative total), and a wait for
+  the events queued before the call, bounded by `ctx`, as
+  `FlushObservations` is. `FlushObservations` of an IEC 104 client or
+  server waits for the events of its endpoints too. Tests:
+  `sec.TestSecurityEventQueueBound` (`OnEvent` held, 300 refused
+  requests: the calls go on, the events past the bound are dropped and
+  counted, the queued ones are told in order after the release),
+  `TestFlushSecurityEventsFromOnEvent`, `TestOnEventGoexitLeavesTheSaveFenceUp`
+  (an `OnEvent` that ends its goroutine while `KeyStore.Save` hangs: the
+  key change waits `SaveTimeout`, a further key change is discarded with
+  `ErrKeyStoreUncertain` until the save returns, and the events are
+  counted), `TestC8OnEventThatBlocksLeavesTheStateReadable`.
 
 ### Fixed
 
@@ -122,6 +174,14 @@ additions (`DroppedObservations`, `DroppedSecurityLogEntries`,
   controlling station acknowledges, the context ends or the session
   times out (t1). Test: `iec104/e2e.TestBroadcastWhileMetricsAreHeld`;
   it fails at v0.23.0.
+- **IEC 104: a `sec.Config.OnEvent` that blocks no longer holds the
+  link.** `Broadcast` reaches every session while the `OnEvent` of one
+  association is held, `Session.Close` and `Close` return at once, and a
+  client's link goes on confirming commands, delivering data and
+  answering test frames. Tests: `iec104/e2e.TestBroadcastWhileOnEventHeld`
+  (four secured sessions, each association held in turn on a session key
+  change) and `TestLinkContinuesWhileOnEventHeld`; both fail before the
+  change.
 
 ---
 

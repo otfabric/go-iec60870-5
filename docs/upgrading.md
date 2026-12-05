@@ -54,6 +54,31 @@ Every client, server, group and link station.
   }
   ```
 
+- **`sec.Config.OnEvent` is called on a goroutine of its own, after the
+  call that made the event.** Each `sec.Endpoint` tells its security
+  events in order on its own goroutine for them, never on the IEC 104
+  link's, so an `OnEvent` that blocks no longer holds a session or a
+  client. It may now run at the same time as your Logger, Metrics and
+  handlers: make it safe for concurrent use. At most 256 events
+  (`sec.EventQueueLength`) wait for it; `Endpoint.DroppedSecurityEvents()`
+  counts the ones dropped, and those of an `OnEvent` that ended its
+  goroutine, which no longer ends the session or closes the client. To
+  read what `OnEvent` recorded, wait for it first, with a context that
+  bounds the wait: `FlushObservations` of the client or server covers the
+  events of its endpoints, `Endpoint.FlushSecurityEvents` those of one
+  Endpoint.
+
+  ```go
+  ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+  defer cancel()
+  if err := ep.FlushSecurityEvents(ctx); err != nil {
+      log.Printf("security events still queued: %v", err)
+  }
+  if n := ep.DroppedSecurityEvents(); n > 0 {
+      alert("%d security events dropped", n)
+  }
+  ```
+
 ## v0.22.0
 
 The IEC 101 client.

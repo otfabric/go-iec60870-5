@@ -321,8 +321,18 @@ of IEC 62351-5 (`sec`), whose events are below. An `OnEvent` that panics
 is logged and changes nothing.
 
 Security events of IEC 62351-5 (`sec.Config.OnEvent`) are reported by the
-association, on the goroutine that drives it (the session's or the
-client's connection's), after the call that caused them is done: a
+association in order, on the Endpoint's own goroutine for security events,
+after the call that caused them has returned: never on the goroutine that
+drives it (the session's or the client's connection's), and apart from the
+Logger's and the Metrics' goroutines, so no log entry or Metrics call takes
+their room or runs before them. At most 256 (`sec.EventQueueLength`) wait;
+past that an event is dropped and counted in
+`Endpoint.DroppedSecurityEvents`, as is the event of an `OnEvent` that ends
+its goroutine. `FlushObservations` of an IEC 104 client or server waits for
+the events of its endpoints, `Endpoint.FlushSecurityEvents` for one
+Endpoint's; a call still running when the close completes is counted in
+`Abandoned` and `AbandonedTotal`. `OnEvent` may run at the same time as the
+other callbacks and must be safe for that. Each event is a
 `sec.Event` with its `Stat`, the mnemonic and severity of IEC 62351-5
 (`STAS_PROC_SUCC`, `STAS_PROC_FAIL`, `SKEY_PROC_SUCC`, `SKEY_PROC_FAIL`, the
 key invalidations, `KEY_AUTN_ERR`, `DATA_AUTN_ERR`, `NODE_NOT_AUTR`,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/secbind"
 )
 
@@ -36,6 +37,12 @@ func init() {
 			return nil, nil, false, fmt.Errorf("%w: not an endpoint", ErrConfig)
 		}
 		return e.receiveAs(owner, now, raw)
+	}
+	secbind.Events = func(ep any) *lane.Lane {
+		if e, ok := ep.(*Endpoint); ok && e != nil {
+			return &e.events
+		}
+		return nil
 	}
 }
 

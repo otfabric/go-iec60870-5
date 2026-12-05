@@ -131,7 +131,7 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 	}
 	if grp.assoc != nil {
 		src, _ := sourceOf(conn.RemoteAddr())
-		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, call: s.call, closing: s.closing,
+		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, closing: s.closing,
 			bound: func() { s.group.bound(s) }, source: src}
 		cfg.Security, cfg.NotReady = s.sec, sec.ErrNotReady
 	}
@@ -295,9 +295,7 @@ func (s *Session) onASDU(raw []byte) {
 		return
 	}
 	if ep := s.Security(); ep != nil && !ep.PermitsASDU(a) {
-		if !s.call(onEvent, func() { ep.Refused(a.Type) }) {
-			return // the security event handler ended the session
-		}
+		ep.Refused(a.Type)
 		s.log.Security().Warn("request not permitted by the roles of the controlling station", "asdu", a.String())
 		s.observe(seq, a, OutcomeNotPermitted, sec.ErrNotPermitted)
 		_ = s.Reply(a, asdu.CauseNotAuthorized, true)

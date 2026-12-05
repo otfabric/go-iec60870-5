@@ -61,7 +61,7 @@ func TestOnEventPanicChangesNothing(t *testing.T) {
 	p.mustReady()
 	for _, s := range []*station{p.a, p.b} {
 		if !s.hasEvent("STAS_PROC_SUCC") || !s.hasEvent("SKEY_PROC_SUCC") {
-			t.Fatalf("events %+v", s.events)
+			t.Fatalf("events %+v", s.evs())
 		}
 		if st := s.e.Statistics(); st[StatSuccessfulAssociations] != 1 || st[StatSuccessfulSessionKeyChanges] != 1 {
 			t.Fatalf("statistics %v", st)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// Package lane runs observational application code (the Logger, Metrics)
-// on a goroutine of its own, so that no goroutine that runs the protocol,
+// Package lane runs observational application code (the Logger, Metrics,
+// sec.Config.OnEvent) on a goroutine of its own, so that no goroutine that runs the protocol,
 // or that other work waits for, calls it (ADR-0021 of otfabric/engineering,
 // Decision 4: logging and metrics drop and count on overflow).
 //

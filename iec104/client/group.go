@@ -15,6 +15,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
+	"github.com/otfabric/go-iec60870-5/internal/secbind"
 )
 
 // Group is a redundancy group in the sense of IEC 60870-5-104: several
@@ -284,7 +285,7 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	for _, addr := range addrs {
 		all := append([]Option{WithReconnect(Reconnect{})}, opts...)
-		all = append(all, WithAutoStart(false), func(o *options) { o.stateTap = g.wake })
+		all = append(all, WithAutoStart(false), func(o *options) { o.stateTap, o.member = g.wake, true })
 		c, err := New(addr, all...)
 		if err != nil {
 			// Every address has the same options, so only the first New
@@ -297,6 +298,11 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		g.clients = append(g.clients, c)
 	}
 	first := g.clients[0].opts
+	// The connections share the endpoint: the lane of its security events
+	// is the group's, accounted once when the group's close completes.
+	if first.security != nil {
+		g.running.Lanes(g.tail, secbind.Events(first.security))
+	}
 	g.closer.Drain = first.drainTimeout
 	g.onSwitch = first.onSwitch
 	g.interval = first.reconnect.MinDelay
@@ -385,7 +391,9 @@ func (g *Group) Close() error {
 // waiting for them ([WithDrainTimeout], or its context) left running and
 // are still running; zero once the close has completed. Calls of the
 // Logger and of the Metrics hooks of the connections still running when
-// their close completed count too, until they return.
+// their close completed count too, until they return, and so does a call
+// of sec.Config.OnEvent of their shared endpoint still running when the
+// group's close completed.
 func (g *Group) Abandoned() int {
 	n := g.running.Abandoned()
 	for _, c := range g.clients {
@@ -419,10 +427,11 @@ func (g *Group) DroppedSecurityLogEntries() uint64 {
 
 // FlushObservations is [Client.FlushObservations] for every connection of
 // the group: it returns nil once every call of the Logger and of the
-// Metrics hooks that they queued before the call has been made or dropped
+// Metrics hooks that they queued before the call, and every call of
+// sec.Config.OnEvent of their shared endpoint, has been made or dropped
 // and counted, or ctx.Err() when ctx ends first.
 func (g *Group) FlushObservations(ctx context.Context) error {
-	var ls []*lane.Lane
+	ls := g.running.LaneList()
 	for _, c := range g.clients {
 		ls = append(ls, c.running.LaneList()...)
 	}
