@@ -169,9 +169,18 @@ func TestReview2RequestFromStateHandlerIsARace(t *testing.T) {
 		}
 		close(ready)
 		begin := time.Now()
-		_ = c.Connect(context.Background())
-		if err := <-res; !errors.Is(err, iec104.ErrInHandler) {
-			t.Errorf("round %d: Command from the state handler: %v, want ErrInHandler", i, err)
+		if err := c.Connect(context.Background()); err != nil {
+			_ = c.Close()
+			t.Fatalf("round %d: Connect: %v", i, err)
+		}
+		select {
+		case err := <-res:
+			if !errors.Is(err, iec104.ErrInHandler) {
+				t.Errorf("round %d: Command from the state handler: %v, want ErrInHandler", i, err)
+			}
+		case <-time.After(10 * time.Second):
+			_ = c.Close()
+			t.Fatalf("round %d: the state handler was not told Started", i)
 		}
 		if d := time.Since(begin); d > 2*time.Second {
 			t.Errorf("round %d: took %v", i, d)

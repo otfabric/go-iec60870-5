@@ -107,6 +107,10 @@ type Client struct {
 	quiet atomic.Bool
 	// handlers are the goroutines that call the Handler (handlerQueue).
 	handlers handlerGoroutines
+	// connecting are the goroutines in a connect (Connect, the reconnect
+	// loop), which hold workers while they call the Dialer and the
+	// tls.Config callbacks: a Close from one of those cannot wait for it.
+	connecting handlerGoroutines
 	// boundHolds maps the goroutines of goBound (the start handlers, the
 	// certificate watches) to their hold on workers, which a Close called
 	// on one of them lets go of while it waits.
@@ -185,6 +189,7 @@ func New(addr string, opts ...Option) (*Client, error) {
 	c.idle = make(chan struct{})
 	c.boundHolds = map[uint64]*lifecycle.Holding{}
 	c.handlers.ids = map[uint64]bool{}
+	c.connecting.ids = map[uint64]bool{}
 	if o.metrics != nil {
 		_, rm := o.metrics.(iec104.RequestMetrics)
 		c.log.Info("metrics configured", "request_metrics", rm)
@@ -281,6 +286,9 @@ var establishing = map[Phase]string{
 // the client is no longer dialing and stops, as after a panic there; for
 // the reconnect loop (reconnecting) the wait for its end ends too.
 func (c *Client) connectOrExit(ctx context.Context, reconnecting bool) (err error) {
+	id := goroutineID()
+	c.connecting.set(id, true)
+	defer c.connecting.set(id, false)
 	callback.Exited(func() { err = c.connect(ctx) }, func() {
 		c.mu.Lock()
 		name := establishing[c.phase]
@@ -1069,7 +1077,8 @@ func (c *Client) inCallback() bool {
 	c.mu.Lock()
 	cur, last := c.link, c.last
 	c.mu.Unlock()
-	return (cur != nil && cur.InCallback()) || (last != nil && last.InCallback()) || c.handlers.has(goroutineID())
+	id := goroutineID()
+	return (cur != nil && cur.InCallback()) || (last != nil && last.InCallback()) || c.handlers.has(id) || c.connecting.has(id)
 }
 
 // StartDT starts data transfer (STARTDT act) and waits for the

@@ -231,6 +231,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	s.listeners[ln] = struct{}{}
 	s.mu.Unlock()
 	defer s.tail.Release()
+	// The Logger runs on this goroutine: a Close from it cannot wait for
+	// Serve to return.
+	defer s.enter()()
 	defer func() {
 		s.mu.Lock()
 		delete(s.listeners, ln)

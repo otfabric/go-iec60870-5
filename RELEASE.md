@@ -1,5 +1,27 @@
 # Release notes
 
+## v0.23.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.22.0
+
+A minor release of how the stations end and observe while application
+code blocks.
+
+### Fixed
+
+- **IEC 104 client, group and server: `Close` from the Dialer, or from
+  the Logger on the goroutine of `Serve`, returns at once.** The close
+  completes when that call has returned, as for every other callback.
+  Before, `Close` from the Dialer (at `Connect`, at a reconnect or in a
+  group's dial) waited for the goroutine that called it. `Close` from the
+  Logger's entries on `Serve`'s goroutine did the same. Both waited
+  without end. Tests:
+  `iec104/e2e.TestCloseFromTheDialer` (Connect, reconnect, group) and
+  `TestCloseFromTheServeLogger`. Each fails at v0.22.0.
+
+---
+
 ## v0.22.0
 
 **Date:** 2026-12-05
