@@ -96,6 +96,8 @@ func TestConnectFailureDoesNotWaitForTheStateHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !returned {
-		<-done
+		// Connect returns once the handler is released; the wait was
+		// reported above.
+		t.Logf("Connect after the release: %v", <-done)
 	}
 }
