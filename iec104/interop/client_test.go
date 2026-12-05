@@ -74,6 +74,30 @@ func (r *recorder) find(t testing.TB, what string, match func(*asdu.ASDU) bool) 
 	return found
 }
 
+// handled waits until the handler has been given the ASDUs the client
+// received before a request returned: requests and StartDT/StopDT return
+// before it has (Handler). It waits for the ASDU that last satisfies match,
+// then, for the ones a station may or may not send behind it, until the
+// count holds for settle. It returns the count.
+func (r *recorder) handled(t testing.TB, what string, match func(*asdu.ASDU) bool) int {
+	t.Helper()
+	r.find(t, what, match)
+	n := r.count(anyASDU)
+	for {
+		time.Sleep(settle)
+		m := r.count(anyASDU)
+		if m == n {
+			return n
+		}
+		n = m
+	}
+}
+
+// answer matches the ASDU of type typ with cause c.
+func answer(typ asdu.TypeID, c asdu.Cause) func(*asdu.ASDU) bool {
+	return func(a *asdu.ASDU) bool { return a.Type == typ && a.Cause == c }
+}
+
 // frames counts U frames by function, in both directions.
 type frames struct {
 	iec104.NopMetrics
@@ -1029,7 +1053,9 @@ func TestClientRedundancy(t *testing.T) {
 			if err := primary.StopDT(ctx); err != nil {
 				t.Fatalf("StopDT: %v", err)
 			}
-			seen := first.count(anyASDU)
+			// The command's confirmation, and what may follow it, can still
+			// be on their way to the handler.
+			seen := first.handled(t, "the command's confirmation", answer(asdu.C_SC_NA_1, asdu.CauseActivationCon))
 			if n := second.count(anyASDU); n != 0 {
 				t.Errorf("%d ASDUs on the standby before its STARTDT", n)
 			}
@@ -1068,7 +1094,9 @@ func TestClientRedundancy(t *testing.T) {
 			if _, err := primary.Interrogate(ctx, ca, asdu.QOIStation); err != nil {
 				t.Fatalf("Interrogate on the primary: %v", err)
 			}
-			seen := first.count(anyASDU)
+			// Interrogate returns before the handler has been given its
+			// answer: wait for the termination before counting.
+			seen := first.handled(t, "the interrogation's termination", answer(asdu.C_IC_NA_1, asdu.CauseActivationTerm))
 
 			if err := standby.StartDT(ctx); err != nil {
 				t.Fatalf("StartDT: %v", err)

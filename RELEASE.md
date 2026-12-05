@@ -5,7 +5,7 @@
 **Date:** 2026-12-05
 **Previous release:** v0.20.0
 
-A fix of the serial servers. The API is unchanged.
+Fixes of the serial servers and the IEC 104 client. The API is unchanged.
 
 ### Fixed
 
@@ -22,6 +22,18 @@ A fix of the serial servers. The API is unchanged.
   same guard. Regression tests `TestFrameWhileNewRuns` in `iec101/server`
   (both modes), `iec102/server` and `iec103/server`: the iec101 and
   iec103 ones fail at v0.20.0 under `-race`.
+- IEC 104 client: a `Connect` that fails after the link is up (STARTDT
+  not confirmed, the secure session not established, or the client closed
+  meanwhile) no longer waits for the link's callbacks. When the state
+  handler held the link's dispatcher (for example in "started"), `Connect`
+  returned only once the application released it, also after its deadline
+  and after `Close` or `Shutdown` had returned. The link's goroutines stay
+  counted, and the close waits for them as before. Regression test
+  `iec104/client.TestConnectFailureDoesNotWaitForTheStateHandler` (fails at
+  v0.20.0). The same wait made
+  `iec104/e2e.TestC11ClientLeavesOnlyTheHeldStateHandler` fail now and
+  then (its "Close from the callback" and "Shutdown" cases): a `Connect`
+  whose STARTDT failed was left in the link's close.
 
 ### Tests
 
@@ -32,6 +44,11 @@ A fix of the serial servers. The API is unchanged.
   initialization can reach it after `WaitUp`; new
   `TestL10HandlerGetsEndOfInitialization`), and the OnEnded tests end a
   command the station never answers.
+- `iec104/interop.TestClientRedundancy`: the count of ASDUs on the first
+  connection is taken once the handler has been given the request's
+  answers. `Interrogate`, `Command` and `StopDT` return before the handler
+  has them (documented on `Handler`), and the count could miss the end of
+  the interrogation's answer.
 
 ---
 

@@ -344,7 +344,8 @@ func (c *Client) connect(ctx context.Context) error {
 		c.mu.Unlock()
 		c.notifyMu.Unlock()
 		close(ready)
-		_ = l.Close()
+		// The close waits for the link through its hold (see below).
+		l.Shutdown()
 		return c.closedErr()
 	}
 	c.link = l
@@ -364,14 +365,17 @@ func (c *Client) connect(ctx context.Context) error {
 	if c.opts.autoStart {
 		c.setPhase(PhaseStarting)
 		if err := l.StartDT(ctx); err != nil {
+			// Not waiting for the link: its dispatcher may be in the
+			// state handler, which the application holds; its
+			// goroutines are counted by workers.
 			c.detach(l)
-			_ = l.Close()
+			l.Shutdown()
 			return c.connectFailed("STARTDT "+c.addr, err)
 		}
 		if ep := c.opts.security; ep != nil {
 			if err := waitSecure(ctx, ep, l); err != nil {
 				c.detach(l)
-				_ = l.Close()
+				l.Shutdown()
 				return c.connectFailed(c.addr, err)
 			}
 		}
