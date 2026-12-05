@@ -92,9 +92,15 @@ func TestStrictProfile(t *testing.T) {
 func TestServerBusySetsDFC(t *testing.T) {
 	a, b := net.Pipe()
 	p := params(iec101.ModeUnbalanced)
-	release := make(chan struct{})
+	release, entered := make(chan struct{}), make(chan struct{}, 1)
 	s, err := server.New(b, server.Config{Params: p, LinkAddr: 3, CommonAddr: ca, NoEndOfInit: true,
-		Handler: server.HandlerFunc(func(*server.Server, *asdu.ASDU) { <-release })})
+		Handler: server.HandlerFunc(func(*server.Server, *asdu.ASDU) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +113,17 @@ func TestServerBusySetsDFC(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, _ := asdu.New(asdu.CauseActivation, ca, asdu.TestCommand{}).Encode(p.ASDU)
+	// The handler holds the first ASDU before the queue fills: busy counts
+	// the queue, and a first ASDU taken off it only after DFC was set would
+	// clear DFC again.
+	if _, err := pr.SendConfirm(ctx, 3, req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler did not get the first ASDU")
+	}
 	for i := range 40 {
 		st, err := pr.SendConfirm(ctx, 3, req)
 		if err != nil {
