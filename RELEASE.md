@@ -1,12 +1,37 @@
 # Release notes
 
-## v0.22.0
+## v0.21.1
 
 **Date:** 2026-12-05
 **Previous release:** v0.21.0
 
-A minor release of how the stations end when application code does not
-return.
+A patch release of the `sec` Endpoint's key store saves, of the IEC 101
+client's requests, and of how the IEC 104 client and group end when a
+callback ends its goroutine. gorelease against v0.21.0 reports no API change; one
+behaviour changes as listed under Breaking.
+
+### Breaking
+
+- **An IEC 101 request whose frame a link response refused is held.**
+  Old: a NACK, "link service not functioning" (14) or "not implemented"
+  (15) in answer to the user data of a request returned an error wrapping
+  `telecontrol.ErrNotSent`, and the request was not held. New: the error
+  wraps the link error (`link.ErrNack`, `link.ErrNotFunctioning`,
+  `link.ErrNotImplemented`) without `telecontrol.ErrNotSent`, and the
+  request is held until its answer or `Config.AbandonTimeout`, like a
+  request whose confirmation did not come. FT1.2 responses carry no frame
+  count bit, so a refusal that arrives after the frame went out may answer
+  an earlier message while the station took this frame and confirms it
+  next. Who notices: applications that repeat an IEC 101 command at once
+  after a link refusal; an identical command now returns an error wrapping
+  `telecontrol.ErrBusy` and `telecontrol.ErrPending` until the first one's
+  answer or the abandon timeout. A request held back by data flow control
+  before its frame went out (`link.ErrDataFlow`) still wraps
+  `telecontrol.ErrNotSent`. Migration: repeat a refused command after
+  `Config.OnEnded` reports it, as for a request that ended at its
+  deadline (see [docs/upgrading.md](docs/upgrading.md)). Test:
+  `iec101/e2e.TestLinkRefusalAfterTheWriteHoldsTheRequest` (both modes);
+  it fails on v0.21.0.
 
 ### Breaking
 
@@ -40,6 +65,18 @@ return.
   group.
 
 ### Fixed
+
+- **`sec`: an `OnEvent` that ends its goroutine (`runtime.Goexit`) leaves
+  the save of the association settled.** The save that the same call of
+  the Endpoint started is now awaited in a deferred call, at most
+  `Settings.SaveTimeout`, also when `OnEvent` ends the goroutine: once
+  `KeyStore.Save` has returned, the next key change is taken; one that
+  does not return within the bound is reported as for any other save
+  (`Status().StoreUncertain`, `Status().SavesAbandoned`,
+  `KEY_STORE_UNCERTAIN`) and reconciled when it returns. Tests:
+  `sec.TestC10EventHandlerThatEndsItsGoroutine`,
+  `TestC10EventHandlerThatEndsItsGoroutineWhileTheSaveHangs`; both fail
+  on v0.21.0.
 
 - **IEC 104 client and group: a callback that ends its goroutine
   (`runtime.Goexit`) stops the client or the group, as a panic does.**
@@ -81,6 +118,17 @@ return.
   Tests: `TestAuthorizerErrorThatDoesNotUnwrap` in `iec101/server`,
   `iec102/server`, `iec103/server` and `iec104/server`;
   `internal/callback.TestAs`.
+
+### Consumers
+
+- **iec60870ctl** (v0.18.0): classifies `link.ErrNack`,
+  `link.ErrNotFunctioning` and `link.ErrNotImplemented` by the link error
+  (`internal/iec101ctl/iec/errors.go:41`), not by
+  `telecontrol.ErrNotSent`, so its exit codes are unchanged; it sends
+  each command once. It sets `sec.Config.OnEvent`
+  (`internal/iec104ctl/station/security.go:36`,
+  `internal/iec104ctl/iec/security.go:246`); neither ends its goroutine.
+  No change needed beyond the bump.
 
 ---
 

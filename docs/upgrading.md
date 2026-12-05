@@ -3,7 +3,25 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
-## v0.22.0
+## v0.21.1
+
+The IEC 101 client.
+
+- **A request whose frame a link response refused is held**
+  (`link.ErrNack`, `link.ErrNotFunctioning` or `link.ErrNotImplemented`
+  without `telecontrol.ErrNotSent`). Repeat it after `Config.OnEnded`
+  reports it or after the abandon timeout:
+
+  ```go
+  err := c.Command(ctx, ca, cmd)
+  switch {
+  case errors.Is(err, telecontrol.ErrNotSent):
+      // Not transmitted: repeat it when the link is up again.
+  case errors.Is(err, link.ErrNack):
+      // Refused after its frame went out: it may still be confirmed.
+      // Wait for Config.OnEnded before repeating it.
+  }
+  ```
 
 Every client, server and group.
 
