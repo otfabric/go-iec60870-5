@@ -3,7 +3,7 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
-## v0.23.0
+## v0.24.0
 
 Every client, server, group and link station.
 
