@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/otfabric/go-iec60870-5/internal/testutil/dockerhost"
 )
 
 type tcase struct {
@@ -92,7 +94,7 @@ func (h *host) restart() {
 		_ = h.ln.Close()
 	}
 	var err error
-	if h.ln, err = net.Listen("tcp", "0.0.0.0:0"); err != nil {
+	if h.ln, err = net.Listen("tcp", dockerhost.ListenAddr()); err != nil {
 		h.t.Fatal(err)
 	}
 	serve(h.t, h.ln, newStation(h.f))

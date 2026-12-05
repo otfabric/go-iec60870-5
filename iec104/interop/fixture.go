@@ -12,12 +12,13 @@ import (
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/station"
+	"github.com/otfabric/go-iec60870-5/internal/testutil/dockerhost"
 )
 
 // The stations of these tests serve the reference clients, which run in
 // containers and reach them through the Docker host gateway (see
-// runClientWith): they listen on all interfaces, not on loopback only.
-func init() { station.ListenAddr = "0.0.0.0:0" }
+// runClientWith): they listen on the address of [dockerhost.ListenAddr].
+func init() { station.ListenAddr = dockerhost.ListenAddr() }
 
 // fixture is the simulated station the reference images are built with. The
 // tests read it from the image under test, so expectations follow the image

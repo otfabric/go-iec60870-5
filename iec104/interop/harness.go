@@ -512,8 +512,8 @@ func runClientWith(t testing.TB, a adapter, addr string, dockerArgs []string, ar
 		t.Fatal(err)
 	}
 	// The client runs in a container and reaches the host through the
-	// gateway alias, on Docker Desktop and on Linux alike. The server must
-	// listen on all interfaces for that: on Linux the alias is the bridge
+	// gateway alias, on Docker Desktop and on Linux alike. The server listens
+	// on dockerhost.ListenAddr for that: on Linux the alias is the bridge
 	// address, not loopback.
 	return execClient(t, a, append([]string{"--add-host=host.docker.internal:host-gateway"}, dockerArgs...),
 		append(args, "--host", "host.docker.internal", "--port", port))
