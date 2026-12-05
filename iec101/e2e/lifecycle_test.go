@@ -145,7 +145,15 @@ func TestL10CallbackClosesAsynchronously(t *testing.T) {
 			var once sync.Once // the callback may run more than once
 			var c *client.Client
 			c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
-				cc.Handler = func(*asdu.ASDU) { once.Do(func() { go func() { <-ready; closed <- c.Close() }() }) }
+				// Only the test's ASDU, not the station's end of
+				// initialization (TestL10HandlerGetsEndOfInitialization),
+				// which can arrive after WaitUp: a close it triggered could
+				// end the server's link before s.Send.
+				cc.Handler = func(a *asdu.ASDU) {
+					if a.Cause == asdu.CauseSpontaneous {
+						once.Do(func() { go func() { <-ready; closed <- c.Close() }() })
+					}
+				}
 			})
 			close(ready) // c and s are set
 			if err := s.Send(asdu.New(asdu.CauseSpontaneous, ca, asdu.SinglePoint{IOA: 1, Value: true})); err != nil {
@@ -225,6 +233,34 @@ func TestL10CallbackClosesAsynchronously(t *testing.T) {
 			if err := c.Close(); err != nil {
 				t.Fatal(err)
 			}
+			check()
+		})
+	}
+}
+
+// TestL10HandlerGetsEndOfInitialization: the client's Handler of the L10
+// tests also gets the station's end of initialization (M_EI_NA_1), which
+// the server sends after the first reset of the link and the client may
+// deliver after WaitUp returned. A Handler that closed the client on its
+// first ASDU closed it on that one, and the line could end before the
+// test's own s.Send, which then failed with ErrClosed wrapping EOF: the
+// L10 Handler tests close on their own spontaneous ASDU only.
+func TestL10HandlerGetsEndOfInitialization(t *testing.T) {
+	for _, mode := range modes {
+		t.Run(mode.String(), func(t *testing.T) {
+			check := leakcheck.Check(t)
+			got := make(chan *asdu.ASDU, 16)
+			c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
+				cc.Handler = func(a *asdu.ASDU) { got <- a }
+			})
+			a := recv(t, got, "the end of initialization")
+			if a.Type != asdu.M_EI_NA_1 || a.Cause != asdu.CauseInitialized {
+				t.Fatalf("first ASDU to the Handler: %v %v, want M_EI_NA_1 with cause initialized", a.Type, a.Cause)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_ = s.Close()
 			check()
 		})
 	}

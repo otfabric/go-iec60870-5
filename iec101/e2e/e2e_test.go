@@ -23,6 +23,9 @@ import (
 
 const ca asdu.CommonAddr = 5
 
+// silentIOA is a single command the station takes and never answers.
+const silentIOA asdu.IOA = 599
+
 // station is a small controlled station: three points, a counter and a
 // select-before-operate single command at 500 that drives point 100.
 type station struct {
@@ -68,6 +71,9 @@ func (st *station) HandleASDU(s *server.Server, a *asdu.ASDU) {
 		}
 		_ = s.Send(asdu.New(asdu.CauseRequest, ca, asdu.MeasuredFloat{IOA: 200, Value: 49.5}))
 	case asdu.SingleCommand:
+		if o.IOA == silentIOA {
+			return // never answered
+		}
 		if o.IOA != 500 {
 			_ = s.Reject(a, asdu.CauseUnknownIOA)
 			return

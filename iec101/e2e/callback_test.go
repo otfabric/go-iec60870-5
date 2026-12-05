@@ -42,7 +42,17 @@ func TestL10CallbackClosesSynchronously(t *testing.T) {
 				var once sync.Once
 				var c *client.Client
 				c, s, _, _ := stations(t, mode, func(cc *client.Config, _ *server.Config) {
-					cc.Handler = func(*asdu.ASDU) { <-ready; once.Do(func() { closed <- closeBy(how, c) }) }
+					// Only the test's ASDU, not the station's end of
+					// initialization (TestL10HandlerGetsEndOfInitialization),
+					// which can arrive after WaitUp: a close it triggered
+					// could end the server's link before s.Send.
+					cc.Handler = func(a *asdu.ASDU) {
+						if a.Cause != asdu.CauseSpontaneous {
+							return
+						}
+						<-ready
+						once.Do(func() { closed <- closeBy(how, c) })
+					}
 				})
 				close(ready) // c is set
 				if err := s.Send(asdu.New(asdu.CauseSpontaneous, ca, asdu.SinglePoint{IOA: 1, Value: true})); err != nil {
@@ -359,9 +369,27 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 }
 
 // endRequest makes a command end without its answer: OnEnded is told of
-// it when its answer arrives or its abandon timeout passes.
+// it when its abandon timeout passes. The command is one the station never
+// answers (silentIOA): an answered one could reach the request before it
+// returned, which then ends with that answer, is not held, and OnEnded is
+// not told of it. The command is held when it ends with its deadline; one
+// that failed otherwise (the link went down under load) is not, and is made
+// again once the link is up.
 func endRequest(c *client.Client) {
-	_ = c.Command(expired(), ca, asdu.SingleCommand{IOA: 500})
+	for range 10 {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		err := c.Command(ctx, ca, asdu.SingleCommand{IOA: silentIOA})
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return // held
+		}
+		wctx, wcancel := context.WithTimeout(context.Background(), testTimeout)
+		err = c.WaitUp(wctx)
+		wcancel()
+		if err != nil {
+			return
+		}
+	}
 }
 
 // TestRequestsFailWithErrClosed: a request in flight when the client is

@@ -23,6 +23,16 @@ A fix of the serial servers. The API is unchanged.
   (both modes), `iec102/server` and `iec103/server`: the iec101 and
   iec103 ones fail at v0.20.0 under `-race`.
 
+### Tests
+
+- `iec101/e2e`: the lifecycle tests no longer depend on the order of the
+  station's end of initialization and the test's own ASDU, nor on a
+  command's answer reaching it before it returns. The client Handler of
+  the L10 tests closes on the test's spontaneous ASDU only (the end of
+  initialization can reach it after `WaitUp`; new
+  `TestL10HandlerGetsEndOfInitialization`), and the OnEnded tests end a
+  command the station never answers.
+
 ---
 
 ## v0.20.0
