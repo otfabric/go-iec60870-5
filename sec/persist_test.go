@@ -480,3 +480,59 @@ func TestC10EventHandlerThatEndsItsGoroutine(t *testing.T) {
 		}
 	})
 }
+
+// TestC10EventHandlerThatEndsItsGoroutineWhileTheSaveHangs: an OnEvent
+// that ends its goroutine while the save the same call started does not
+// return leaves that save waited for at most SaveTimeout and reported:
+// Status shows it unconfirmed (StoreUncertain, SavesAbandoned), and once
+// Save returns the association is reconciled and the next key change is
+// taken.
+func TestC10EventHandlerThatEndsItsGoroutineWhileTheSaveHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 5 * time.Second
+		g := &gatedStore{}
+		p, ev := storePair(t, g, timeout)
+		var armed atomic.Bool
+		armed.Store(true)
+		p.b.e.cfg.OnEvent = func(e Event) {
+			ev.add(e)
+			if armed.Load() && e.Mnemonic == "SKEY_PROC_SUCC" {
+				runtime.Goexit()
+			}
+		}
+		gate, entered := g.holdNext(writeThenHold)
+		returned := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(returned)
+			_, _ = renew(t, p)
+		}()
+		<-entered
+		<-returned
+		armed.Store(false)
+		if waited := time.Since(start); waited != timeout {
+			t.Fatalf("the goroutine ended after %v, want SaveTimeout %v", waited, timeout)
+		}
+		if st := p.b.e.Status(); !st.StoreUncertain || st.SavesAbandoned != 1 || !ev.has("KEY_STORE_UNCERTAIN") {
+			t.Fatalf("after the bound: %+v, uncertain event %v", st, ev.has("KEY_STORE_UNCERTAIN"))
+		}
+		close(gate)
+		synctest.Wait()
+		if st := p.b.e.Status(); st.StoreUncertain || st.SavesAbandoned != 0 || !ev.has("KEY_STORE_RECONCILED") {
+			t.Fatalf("after the save returned: %+v", st)
+		}
+		if !p.until(p.ready, time.Hour) {
+			t.Fatal("the pair is not ready again")
+		}
+		changes := p.b.count(StatSuccessfulSessionKeyChanges)
+		out, err := renew(t, p)
+		if err != nil {
+			t.Fatalf("the next session key change: %v (status %+v)", err, p.b.e.Status())
+		}
+		p.send(p.b, out)
+		p.mustReady()
+		if got := p.b.count(StatSuccessfulSessionKeyChanges); got != changes+1 {
+			t.Fatalf("session key changes %d, want %d", got, changes+1)
+		}
+	})
+}
