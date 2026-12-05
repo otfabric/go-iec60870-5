@@ -194,12 +194,16 @@ the parts without waiting (cancels the context, fails what waits, and
 `Shutdown` of the link, which closes the transport); the release that
 leaves no holder runs the station's finish (StateClosed and what is
 reported at the end) on its own goroutine. Close from outside then waits
-for finish; Close from a callback returns at once, and the callback's
-goroutine, when it returns, may be the one that finishes. `Shutdown(ctx)`
-stops the station the same way and waits for finish only until `ctx`
-ends: it then returns an `iec60870.ShutdownError` with the count, logged
+for finish, at most the drain timeout (`Config.DrainTimeout`,
+`iec60870.DefaultDrainTimeout` by default), and past it returns as
+`Shutdown` does below; Close from a callback returns at once, and the
+callback's goroutine, when it returns, may be the one that finishes.
+`Shutdown(ctx)` stops the station the same way and waits for finish only
+until `ctx` ends or the drain timeout passes: it then returns an `iec60870.ShutdownError` with the count, logged
 at Warn, and the only goroutines left are those still inside the
 application's callbacks; the one that returns last completes the close.
+The station counts them: `Abandoned()` while they run, `AbandonedTotal()`
+in all.
 From a callback, including OnState(StateClosed) called by finish,
 `Shutdown` is Close. The IEC 104 client, group and server do the same
 ([docs/iec104/ARCHITECTURE.md](docs/iec104/ARCHITECTURE.md#closing)).
@@ -215,7 +219,7 @@ callback runs under a lock of the station. The serial stations do not
 reconnect: a callback left running belongs to the one station that called
 it, and the station's close completes after it.
 
-| Callback | Goroutine | Overlap | Context, deadline | Capacity | Close waits; `Shutdown` abandons |
+| Callback | Goroutine | Overlap | Context, deadline | Capacity | Close waits (at most the drain timeout); `Shutdown` abandons |
 |---|---|---|---|---|---|
 | Handler (servers) | the station's handler goroutine (iec101 unbalanced, iec102, iec103: the goroutine that serves the requests) | one call at a time, in order | none | queue of `QueueSize`; while it is more than half full the link answers with DFC (iec101) | waits for the call in progress; what was acknowledged behind it is reported as dropped |
 | Handler (clients) | a delivery goroutine of its own, behind a queue of 256 | one call at a time, in order | none; requests from it return `ErrInHandler` where they would wait for it | the queue: the balanced reader refuses user data when full (iec101), `HandlerDropped` counts (iec102) | waits for the call in progress; nothing more is delivered |

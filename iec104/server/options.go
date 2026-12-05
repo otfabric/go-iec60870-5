@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"time"
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
 
@@ -36,6 +37,7 @@ type options struct {
 	security    func(group string, aim uint16) (*sec.Endpoint, error)
 	authorize   func(ctx context.Context, req Request) error
 	observer    Observer
+	drain       time.Duration
 	// failpoint, when not nil, is called at named points inside the
 	// server where a test wants to hold it. Tests only.
 	failpoint func(name string)
@@ -137,6 +139,16 @@ func WithTLSCertPolicy(p iec104.TLSCertPolicy) Option {
 // Errorf; the server and the session that logged go on.
 func WithLogger(l iec60870.Logger) Option {
 	return func(o *options) { o.logger = l }
+}
+
+// WithDrainTimeout bounds how long [Server.Close], and [Server.Shutdown]
+// whatever its context, wait for the application's callbacks: past it they
+// return an [iec60870.ShutdownError] that counts those still running,
+// which the close abandons ([Server.Abandoned], [Server.AbandonedTotal]);
+// the close completes when they have returned. Zero or negative, the
+// default, is [iec60870.DefaultDrainTimeout]; there is no unbounded value.
+func WithDrainTimeout(d time.Duration) Option {
+	return func(o *options) { o.drain = d }
 }
 
 // WithMetrics sets the metrics callbacks. Nil, the default, disables them.

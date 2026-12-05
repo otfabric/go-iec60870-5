@@ -3,8 +3,11 @@
 package lifecycle
 
 import (
+	"context"
 	"sync/atomic"
+	"time"
 
+	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 )
 
@@ -135,8 +138,12 @@ type Closer struct {
 	// of the station is left: for a finish that calls no application
 	// code.
 	FinishInline bool
+	// Drain bounds the wait of Shutdown whatever its context, and of Close
+	// (see [callback.Stop]); zero or negative is the default.
+	Drain time.Duration
 
-	err error // what Stop returned
+	err     error       // what Stop returned
+	claimed atomic.Bool // a Close or Shutdown has begun the close
 }
 
 // begin closes the tail, holding it, and stops the station's parts once.
@@ -147,6 +154,7 @@ func (c *Closer) begin() (first, last bool) {
 		return false, false // complete, or completing
 	}
 	if first = c.Tail.Close(); first {
+		c.claimed.Store(true)
 		c.err = c.Stop()
 	}
 	return first, c.Tail.ReleaseLast()
@@ -166,6 +174,20 @@ func (c *Closer) Close() error {
 	<-c.Tail.Done()
 	if first {
 		return c.err
+	}
+	return nil
+}
+
+// Bounded is Close for a caller that is not one of the station's
+// callbacks: shutdown, the station's Shutdown, with no deadline of the
+// caller, so that it waits at most Drain. The Close that begins the close
+// returns the transport's error, later ones nil; one that stopped waiting
+// returns the [iec60870.ShutdownError] of shutdown.
+func (c *Closer) Bounded(shutdown func(context.Context) error) error {
+	mine := c.claimed.CompareAndSwap(false, true)
+	err := shutdown(context.Background())
+	if _, abandoned := err.(*iec60870.ShutdownError); abandoned || mine {
+		return err
 	}
 	return nil
 }
@@ -192,6 +214,7 @@ func (c *Closer) Shutdown(close func() error) callback.Stop {
 		Begin:  c.Begin,
 		Done:   c.Tail.Done(),
 		Err:    func() error { return c.err },
+		Drain:  c.Drain,
 	}
 }
 

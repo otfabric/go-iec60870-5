@@ -3,6 +3,30 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.22.0
+
+Every client, server and group.
+
+- **`Close` waits for the application's callbacks at most the drain
+  timeout** (5 s, `iec60870.DefaultDrainTimeout`). After that it returns
+  an `*iec60870.ShutdownError`, and the callbacks still running finish on
+  their own. If a callback of yours may run longer than that at the close,
+  raise the bound. If it must not outlive the close, return from it when
+  its context ends or when the station closes.
+
+  ```go
+  srv, err := server.New(h, server.WithDrainTimeout(30*time.Second))
+  // ...
+  var se *iec60870.ShutdownError
+  if err := srv.Close(); errors.As(err, &se) {
+      log.Printf("closed; %d callbacks still running", se.Running)
+  }
+  ```
+
+  For iec101, iec102 and iec103 set `Config.DrainTimeout`. `Abandoned()`
+  reports how many callbacks the close left running that have not yet
+  returned, and `AbandonedTotal()` how many it left in all.
+
 ## v0.21.0
 
 The IEC 101 client and `telecontrol.Requester`.

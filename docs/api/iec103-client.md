@@ -84,6 +84,22 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error)
 
 New starts a controlling system on rw. Close stops it and closes rw when it is an io.Closer.
 
+#### func (Client) Abandoned
+
+```go
+func (c *Client) Abandoned() int
+```
+
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed.
+
+#### func (Client) AbandonedTotal
+
+```go
+func (c *Client) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+
 #### func (Client) BeginWrite
 
 ```go
@@ -127,6 +143,8 @@ func (c *Client) Close() error
 Close stops the station. Outstanding requests, and requests made afterwards, fail with [iec103.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec103#ErrClosed). Close is safe to call more than once and from several goroutines: the first call closes the transport and returns its error; later calls return nil.
 
 Called from a callback (the Handler, OnState, the link's OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback: it stops the client and returns nil at once, and the close completes, StateClosed reported included, on the client's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
+
+Close waits for the application's callbacks at most Config.DrainTimeout ([iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout) when unset): past it, it returns an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts those still running, which [Client.Abandoned](#func-client-abandoned) and [Client.AbandonedTotal](#func-client-abandonedtotal) report, and the close completes when they have returned.
 
 #### func (Client) Command
 
@@ -289,7 +307,7 @@ Send transmits a control-direction ASDU with send/confirm and returns when the l
 func (c *Client) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends or Config.DrainTimeout passes. It returns what Close returns, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) StaleDropped
 
@@ -440,6 +458,14 @@ type Config struct {
 	OnEnded func(e Ended)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
+
+	// DrainTimeout bounds how long Close, and Shutdown whatever its
+	// context, wait for the application's callbacks: past it they return
+	// an [iec60870.ShutdownError] counting those still running, which the
+	// close abandons (Client.Abandoned, Client.AbandonedTotal); the close
+	// completes when they have returned. Zero or negative is
+	// [iec60870.DefaultDrainTimeout]; there is no unbounded value.
+	DrainTimeout time.Duration
 }
 ```
 

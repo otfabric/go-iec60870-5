@@ -293,6 +293,7 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		g.clients = append(g.clients, c)
 	}
 	first := g.clients[0].opts
+	g.closer.Drain = first.drainTimeout
 	g.onSwitch = first.onSwitch
 	g.interval = first.reconnect.MinDelay
 	g.maxDelay = max(first.reconnect.MaxDelay, g.interval)
@@ -355,20 +356,35 @@ func (g *Group) Connect(ctx context.Context) error {
 
 // Close closes every connection of the group. When it returns the handlers,
 // the switch handler included, have been called for the last time, as for
-// [Client.Close]. Called from one of them it cannot wait for that call: it
+// [Client.Close] (a call in progress may still be running when Close
+// returned an [iec60870.ShutdownError]). Called from one of them it cannot wait for that call: it
 // returns at once and the close completes, on the group's goroutine or
 // callback that ends last, when the call has returned. Close is
 // idempotent; every caller outside a callback returns when the group is
-// closed.
+// closed, or when the drain timeout ([WithDrainTimeout],
+// [iec60870.DefaultDrainTimeout] when unset) passes first: then it returns
+// an [iec60870.ShutdownError] that counts the callbacks still running,
+// which [Group.Abandoned] and [Group.AbandonedTotal] report.
 func (g *Group) Close() error {
 	if g.inCallback() {
 		// What the clients received and did not handle yet is discarded.
 		for _, c := range g.clients {
 			c.quiet.Store(true)
 		}
+		return g.closer.Close()
 	}
-	return g.closer.Close()
+	return g.closer.Bounded(g.Shutdown)
 }
+
+// Abandoned returns how many of the application's callbacks (the switch
+// handler and those of every connection) a Close or Shutdown that stopped
+// waiting for them ([WithDrainTimeout], or its context) left running and
+// are still running; zero once the close has completed.
+func (g *Group) Abandoned() int { return g.running.Abandoned() }
+
+// AbandonedTotal returns how many of the group's callbacks were running
+// when a Close or Shutdown first stopped waiting for them.
+func (g *Group) AbandonedTotal() uint64 { return g.running.AbandonedTotal() }
 
 // stop stops the group without waiting, for the first close: the
 // supervisor and the dials end, a STARTDT or STOPDT the group waits for is
@@ -400,8 +416,8 @@ func (g *Group) finish() {
 
 // Shutdown closes the group as [Group.Close] does, but waits for the
 // application's callbacks (the switch handler and the callbacks of every
-// connection) only until ctx ends. It returns nil, or, when ctx ends
-// first, an [iec60870.ShutdownError] that counts the callbacks still
+// connection) only until ctx ends or the drain timeout passes. It returns
+// nil, or, when either comes first, an [iec60870.ShutdownError] that counts the callbacks still
 // running and wraps ctx's error (also logged at Warn): the close goes on
 // as Close would and completes when those callbacks have returned. Called
 // from a callback it returns at once, as Close does.

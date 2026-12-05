@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
@@ -137,5 +138,22 @@ func TestInside(t *testing.T) {
 	}
 	if r.Inside() || r.Count() != 0 {
 		t.Errorf("after: inside %v, count %d", r.Inside(), r.Count())
+	}
+}
+
+// A Running that no close stopped waiting for has abandoned nothing; the
+// drain timeout is the default for zero or negative.
+func TestAbandonedBeforeAnyClose(t *testing.T) {
+	var r Running
+	if n, total := r.Abandoned(), r.AbandonedTotal(); n != 0 || total != 0 {
+		t.Errorf("Abandoned, AbandonedTotal = %d, %d, want 0, 0", n, total)
+	}
+	for _, d := range []time.Duration{0, -time.Second} {
+		if got := DrainTimeout(d); got != iec60870.DefaultDrainTimeout {
+			t.Errorf("DrainTimeout(%v) = %v, want %v", d, got, iec60870.DefaultDrainTimeout)
+		}
+	}
+	if got := DrainTimeout(time.Second); got != time.Second {
+		t.Errorf("DrainTimeout(1s) = %v", got)
 	}
 }

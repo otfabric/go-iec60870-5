@@ -104,6 +104,9 @@ type options struct {
 	// abandonTimeout bounds the wait of an abandoned exchange; zero is the
 	// default (WithAbandonTimeout).
 	abandonTimeout time.Duration
+	// drainTimeout bounds the wait of Close and Shutdown for callbacks;
+	// zero is the default (WithDrainTimeout).
+	drainTimeout time.Duration
 	// maxResult bounds the ASDUs (directory entries for ListFiles) one
 	// collecting request returns; zero is no bound.
 	maxResult int
@@ -498,6 +501,17 @@ func WithRequestTimeout(d time.Duration) Option {
 // Choose it above the longest time the station takes to answer.
 func WithAbandonTimeout(d time.Duration) Option {
 	return func(o *options) { o.abandonTimeout = d }
+}
+
+// WithDrainTimeout bounds how long Close, and Shutdown whatever its
+// context, wait for the application's callbacks, of a [Client] or a
+// [Group]: past it they return an [iec60870.ShutdownError] that counts
+// those still running, which the close abandons ([Client.Abandoned],
+// [Group.Abandoned]); the close completes when they have returned. Zero or
+// negative, the default, is [iec60870.DefaultDrainTimeout]; there is no
+// unbounded value.
+func WithDrainTimeout(d time.Duration) Option {
+	return func(o *options) { o.drainTimeout = d }
 }
 
 // WithAllowedTypes restricts what the client may send to the given type

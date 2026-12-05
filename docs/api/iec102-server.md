@@ -107,6 +107,14 @@ type Config struct {
 	// OnRequest, when set, is told the outcome of every ASDU the
 	// controlling station sent; see [RequestEvent].
 	OnRequest func(RequestEvent)
+
+	// DrainTimeout bounds how long Close, and Shutdown whatever its
+	// context, wait for the application's callbacks: past it they return
+	// an [iec60870.ShutdownError] counting those still running, which the
+	// close abandons (Server.Abandoned, Server.AbandonedTotal); the close
+	// completes when they have returned. Zero or negative is
+	// [iec60870.DefaultDrainTimeout]; there is no unbounded value.
+	DrainTimeout time.Duration
 }
 ```
 
@@ -292,6 +300,22 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error)
 
 New starts a server on rw. Close stops it and closes rw when it is an io.Closer.
 
+#### func (Server) Abandoned
+
+```go
+func (s *Server) Abandoned() int
+```
+
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed.
+
+#### func (Server) AbandonedTotal
+
+```go
+func (s *Server) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+
 #### func (Server) Close
 
 ```go
@@ -301,6 +325,8 @@ func (s *Server) Close() error
 Close stops the station. Close is safe to call more than once and from several goroutines: the first call closes the transport and returns its error; later calls return nil.
 
 Called from a callback (the Handler, the Clock, OnState, the link's OnFrame, OnDiscard and OnStopped), Close cannot wait for that callback: it stops the server and returns nil at once, and the close completes, StateClosed reported included, on the server's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
+
+Close waits for the application's callbacks at most Config.DrainTimeout ([iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout) when unset): past it, it returns an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts those still running, which [Server.Abandoned](#func-server-abandoned) and [Server.AbandonedTotal](#func-server-abandonedtotal) report, and the close completes when they have returned.
 
 #### func (Server) CommonAddr
 
@@ -380,7 +406,7 @@ Send queues a monitor-direction ASDU as class 2 data. After Close, or once the t
 func (s *Server) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends or Config.DrainTimeout passes. It returns what Close returns, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Server) State
 

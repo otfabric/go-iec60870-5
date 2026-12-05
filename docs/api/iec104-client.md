@@ -130,6 +130,22 @@ func New(addr string, opts ...Option) (*Client, error)
 
 New returns a client for the controlled station at addr ("host:port"). A missing port defaults to 2404, or 19998 with [WithTLS](#func-withtls). The client is not connected until [Client.Connect](#func-client-connect) is called.
 
+#### func (Client) Abandoned
+
+```go
+func (c *Client) Abandoned() int
+```
+
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed.
+
+#### func (Client) AbandonedTotal
+
+```go
+func (c *Client) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+
 #### func (Client) Addr
 
 ```go
@@ -152,9 +168,9 @@ ClockSync sets the clock of the station to t (C\_CS\_NA\_1) and waits for the co
 func (c *Client) Close() error
 ```
 
-Close closes the connection and stops reconnecting. Pending requests fail with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed). When Close returns the [Handler](#type-handler) and the state handler have been called for the last time: a call in progress has returned and none follows. Before that the Handler is given what the connection had received, and acknowledged to the station, up to the moment of the call.
+Close closes the connection and stops reconnecting. Pending requests fail with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed). When Close returns the [Handler](#type-handler) and the state handler have been called for the last time: a call in progress has returned and none follows (unless Close returned an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError): then a call in progress may still be running). Before that the Handler is given what the connection had received, and acknowledged to the station, up to the moment of the call.
 
-Called from the Handler or the state handler, Close cannot wait for that call: it returns at once, the Handler is not called again, and "disconnected" is reported after the call has returned, on the client's goroutine that ends last. No goroutine is started to wait for it. Close also waits for the start handlers ([WithStartHandler](#func-withstarthandler)) to return, whose contexts it cancels; called from a start handler, it waits for everything else and returns. Close is safe to call more than once and from several goroutines; every caller outside a callback returns when the client is closed.
+Called from the Handler or the state handler, Close cannot wait for that call: it returns at once, the Handler is not called again, and "disconnected" is reported after the call has returned, on the client's goroutine that ends last. No goroutine is started to wait for it. Close also waits for the start handlers ([WithStartHandler](#func-withstarthandler)) to return, whose contexts it cancels; called from a start handler, it waits for everything else and returns. Close is safe to call more than once and from several goroutines; every caller outside a callback returns when the client is closed, or when the drain timeout ([WithDrainTimeout](#func-withdraintimeout), [iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout) when unset) passes first: then it returns an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running, which [Client.Abandoned](#func-client-abandoned) and [Client.AbandonedTotal](#func-client-abandonedtotal) report, and the close completes when they have returned.
 
 #### func (Client) Command
 
@@ -294,7 +310,7 @@ Send transmits one ASDU without waiting for any answer. It blocks while the send
 func (c *Client) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (the Handler, the state and start handlers, the Dialer, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes, on the client's goroutine that ends last, when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (the Handler, the state and start handlers, the Dialer, the tls.Config callbacks, the certificate policy) only until ctx ends or the drain timeout passes. It returns what Close returns, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes, on the client's goroutine that ends last, when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) StaleDropped
 
@@ -423,6 +439,22 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error)
 
 NewGroup returns a redundancy group over the given station addresses, which are typically two network paths to the same station or two redundant front ends. opts apply to every connection; [WithAutoStart](#func-withautostart) is controlled by the group and reconnection is always on ([WithReconnect](#func-withreconnect) sets its delays). The group is not connected until [Group.Connect](#func-group-connect) is called.
 
+#### func (Group) Abandoned
+
+```go
+func (g *Group) Abandoned() int
+```
+
+Abandoned returns how many of the application's callbacks (the switch handler and those of every connection) a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed.
+
+#### func (Group) AbandonedTotal
+
+```go
+func (g *Group) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns how many of the group's callbacks were running when a Close or Shutdown first stopped waiting for them.
+
 #### func (Group) Active
 
 ```go
@@ -453,7 +485,7 @@ ClockSync synchronizes the station clock over the active connection. See [Client
 func (g *Group) Close() error
 ```
 
-Close closes every connection of the group. When it returns the handlers, the switch handler included, have been called for the last time, as for [Client.Close](#func-client-close). Called from one of them it cannot wait for that call: it returns at once and the close completes, on the group's goroutine or callback that ends last, when the call has returned. Close is idempotent; every caller outside a callback returns when the group is closed.
+Close closes every connection of the group. When it returns the handlers, the switch handler included, have been called for the last time, as for [Client.Close](#func-client-close) (a call in progress may still be running when Close returned an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError)). Called from one of them it cannot wait for that call: it returns at once and the close completes, on the group's goroutine or callback that ends last, when the call has returned. Close is idempotent; every caller outside a callback returns when the group is closed, or when the drain timeout ([WithDrainTimeout](#func-withdraintimeout), [iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout) when unset) passes first: then it returns an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running, which [Group.Abandoned](#func-group-abandoned) and [Group.AbandonedTotal](#func-group-abandonedtotal) report.
 
 #### func (Group) Command
 
@@ -559,7 +591,7 @@ Send transmits one ASDU on the active connection. See [Client.Send](#func-client
 func (g *Group) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the group as [Group.Close](#func-group-close) does, but waits for the application's callbacks (the switch handler and the callbacks of every connection) only until ctx ends. It returns nil, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the group as [Group.Close](#func-group-close) does, but waits for the application's callbacks (the switch handler and the callbacks of every connection) only until ctx ends or the drain timeout passes. It returns nil, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Group) Status
 
@@ -688,6 +720,14 @@ func WithDialer(d Dialer) Option
 ```
 
 WithDialer replaces the transport dialer, for example to bind a local address, go through a proxy or connect over an in-memory pipe in tests. When combined with [WithTLS](#func-withtls) the TLS handshake runs on top of the connection the dialer returns. A dialer that returns neither a connection nor an error fails the connect with [iec104.ErrConnectFailed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrConnectFailed). One that does not return normally is logged with its stack and closes the client, as for the [Handler](#type-handler): the connect fails with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed).
+
+#### func WithDrainTimeout
+
+```go
+func WithDrainTimeout(d time.Duration) Option
+```
+
+WithDrainTimeout bounds how long Close, and Shutdown whatever its context, wait for the application's callbacks, of a [Client](#type-client) or a [Group](#type-group): past it they return an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts those still running, which the close abandons ([Client.Abandoned](#func-client-abandoned), [Group.Abandoned](#func-group-abandoned)); the close completes when they have returned. Zero or negative, the default, is [iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout); there is no unbounded value.
 
 #### func WithEndedHandler
 

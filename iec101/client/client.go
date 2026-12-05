@@ -156,6 +156,14 @@ type Config struct {
 	OnState func(s iec101.State, err error)
 	// Logger receives the log entries; nil is silent.
 	Logger iec60870.Logger
+
+	// DrainTimeout bounds how long Close, and Shutdown whatever its
+	// context, wait for the application's callbacks: past it they return
+	// an [iec60870.ShutdownError] counting those still running, which the
+	// close abandons (Client.Abandoned, Client.AbandonedTotal); the close
+	// completes when they have returned. Zero or negative is
+	// [iec60870.DefaultDrainTimeout]; there is no unbounded value.
+	DrainTimeout time.Duration
 }
 
 // Client is a controlling station.
@@ -254,7 +262,7 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 		lc.Logger = cfg.Logger
 	}
 	c.tail = lifecycle.NewTail(c.finish)
-	c.closer = lifecycle.Closer{Tail: c.tail, Stop: c.stopParts, Inside: c.own}
+	c.closer = lifecycle.Closer{Tail: c.tail, Stop: c.stopParts, Inside: c.own, Drain: c.cfg.DrainTimeout}
 	lc.OnFrame = callback.Counted(&c.running, lc.OnFrame)
 	lc.OnDiscard = callback.Counted(&c.running, lc.OnDiscard)
 	lc.OnStopped = c.linkStopped(callback.CountedFunc(&c.running, lc.OnStopped))
@@ -366,12 +374,34 @@ func (c *Client) WaitUp(ctx context.Context) error {
 // StateClosed reported included, on the client's goroutine that ends
 // last, when the callback has returned. No goroutine is started to wait
 // for it.
-func (c *Client) Close() error { return c.closer.Close() }
+//
+// Close waits for the application's callbacks at most Config.DrainTimeout
+// ([iec60870.DefaultDrainTimeout] when unset): past it, it returns an
+// [iec60870.ShutdownError] that counts those still running, which
+// [Client.Abandoned] and [Client.AbandonedTotal] report, and the close
+// completes when they have returned.
+func (c *Client) Close() error {
+	if c.closer.Inside() {
+		return c.closer.Close()
+	}
+	return c.closer.Bounded(c.Shutdown)
+}
+
+// Abandoned returns how many of the application's callbacks a Close or
+// Shutdown that stopped waiting for them (Config.DrainTimeout, or its
+// context) left running and are still running; zero once the close has
+// completed.
+func (c *Client) Abandoned() int { return c.running.Abandoned() }
+
+// AbandonedTotal returns how many of the application's callbacks were
+// running when a Close or Shutdown first stopped waiting for them.
+func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
-// OnDiscard included) only until ctx ends. It returns what Close returns,
-// or, when ctx ends first, an [iec60870.ShutdownError] that counts the
+// OnDiscard included) only until ctx ends or Config.DrainTimeout passes.
+// It returns what Close returns, or, when either comes first, an
+// [iec60870.ShutdownError] that counts the
 // callbacks still running and wraps ctx's error (also logged at Warn): the
 // close goes on as Close would and completes when those callbacks have
 // returned. Called from a callback it returns at once, as Close does.

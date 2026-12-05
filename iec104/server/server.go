@@ -157,7 +157,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 		done:      make(chan struct{}),
 	}
 	srv.tail = lifecycle.NewTail(func() {})
-	srv.closer = lifecycle.Closer{Tail: srv.tail, Stop: srv.stop, Inside: srv.inCallback, FinishInline: true}
+	srv.closer = lifecycle.Closer{Tail: srv.tail, Stop: srv.stop, Inside: srv.inCallback, FinishInline: true, Drain: o.drain}
 	groups, err := newGroups(srv, o.groups, o.queueSize)
 	if err != nil {
 		return nil, err
@@ -687,14 +687,37 @@ func (s *Server) Broadcast(ctx context.Context, a *asdu.ASDU) (int, error) {
 }
 
 // Close stops listening and closes every session, as [Session.Close] does:
-// when it returns no handler is running or will run. The event queues of
+// when it returns no handler is running or will run, unless it returned an
+// [iec60870.ShutdownError]: then the callbacks it counts may still be
+// running, and no other follows. The event queues of
 // the redundancy groups ([Server.Enqueue]) stop sending at Close, and
 // Close waits for the goroutine of each to end. Serve returns
 // [ErrServerClosed]. Close is safe to call more than once and from several
 // goroutines; called from a callback of the server it returns at once,
 // and the close completes on the server's goroutine that ends last, when
 // the callback has returned. No goroutine is started to wait for it.
-func (s *Server) Close() error { return s.closer.Close() }
+//
+// Close waits for the application's callbacks at most the drain timeout
+// ([WithDrainTimeout], [iec60870.DefaultDrainTimeout] when unset): past
+// it, it returns an [iec60870.ShutdownError] that counts those still
+// running, which [Server.Abandoned] and [Server.AbandonedTotal] report,
+// and the close completes when they have returned.
+func (s *Server) Close() error {
+	if s.closer.Inside() {
+		return s.closer.Close()
+	}
+	return s.closer.Bounded(s.Shutdown)
+}
+
+// Abandoned returns how many of the application's callbacks a Close or
+// Shutdown that stopped waiting for them (the drain timeout, or its
+// context) left running and are still running; zero once the close has
+// completed.
+func (s *Server) Abandoned() int { return s.running.Abandoned() }
+
+// AbandonedTotal returns how many of the application's callbacks were
+// running when a Close or Shutdown first stopped waiting for them.
+func (s *Server) AbandonedTotal() uint64 { return s.running.AbandonedTotal() }
 
 // stop stops the server without waiting, for the first close: it closes
 // the listeners, the connections still in admission (their goroutines
@@ -756,8 +779,8 @@ func (s *Server) inCallback() bool {
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (handlers, state handlers, authorizers,
 // observers, the accept filter, the tls.Config callbacks, the certificate
-// policy) only until ctx ends. It returns what Close returns, or, when ctx
-// ends first, an [iec60870.ShutdownError] that counts the callbacks still
+// policy) only until ctx ends or the drain timeout passes. It returns what
+// Close returns, or, when either comes first, an [iec60870.ShutdownError] that counts the callbacks still
 // running and wraps ctx's error (also logged at Warn): the close goes on
 // as Close would and completes when those callbacks have returned. Called
 // from a callback it returns at once, as Close does.

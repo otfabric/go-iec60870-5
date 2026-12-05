@@ -138,9 +138,13 @@ releases the link's hold in `OnEnded`:
 - **Group**: the supervisor, each switch handler call in progress, and one
   hold per client, released by the client's finish.
 
-`Close` waits for the tail; called from a callback it returns at once and
-the callback's goroutine may be the last one. `Shutdown(ctx)` waits until
-`ctx` ends and leaves only the goroutines still inside application code.
+`Close` waits for the tail, at most the drain timeout (`WithDrainTimeout`,
+`iec60870.DefaultDrainTimeout` by default); called from a callback it
+returns at once and the callback's goroutine may be the last one.
+`Shutdown(ctx)` waits until `ctx` ends or the drain timeout passes. Either
+one that stops waiting returns an `iec60870.ShutdownError` and leaves only
+the goroutines still inside application code, counted by `Abandoned()`
+and `AbandonedTotal()`.
 
 ### Callbacks
 
@@ -151,7 +155,7 @@ rejects the connection on the server; an observation only logs. `Close`
 and `Shutdown` may be called from any callback and return at once there.
 No callback runs under a lock of the station.
 
-| Callback | Goroutine | Overlap | Context, deadline | Capacity | Close waits; `Shutdown` abandons | Across reconnects |
+| Callback | Goroutine | Overlap | Context, deadline | Capacity | Close waits (at most the drain timeout); `Shutdown` abandons | Across reconnects |
 |---|---|---|---|---|---|---|
 | client Handler | one goroutine per connection, behind a queue of 256 | one call at a time, in wire order | none; a request from it returns `ErrInHandler` | when 256 ASDUs wait the dispatcher waits and the window stops the station | waits for the call in progress and for what was acknowledged before `Close`; from a callback, nothing more | "disconnected" follows its last call for the connection |
 | client state handler | the goroutine that caused the change, or the link's dispatcher | one at a time, in order | callers wait for it only within their context and until the close | not queued: callers stop waiting | "disconnected" is told last | one sequence of notices per client |

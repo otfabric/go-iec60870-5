@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	iec60870 "github.com/otfabric/go-iec60870-5"
 )
 
 // Snapshot is the set of goroutines running when it was taken, for
@@ -126,6 +128,8 @@ func Bubble(t *testing.T, limit time.Duration, f func(t *testing.T)) {
 type Station interface {
 	Shutdown(ctx context.Context) error
 	Close() error
+	Abandoned() int
+	AbandonedTotal() uint64
 }
 
 // C11 ways to close while a callback is held.
@@ -133,6 +137,9 @@ const (
 	// ByShutdown is Shutdown from the test, with a context that has
 	// ended.
 	ByShutdown = "Shutdown"
+	// ByClose is Close from the test, which waits for the held callback
+	// at most iec60870.DefaultDrainTimeout.
+	ByClose = "Close"
 	// FromCallback is Close from the held callback, before it blocks.
 	FromCallback = "Close from the callback"
 	// FromOther is Close from another callback of the station while
@@ -190,8 +197,10 @@ func (h *Held) Enter() {
 // Run runs the rest of the scenario in a testing/synctest bubble. before
 // was taken before x and its peer were made. Once the callback is held:
 // with ByShutdown, Shutdown with an ended context must return an
-// iec60870.ShutdownError that counts one callback (with FromCallback the
-// callback has called Close already). Then peer closes what the test made
+// iec60870.ShutdownError that counts one callback; with ByClose, Close
+// must return one after iec60870.DefaultDrainTimeout of the bubble's fake
+// time, and x must count the callback as abandoned until its release (with
+// FromCallback the callback has called Close already). Then peer closes what the test made
 // besides x. Once the bubble has settled exactly one goroutine may be
 // left, the held callback's; after its release none. Close must then
 // return nil at once, and x.Done, if x has it, must be closed.
@@ -211,6 +220,20 @@ func (h *Held) Run(before Snapshot, x Station, peer func()) {
 			t.Errorf("Shutdown with a callback held = %v, want a ShutdownError counting 1", err)
 		}
 	}
+	if h.how == ByClose {
+		start := time.Now()
+		err := x.Close()
+		var se *iec60870.ShutdownError
+		if !errors.As(err, &se) || se.Running != 1 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Close with a callback held = %v, want a ShutdownError counting 1", err)
+		}
+		if d := time.Since(start); d < iec60870.DefaultDrainTimeout || d > iec60870.DefaultDrainTimeout+time.Second {
+			t.Errorf("Close with a callback held returned after %v, want %v", d, iec60870.DefaultDrainTimeout)
+		}
+		if n, total := x.Abandoned(), x.AbandonedTotal(); n != 1 || total != 1 {
+			t.Errorf("Abandoned, AbandonedTotal = %d, %d with the callback held, want 1, 1", n, total)
+		}
+	}
 	if peer != nil {
 		peer()
 	}
@@ -219,6 +242,11 @@ func (h *Held) Run(before Snapshot, x Station, peer func()) {
 	close(h.release)
 	synctest.Wait()
 	Abandoned(t, before, 0)
+	if h.how == ByClose {
+		if n, total := x.Abandoned(), x.AbandonedTotal(); n != 0 || total != 1 {
+			t.Errorf("Abandoned, AbandonedTotal = %d, %d after the release, want 0, 1", n, total)
+		}
+	}
 	if err := x.Close(); err != nil {
 		t.Errorf("Close after the release: %v", err)
 	}
@@ -232,7 +260,7 @@ func (h *Held) Run(before Snapshot, x Station, peer func()) {
 }
 
 // Ways are the C11 ways to close, for subtests.
-var Ways = []string{ByShutdown, FromCallback}
+var Ways = []string{ByShutdown, ByClose, FromCallback}
 
 // AllWays adds FromOther, for a station that sets Held.Other.
-var AllWays = []string{ByShutdown, FromCallback, FromOther}
+var AllWays = []string{ByShutdown, ByClose, FromCallback, FromOther}

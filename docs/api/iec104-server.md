@@ -445,6 +445,14 @@ func WithCommonAddrs(addrs ...asdu.CommonAddr) Option
 
 WithCommonAddrs declares the common addresses this station answers to. An ASDU for any other address, except the broadcast address, is rejected with cause "unknown common address" before it reaches the [Handler](#type-handler). Without this option every common address is passed to the handler.
 
+#### func WithDrainTimeout
+
+```go
+func WithDrainTimeout(d time.Duration) Option
+```
+
+WithDrainTimeout bounds how long [Server.Close](#func-server-close), and [Server.Shutdown](#func-server-shutdown) whatever its context, wait for the application's callbacks: past it they return an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts those still running, which the close abandons ([Server.Abandoned](#func-server-abandoned), [Server.AbandonedTotal](#func-server-abandonedtotal)); the close completes when they have returned. Zero or negative, the default, is [iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout); there is no unbounded value.
+
 #### func WithEventQueue
 
 ```go
@@ -840,6 +848,22 @@ func New(h Handler, opts ...Option) (*Server, error)
 
 New returns a server that passes received ASDUs to h. A nil h rejects every ASDU with cause "unknown type identification".
 
+#### func (Server) Abandoned
+
+```go
+func (s *Server) Abandoned() int
+```
+
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (the drain timeout, or its context) left running and are still running; zero once the close has completed.
+
+#### func (Server) AbandonedTotal
+
+```go
+func (s *Server) AbandonedTotal() uint64
+```
+
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+
 #### func (Server) Addr
 
 ```go
@@ -872,7 +896,9 @@ ClearEvents removes the events a redundancy group holds that are not on their wa
 func (s *Server) Close() error
 ```
 
-Close stops listening and closes every session, as [Session.Close](#func-session-close) does: when it returns no handler is running or will run. The event queues of the redundancy groups ([Server.Enqueue](#func-server-enqueue)) stop sending at Close, and Close waits for the goroutine of each to end. Serve returns ErrServerClosed. Close is safe to call more than once and from several goroutines; called from a callback of the server it returns at once, and the close completes on the server's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
+Close stops listening and closes every session, as [Session.Close](#func-session-close) does: when it returns no handler is running or will run, unless it returned an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError): then the callbacks it counts may still be running, and no other follows. The event queues of the redundancy groups ([Server.Enqueue](#func-server-enqueue)) stop sending at Close, and Close waits for the goroutine of each to end. Serve returns ErrServerClosed. Close is safe to call more than once and from several goroutines; called from a callback of the server it returns at once, and the close completes on the server's goroutine that ends last, when the callback has returned. No goroutine is started to wait for it.
+
+Close waits for the application's callbacks at most the drain timeout ([WithDrainTimeout](#func-withdraintimeout), [iec60870.DefaultDrainTimeout](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#DefaultDrainTimeout) when unset): past it, it returns an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts those still running, which [Server.Abandoned](#func-server-abandoned) and [Server.AbandonedTotal](#func-server-abandonedtotal) report, and the close completes when they have returned.
 
 #### func (Server) Dropped
 
@@ -936,7 +962,7 @@ Sessions returns the sessions that are currently connected.
 func (s *Server) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (handlers, state handlers, authorizers, observers, the accept filter, the tls.Config callbacks, the certificate policy) only until ctx ends. It returns what Close returns, or, when ctx ends first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the server as [Server.Close](#func-server-close) does, but waits for the application's callbacks (handlers, state handlers, authorizers, observers, the accept filter, the tls.Config callbacks, the certificate policy) only until ctx ends or the drain timeout passes. It returns what Close returns, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 ### type Session
 

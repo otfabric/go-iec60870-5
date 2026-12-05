@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
@@ -20,6 +21,17 @@ type Running struct {
 	// which runs on a goroutine of another package (the link's).
 	mu sync.Mutex
 	in map[uint64]int
+
+	// abandoned is set by the first Shutdown or Close that stopped waiting
+	// for callbacks: the close it gave up on and how it counts them.
+	abandoned atomic.Pointer[abandonment]
+	total     atomic.Uint64
+}
+
+// abandonment is a close that stopped waiting for callbacks.
+type abandonment struct {
+	done  <-chan struct{}
+	count func() int
 }
 
 // Call is [Call], counted while f runs; a nil r counts nothing.
@@ -91,19 +103,35 @@ type Stop struct {
 	Err func() error
 	// Count is the number of callbacks to report; nil for the Running's.
 	Count func() int
+	// Drain is the longest Shutdown waits whatever its context, and Close
+	// with it; zero or negative is [iec60870.DefaultDrainTimeout].
+	Drain time.Duration
+}
+
+// DrainTimeout returns d, or [iec60870.DefaultDrainTimeout] for zero or
+// negative.
+func DrainTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return iec60870.DefaultDrainTimeout
+	}
+	return d
 }
 
 // Shutdown is Shutdown of the station that owns r. From one of its
 // callbacks, also one that the end of the close calls (the state handler
 // told the station is closed), it is s.Close, which returns at once there.
-// Otherwise it calls s.Begin and waits for s.Done: it returns s.Err; when
-// ctx ends first it returns an [iec60870.ShutdownError] with the number of
-// callbacks running then, logged at Warn, and the close completes on the
-// station's goroutine that ends last. No goroutine waits for it.
+// Otherwise it calls s.Begin and waits for s.Done, at most s.Drain: it
+// returns s.Err; when ctx ends or the drain bound passes first it returns
+// an [iec60870.ShutdownError] with the number of callbacks running then,
+// logged at Warn and counted as abandoned (see [Running.Abandoned]), and
+// the close completes on the station's goroutine that ends last. No
+// goroutine waits for it.
 func (r *Running) Shutdown(ctx context.Context, log *logx.Logger, s Stop) error {
 	if s.Inside {
 		return s.Close()
 	}
+	ctx, cancel := context.WithTimeout(ctx, DrainTimeout(s.Drain))
+	defer cancel()
 	s.Begin()
 	result := func() error {
 		if s.Err == nil {
@@ -126,9 +154,32 @@ func (r *Running) Shutdown(ctx context.Context, log *logx.Logger, s Stop) error 
 		count = r.Count
 	}
 	n := count()
+	if r.abandoned.CompareAndSwap(nil, &abandonment{done: s.Done, count: count}) {
+		r.total.Add(uint64(n))
+	}
 	log.Warn("shutdown stopped waiting for callbacks", "running", n, "error", ctx.Err())
 	return &iec60870.ShutdownError{Running: n, Err: ctx.Err()}
 }
+
+// Abandoned returns how many callbacks a Shutdown or Close that stopped
+// waiting for them left running and are still running: zero once the
+// close has completed.
+func (r *Running) Abandoned() int {
+	a := r.abandoned.Load()
+	if a == nil {
+		return 0
+	}
+	select {
+	case <-a.done:
+		return 0
+	default:
+		return a.count()
+	}
+}
+
+// AbandonedTotal returns how many callbacks were running when a Shutdown
+// or Close first stopped waiting for them.
+func (r *Running) AbandonedTotal() uint64 { return r.total.Load() }
 
 // Counted returns f counted by r while it runs, for a callback that
 // another package calls on its own goroutine (the link's OnFrame and

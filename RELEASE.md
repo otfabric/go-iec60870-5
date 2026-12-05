@@ -8,6 +8,37 @@
 A minor release of how the stations end when application code does not
 return.
 
+### Breaking
+
+- **`Close` of every client, server and group waits for the
+  application's callbacks at most a drain timeout, 5 s by default
+  (`iec60870.DefaultDrainTimeout`); so does `Shutdown`, whatever its
+  context.** Before, `Close` and `Shutdown(context.Background())` waited
+  for a callback that did not return (a Handler, a state, switch or start
+  handler, an Observer, an Authorizer, the accept filter, Metrics on the
+  link engine) without end. Past the drain timeout they now return an
+  `*iec60870.ShutdownError` that counts the callbacks still running and
+  wraps `context.DeadlineExceeded`; the close goes on and completes when
+  those callbacks have returned. The callbacks left running are counted:
+  `Abandoned()` while they run, `AbandonedTotal()` in all, on every
+  client, server and group. There is no setting that makes the wait
+  unbounded. Who notices: an application whose callback is still running
+  5 s into `Close`. Its `Close` returns a non-nil error, where it returned
+  nil (or the transport's error), and that callback can still be running
+  after `Close` has returned. Migration: give the callbacks the time they
+  need with `Config.DrainTimeout` (iec101, iec102, iec103) or
+  `WithDrainTimeout` (iec104 client, group and server), and treat a
+  `*iec60870.ShutdownError` from `Close` as "closed, with callbacks left
+  running". See [docs/upgrading.md](docs/upgrading.md).
+
+### Added
+
+- `iec60870.DefaultDrainTimeout`. Drain-timeout settings:
+  `Config.DrainTimeout` on the iec101, iec102 and iec103 clients and
+  servers, and `WithDrainTimeout` on the iec104 client (also for a group)
+  and server. `Abandoned` and `AbandonedTotal` on every client, server and
+  group.
+
 ### Fixed
 
 - **IEC 104 client and group: a callback that ends its goroutine

@@ -772,7 +772,9 @@ const tlsCallbacks = "tls.Config callback"
 // Close closes the connection and stops reconnecting. Pending requests fail
 // with [iec104.ErrClosed]. When Close returns the [Handler] and the state
 // handler have been called for the last time: a call in progress has
-// returned and none follows. Before that the Handler is given what the
+// returned and none follows (unless Close returned an
+// [iec60870.ShutdownError]: then a call in progress may still be running).
+// Before that the Handler is given what the
 // connection had received, and acknowledged to the station, up to the
 // moment of the call.
 //
@@ -784,7 +786,11 @@ const tlsCallbacks = "tls.Config callback"
 // contexts it cancels; called from a start handler, it waits for
 // everything else and returns. Close is safe to call more than once and
 // from several goroutines; every caller outside a callback returns when
-// the client is closed.
+// the client is closed, or when the drain timeout ([WithDrainTimeout],
+// [iec60870.DefaultDrainTimeout] when unset) passes first: then it returns
+// an [iec60870.ShutdownError] that counts the callbacks still running,
+// which [Client.Abandoned] and [Client.AbandonedTotal] report, and the
+// close completes when they have returned.
 func (c *Client) Close() error {
 	// From inside a callback Close cannot wait for that callback to return:
 	// the close completes behind it, and what was received and not yet
@@ -796,18 +802,41 @@ func (c *Client) Close() error {
 		c.closer.Begin()
 		return nil
 	}
+	var err error
 	wait := func() {
-		_ = c.closer.Close()
-		<-c.tail.Done()
+		stop := c.shutdownStop()
+		stop.Inside = false
+		err = c.running.Shutdown(context.Background(), c.log, stop)
 	}
 	if h := c.boundHolding(); h != nil {
 		// A start handler or a certificate watch: the close does not wait
 		// for it.
 		h.Outside(wait)
-		return nil
+		return err
 	}
 	wait()
-	return nil
+	return err
+}
+
+// Abandoned returns how many of the application's callbacks a Close or
+// Shutdown that stopped waiting for them ([WithDrainTimeout], or its
+// context) left running and are still running; zero once the close has
+// completed.
+func (c *Client) Abandoned() int { return c.running.Abandoned() }
+
+// AbandonedTotal returns how many of the application's callbacks were
+// running when a Close or Shutdown first stopped waiting for them.
+func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
+
+// shutdownStop is what Close and Shutdown pass to Running.Shutdown.
+func (c *Client) shutdownStop() callback.Stop {
+	return callback.Stop{
+		Inside: c.inCallback(),
+		Close:  c.Close,
+		Begin:  c.closer.Begin,
+		Done:   c.tail.Done(),
+		Drain:  c.opts.drainTimeout,
+	}
 }
 
 // stopParts stops the client without waiting, for the first close: no
@@ -834,14 +863,15 @@ func (c *Client) stopParts() error {
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (the Handler, the state and start handlers, the
 // Dialer, the tls.Config callbacks, the certificate policy) only until ctx
-// ends. It returns what Close returns, or, when ctx ends first, an
+// ends or the drain timeout passes. It returns what Close returns, or, when
+// either comes first, an
 // [iec60870.ShutdownError] that counts the callbacks still running and
 // wraps ctx's error (also logged at Warn): the close goes on as Close
 // would and completes, on the client's goroutine that ends last, when
 // those callbacks have returned. Called from a callback it returns at
 // once, as Close does.
 func (c *Client) Shutdown(ctx context.Context) error {
-	stop := callback.Stop{Inside: c.inCallback(), Close: c.Close, Begin: c.closer.Begin, Done: c.tail.Done()}
+	stop := c.shutdownStop()
 	var err error
 	shutdown := func() { err = c.running.Shutdown(ctx, c.log, stop) }
 	if h := c.boundHolding(); h != nil && !stop.Inside {
