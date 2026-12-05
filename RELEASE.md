@@ -1,14 +1,15 @@
 # Release notes
 
-## v0.21.1
+## v0.22.0
 
 **Date:** 2026-12-05
 **Previous release:** v0.21.0
 
-A patch release of the `sec` Endpoint's key store saves, of the IEC 101
-client's requests, and of how the IEC 104 client and group end when a
-callback ends its goroutine. gorelease against v0.21.0 reports no API change; one
-behaviour changes as listed under Breaking.
+A minor release of how the stations end when application code does not
+return, of the `sec` Endpoint's key store saves, and of the IEC 101
+client's requests. gorelease against v0.21.0 reports only additions (the
+drain-timeout settings and the abandoned-callback counts); two behaviours
+change as listed under Breaking.
 
 ### Breaking
 
@@ -36,9 +37,6 @@ behaviour changes as listed under Breaking.
   Test:
   `iec101/e2e.TestLinkRefusalAfterTheWriteHoldsTheRequest` (both modes);
   it fails on v0.21.0.
-
-### Breaking
-
 - **`Close` of every client, server and group waits for the
   application's callbacks at most a drain timeout, 5 s by default
   (`iec60870.DefaultDrainTimeout`); so does `Shutdown`, whatever its
@@ -132,6 +130,10 @@ behaviour changes as listed under Breaking.
   each command once. It sets `sec.Config.OnEvent`
   (`internal/iec104ctl/station/security.go:36`,
   `internal/iec104ctl/iec/security.go:246`); neither ends its goroutine.
+  Its simulated stations close with `Close` and return its error
+  (iec103ctl `station.Run`, iec104ctl `Station.Close`); their handlers
+  return promptly, so the drain timeout is not reached and the error is
+  unchanged.
   No change needed beyond the bump.
 
 ---
