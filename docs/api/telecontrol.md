@@ -60,6 +60,12 @@ var ErrBusy = errors.New("telecontrol: identical request pending")
 ErrBusy reports a request that cannot be issued because an identical one is still awaiting its answer: the answers could not be told apart.
 
 ```go
+var ErrNotSent = errors.New("telecontrol: request not sent")
+```
+
+ErrNotSent marks the error of a [Requester.Send](#func-requester-send) that did not transmit the request, or whose request the station's link layer refused: no answer to it can come. [NotSent](#func-notsent) wraps an error with it.
+
+```go
 var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")
 ```
 
@@ -113,6 +119,14 @@ A mirror has the type identification of req, its common address (any, for a requ
   - anything else: nothing beyond the address of the object.
 
 The recordings are the captures of the internal capture packages (TestRecordedMirrors): every recorded mirror is a mirror by these rules. The comparison keeps a late confirmation of one command from being taken for another command for the same object (ON for OFF, select for execute). It is defence in depth: what keeps a late answer from a later request is that a request that ended without its answer stays registered for it (see the package documentation).
+
+### func NotSent
+
+```go
+func NotSent(err error) error
+```
+
+NotSent returns err marked with ErrNotSent; its message is err's.
 
 ### func Rejected
 
@@ -181,10 +195,10 @@ type Requester struct {
 	// Params are the ASDU parameters (for the broadcast address).
 	Params asdu.Params
 	// Send transmits a request. It is called without locks held. A
-	// request whose Send fails is forgotten, unless the error wraps
-	// ctx's error: a transport that returns at the deadline may still
-	// deliver it, so it is kept as a request that ended without its
-	// answer.
+	// request whose Send fails is kept as a request that ended without
+	// its answer, unless the error wraps [ErrNotSent]: a transport that
+	// failed after it wrote the request, or returned at the deadline, may
+	// have delivered it, and the station may still answer.
 	Send func(ctx context.Context, a *asdu.ASDU) error
 	// Timeout bounds every request whose context has no earlier deadline.
 	// Zero means no bound beyond the context.

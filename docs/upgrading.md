@@ -3,6 +3,36 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.21.0
+
+The IEC 101 client and `telecontrol.Requester`.
+
+- **A request whose link exchange failed after its frame went out is
+  held** (`iec101.ErrLinkDown` wrapping `link.ErrTimeout`). The station
+  may have taken it and may still confirm it. Repeat a request of the
+  same kind after the ended event or the abandon timeout, as for a
+  request that ended at its deadline:
+
+  ```go
+  err := c.Command(ctx, ca, cmd)
+  switch {
+  case errors.Is(err, telecontrol.ErrNotSent):
+      // Not transmitted: repeat it when the link is up again.
+  case errors.Is(err, iec101.ErrLinkDown):
+      // It may have reached the station: wait for Config.OnEnded or
+      // read the state of the process before repeating it.
+  }
+  ```
+- **A request queued when the link goes down returns
+  `iec101.ErrLinkDown` at once**, wrapping `telecontrol.ErrNotSent`; it
+  is not held. Code that waited for the context's error in that case
+  gets `iec101.ErrLinkDown` instead.
+- **A request whose context had ended is not sent**, is not held, and
+  `Config.OnEnded` is not told of it.
+- **An application's `Requester.Send`** marks the error of a request it
+  did not transmit with `telecontrol.NotSent`; any other error now holds
+  the request.
+
 ## v0.20.0
 
 Controlling stations: the IEC 101, IEC 102, IEC 103 and IEC 104 clients

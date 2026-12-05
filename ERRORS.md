@@ -342,7 +342,7 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 
 | Sentinel | Meaning |
 |---|---|
-| `iec101.ErrLinkDown` | a request while the link is not initialized; outstanding requests fail with it (wrapping the link error) when the link is lost |
+| `iec101.ErrLinkDown` | a request while the link is not initialized, and a request whose user data still waited for the client's link goroutine when the link went down: neither was sent (both also wrap `telecontrol.ErrNotSent`); outstanding requests fail with it (wrapping the link error) when the link is lost, and so does a request whose frame went out but whose link exchange failed (`link.ErrTimeout`): the station may have taken it, and it is held as a request that ended without its answer |
 | `iec101.ErrClosed` | an operation on a closed client or server: a request in flight at Close and every request after it, in both modes; `Err` wraps it when a Handler or OnState did not return normally |
 | `iec101.ErrInHandler` | a client request that waits for an answer, called from `Config.Handler` or `Config.OnState` on one of the client's goroutines (and `Send` or `SetDelay` from OnState there, or from the Handler in unbalanced transmission): it is not sent |
 | `iec101.ErrInvalidConfig` | invalid parameters (wraps the `ft12`, `asdu` or `link` error) |
@@ -363,6 +363,17 @@ answer has more ASDUs than `Config.MaxResult` (with the ASDUs so far), and wrap 
 `Config.RequestTimeout`. A request ends at its deadline also while the link
 layer is still repeating its user data; the exchange itself runs to its
 end, so the station may still receive it.
+
+An error that wraps `telecontrol.ErrNotSent` reports a request that was not
+transmitted, or that the station's link layer refused (`link.ErrNack`,
+`link.ErrNotFunctioning`, `link.ErrNotImplemented`, `link.ErrDataFlow`):
+no answer can come and it is not held. A request whose context had ended
+before it was made is not sent either. Any other error of a request that
+was handed to the link may come after the frame reached the station; the
+request is then held until its answer or the abandon timeout. A
+`telecontrol.Requester` with an application's `Send` holds a request
+whose `Send` fails unless the error wraps `telecontrol.ErrNotSent`
+(`telecontrol.NotSent` marks one and keeps its message).
 
 A `link` exchange (`Primary`, `Balanced`) returns its context's error also
 while its frame waits for room in a full send queue, which a peer that

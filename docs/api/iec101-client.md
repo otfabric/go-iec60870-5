@@ -45,6 +45,7 @@ type Client struct {
 
 	// closed while the link is up and OnState was told
 	// OnState(StateUp) returned for the current up period
+	// closed when the current up period ends; nil while not up
 	// the link went down: re-initialize now
 
 	// tail completes the close on the last of the client's goroutines:

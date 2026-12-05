@@ -86,6 +86,24 @@ var ErrBusy = errors.New("telecontrol: identical request pending")
 // requests are waiting. The error that reports it wraps [ErrBusy] as well.
 var ErrPending = errors.New("telecontrol: an ended identical request is still awaiting its answer")
 
+// ErrNotSent marks the error of a [Requester.Send] that did not transmit
+// the request, or whose request the station's link layer refused: no
+// answer to it can come. [NotSent] wraps an error with it.
+var ErrNotSent = errors.New("telecontrol: request not sent")
+
+// NotSent returns err marked with [ErrNotSent]; its message is err's.
+func NotSent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return notSent{err}
+}
+
+type notSent struct{ err error }
+
+func (e notSent) Error() string   { return e.err.Error() }
+func (e notSent) Unwrap() []error { return []error{e.err, ErrNotSent} }
+
 // MaxAbandoned bounds the ended requests a [Requester] keeps registered
 // until their answers arrive: while that many are registered, every new
 // request returns an error wrapping [ErrBusy] and [ErrPending].
@@ -387,10 +405,10 @@ type Requester struct {
 	// Params are the ASDU parameters (for the broadcast address).
 	Params asdu.Params
 	// Send transmits a request. It is called without locks held. A
-	// request whose Send fails is forgotten, unless the error wraps
-	// ctx's error: a transport that returns at the deadline may still
-	// deliver it, so it is kept as a request that ended without its
-	// answer.
+	// request whose Send fails is kept as a request that ended without
+	// its answer, unless the error wraps [ErrNotSent]: a transport that
+	// failed after it wrote the request, or returned at the deadline, may
+	// have delivered it, and the station may still answer.
 	Send func(ctx context.Context, a *asdu.ASDU) error
 	// Timeout bounds every request whose context has no earlier deadline.
 	// Zero means no bound beyond the context.
@@ -561,13 +579,13 @@ func (r *Requester) beginLimited(ctx context.Context, req *asdu.ASDU, also, done
 	r.exchanges = append(r.exchanges, x)
 	r.mu.Unlock()
 	if err := r.Send(ctx, req); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			// The transport may have taken req and still deliver it.
-			r.end(x)
-		} else {
+		if errors.Is(err, ErrNotSent) {
 			r.mu.Lock()
 			r.remove(x)
 			r.mu.Unlock()
+		} else {
+			// The transport may have delivered req: the station may answer.
+			r.end(x)
 		}
 		return nil, err
 	}

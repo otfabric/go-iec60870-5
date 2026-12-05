@@ -1,5 +1,107 @@
 # Release notes
 
+## v0.21.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.20.1
+
+A minor release of the IEC 101 client's requests at the loss of the link.
+A request whose frame went out but whose link exchange failed stays held
+like any other request that ended without its answer, and a request that
+was never transmitted is told apart from one that may have reached the
+station. gorelease against v0.20.1 reports compatible additions only
+(`telecontrol.ErrNotSent`, `telecontrol.NotSent`); behaviours change as
+listed under Breaking. See [docs/upgrading.md](docs/upgrading.md).
+
+### Breaking
+
+- **IEC 101 client: a request whose link exchange failed after its frame
+  went out is held.** When the station did not acknowledge the user data
+  through all of `Link.Retries` (`link.ErrTimeout`), the request returned
+  that error and was forgotten, although the station may have taken it:
+  its confirmation, sent after the link was initialized again, was taken
+  by the next request of the same kind (same type, object address, common
+  address, command state and select/execute bit), as that request's
+  answer, also when the station refused that one. The request now returns
+  an error wrapping `iec101.ErrLinkDown` and the link error, and is held
+  until its answer, the abandon timeout (`Config.AbandonTimeout`) or the
+  close; meanwhile a request of the same kind returns `ErrBusy` and
+  `ErrPending`, and `Config.OnEnded` is told of its outcome. A refusal by
+  the station's link layer (`link.ErrNack`, `link.ErrNotFunctioning`,
+  `link.ErrNotImplemented`) or user data held back by data flow control
+  (`link.ErrDataFlow`) is not held: nothing was taken. Who notices: code
+  that repeats a command at once after a link failure. Migration: repeat
+  after the ended event or the abandon timeout; after an unknown outcome
+  read the state of the process first.
+- **IEC 101 client: a request whose user data waits for the link when the
+  link goes down returns `iec101.ErrLinkDown` at once.** It waited until
+  its deadline (`Config.RequestTimeout`, 10 s by default), returned the
+  context's error and was held, although it was never sent. It now
+  returns when the link goes down, with an error wrapping
+  `iec101.ErrLinkDown` and `telecontrol.ErrNotSent`, and is not held.
+- **IEC 101 client: a request whose context had ended before it was made
+  is not sent.** It could be handed to the link and transmitted, and was
+  held. It now returns an error wrapping its context's error and
+  `telecontrol.ErrNotSent`, is not held, and `Config.OnEnded` is not told
+  of it.
+- **`telecontrol.Requester` holds a request whose `Send` fails unless the
+  error wraps the new `telecontrol.ErrNotSent`.** Before, it held one only
+  when the error wrapped the context's error and forgot every other: a
+  transport that fails after it wrote the request may have delivered it.
+  Who notices: an application that drives a `Requester` with its own
+  `Send`. Migration: wrap the errors of a request that was not
+  transmitted, or that the station's link layer refused, with
+  `telecontrol.NotSent`; the message stays the error's.
+
+  ```go
+  r := telecontrol.Requester{Send: func(ctx context.Context, a *asdu.ASDU) error {
+      if !linkUp() {
+          return telecontrol.NotSent(errLinkDown) // never transmitted
+      }
+      return transmit(ctx, a) // may have reached the station: held on error
+  }}
+  ```
+
+### Added
+
+- `telecontrol.ErrNotSent` and `telecontrol.NotSent`: the mark of a
+  request that was not transmitted, or that the station's link layer
+  refused.
+
+### Tests
+
+- `iec101/e2e`: `TestTransmittedRequestHeldWhenItsLinkExchangeFails`
+  (unbalanced, a raw station that loses its acknowledgements and then
+  sends the late confirmation) and
+  `TestTransmittedRequestHeldWhenItsLinkExchangeFailsBalanced` (this
+  module's server on a line that loses its acknowledgements): at v0.20.1
+  the second command returns nil, taking the first one's confirmation.
+  `TestRequestQueuedAtLinkDownFailsPromptly`: at v0.20.1 the request
+  returns after 10 s and is held. `TestRequestWithEndedContextIsNotSent`,
+  `TestRequestQueuedAtCloseIsNotSent`; `iec101/client`:
+  `TestSentClassifiesTheLinkExchange` (every link error of a taken request).
+- `iec101/e2e`: a request with an ended context is not sent and no
+  longer tells OnEnded. The OnEnded tests make their command again while
+  it was not sent (`ErrNotSent`), and `TestEndedCommandsReported` leaves
+  its step command for `Close` by cancelling it after the station took
+  it.
+
+### Consumers
+
+- otfabric/iec60870ctl v0.17.0 (pins v0.20.0), iec101ctl:
+  `internal/iec101ctl/iec/errors.go` classifies `link.ErrTimeout` before
+  `iec101.ErrLinkDown`, so a request whose link exchange failed keeps its
+  class (link timeout) and stays fatal (`Fatal`). A request queued when
+  the link goes down now maps to `CodeLinkDown` at once and is fatal,
+  where it was a request timeout after 10 s and not fatal: the read over
+  a list of object addresses (`interrogate.go`) and the scan over common
+  addresses (`scan.go`) stop there with the link-down error instead of
+  going on to the next item. Their items are of different kinds (other
+  object or common address), so a held request does not make the next
+  one busy. No change is needed; the bump is a PR of its own.
+
+---
+
 ## v0.20.1
 
 **Date:** 2026-12-05

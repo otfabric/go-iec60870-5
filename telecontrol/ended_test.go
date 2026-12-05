@@ -299,16 +299,29 @@ func TestSendErrors(t *testing.T) {
 	if waiting(r) != 1 {
 		t.Errorf("%d waiting after Send ended at the deadline, want 1", waiting(r))
 	}
+	// A transport that failed after it wrote the request: held.
 	boom := errors.New("boom")
 	r.Send = func(context.Context, *asdu.ASDU) error { return boom }
 	if err := r.Command(context.Background(), 1, asdu.SingleCommand{IOA: 2}, false); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
+	if waiting(r) != 2 {
+		t.Errorf("%d waiting after a Send that may have delivered the request, want 2", waiting(r))
+	}
+	// One that did not send it: forgotten, and its message is the error's.
+	r.Send = func(context.Context, *asdu.ASDU) error { return NotSent(boom) }
+	err := r.Command(context.Background(), 1, asdu.SingleCommand{IOA: 3}, false)
+	if !errors.Is(err, boom) || !errors.Is(err, ErrNotSent) || err.Error() != boom.Error() {
+		t.Fatalf("%v, want boom marked ErrNotSent", err)
+	}
 	r.mu.Lock()
 	n := len(r.exchanges)
 	r.mu.Unlock()
-	if n != 1 || waiting(r) != 1 {
-		t.Errorf("%d exchanges, %d waiting after a failed Send", n, waiting(r))
+	if n != 2 || waiting(r) != 2 {
+		t.Errorf("%d exchanges, %d waiting after a Send that did not send, want 2 and 2", n, waiting(r))
+	}
+	if NotSent(nil) != nil {
+		t.Error("NotSent(nil) is not nil")
 	}
 }
 

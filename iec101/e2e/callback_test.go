@@ -368,20 +368,20 @@ func TestRequestFromHandlerFailsAtOnce(t *testing.T) {
 	}
 }
 
-// endRequest makes a command end without its answer: OnEnded is told of
-// it when its abandon timeout passes. The command is one the station never
-// answers (silentIOA): an answered one could reach the request before it
-// returned, which then ends with that answer, is not held, and OnEnded is
-// not told of it. The command is held when it ends with its deadline; one
-// that failed otherwise (the link went down under load) is not, and is made
-// again once the link is up.
+// endRequest makes a command end without its answer after it was
+// transmitted: OnEnded is told of it when its abandon timeout passes. The
+// station never answers it (silentIOA), so no answer can reach it before
+// it returns. A command that was not transmitted (its context ended while
+// it waited for the link, or the link was down after a link test failed
+// under load) is not held and OnEnded is not told of it: it is made again
+// once the link is up.
 func endRequest(c *client.Client) {
 	for range 10 {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		err := c.Command(ctx, ca, asdu.SingleCommand{IOA: silentIOA})
 		cancel()
-		if errors.Is(err, context.DeadlineExceeded) {
-			return // held
+		if !errors.Is(err, telecontrol.ErrNotSent) {
+			return // transmitted, and held
 		}
 		wctx, wcancel := context.WithTimeout(context.Background(), testTimeout)
 		err = c.WaitUp(wctx)

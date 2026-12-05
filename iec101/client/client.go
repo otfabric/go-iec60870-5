@@ -181,6 +181,7 @@ type Client struct {
 	state  iec101.State
 	upCh   chan struct{} // closed while the link is up and OnState was told
 	upTold bool          // OnState(StateUp) returned for the current up period
+	down   chan struct{} // closed when the current up period ends; nil while not up
 	kick   chan struct{} // the link went down: re-initialize now
 
 	ctx    context.Context
@@ -464,7 +465,7 @@ func (c *Client) usable(what string) error {
 		return err
 	}
 	if c.State() == iec101.StateDown {
-		return iec101.ErrLinkDown
+		return telecontrol.NotSent(iec101.ErrLinkDown)
 	}
 	return nil
 }
@@ -474,6 +475,13 @@ func (c *Client) setState(s iec101.State, err error) {
 	if c.state == s || c.state == iec101.StateClosed {
 		c.mu.Unlock()
 		return
+	}
+	switch {
+	case s == iec101.StateUp:
+		c.down = make(chan struct{})
+	case c.down != nil:
+		close(c.down) // requests waiting to be sent return ErrLinkDown
+		c.down = nil
 	}
 	c.state = s
 	up := c.upCh
@@ -628,39 +636,53 @@ func (c *Client) deliverLoop() {
 }
 
 // send transmits a control-direction ASDU and returns when the link layer
-// confirmed it.
+// confirmed it. An error that wraps [telecontrol.ErrNotSent] reports a
+// request that was not transmitted, or that the station's link layer
+// refused; any other may come after the frame reached the station, whose
+// answer can still come.
 func (c *Client) send(ctx context.Context, a *asdu.ASDU) error {
 	if c.ctx.Err() != nil {
-		return iec101.ErrClosed
+		return telecontrol.NotSent(iec101.ErrClosed)
 	}
 	switch id := callback.Goroutine(); {
 	case id == c.superID.Load():
 		// The supervisor is the goroutine that would send it.
-		return fmt.Errorf("%w: %s", iec101.ErrInHandler, a.Type)
+		return telecontrol.NotSent(fmt.Errorf("%w: %s", iec101.ErrInHandler, a.Type))
 	case c.pri != nil && id == c.handlerID.Load():
 		// Unbalanced: the poller that would send it may be waiting for
 		// room in the Handler's queue, which this Handler empties.
-		return fmt.Errorf("%w: %s", iec101.ErrInHandler, a.Type)
+		return telecontrol.NotSent(fmt.Errorf("%w: %s", iec101.ErrInHandler, a.Type))
 	}
-	if c.State() != iec101.StateUp {
-		return iec101.ErrLinkDown
+	c.mu.Lock()
+	down := c.down
+	c.mu.Unlock()
+	if down == nil {
+		return telecontrol.NotSent(iec101.ErrLinkDown)
 	}
 	if c.cfg.Strict {
 		if err := iec101.Validate(a, c.cfg.ASDU); err != nil {
-			return err
+			return telecontrol.NotSent(err)
 		}
 	}
 	raw, err := a.Encode(c.cfg.ASDU)
 	if err != nil {
-		return err
+		return telecontrol.NotSent(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return telecontrol.NotSent(err) // not handed over: never transmitted
 	}
 	r := sendReq{data: raw, done: make(chan error, 1)}
+	// The poller or the supervisor takes user data only while the link is
+	// up: a request still waiting for it when the link goes down was not
+	// sent, and waits no longer.
 	select {
 	case c.sends <- r:
+	case <-down:
+		return telecontrol.NotSent(iec101.ErrLinkDown)
 	case <-ctx.Done():
-		return ctx.Err()
+		return telecontrol.NotSent(ctx.Err())
 	case <-c.ctx.Done():
-		return iec101.ErrClosed
+		return telecontrol.NotSent(iec101.ErrClosed)
 	}
 	// The poller (unbalanced) or the supervisor (balanced) finishes the
 	// exchange it started (a primary repeats a message until it is
@@ -668,15 +690,34 @@ func (c *Client) send(ctx context.Context, a *asdu.ASDU) error {
 	// the FCB in doubt), but the request ends at its deadline.
 	select {
 	case err := <-r.done:
-		if err != nil && c.ctx.Err() != nil {
-			return iec101.ErrClosed // the link failed because of Close
-		}
-		return err
+		return c.sent(err)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.ctx.Done():
 		return iec101.ErrClosed
 	}
+}
+
+// sent classifies the outcome of the link exchange of user data that the
+// poller or the supervisor took: a refusal by the station's link layer, or
+// user data held back by data flow control, was not taken
+// ([telecontrol.ErrNotSent]); a frame that went out without its
+// confirmation may have been taken, and its request is held.
+func (c *Client) sent(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case c.ctx.Err() != nil:
+		return iec101.ErrClosed // the link failed because of Close
+	case errors.Is(err, link.ErrNack), errors.Is(err, link.ErrNotFunctioning),
+		errors.Is(err, link.ErrNotImplemented), errors.Is(err, link.ErrDataFlow), errors.Is(err, link.ErrNoData):
+		return telecontrol.NotSent(err) // refused, or not sent
+	case errors.Is(err, link.ErrTimeout), errors.Is(err, link.ErrClosed):
+		// The frame went out, its confirmation did not come: the station
+		// may have taken it and still answer.
+		return fmt.Errorf("%w: %w", iec101.ErrLinkDown, err)
+	}
+	return err
 }
 
 // Send transmits a in the control direction without waiting for an

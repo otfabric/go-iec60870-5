@@ -319,9 +319,15 @@ func TestEndedCommandsReported(t *testing.T) {
 				t.Errorf("OnEnded %+v, want the double command with its late confirmation", e)
 			}
 
-			// Close releases what waits.
-			if err := c.Command(expired(), ca, asdu.StepCommand{IOA: 504, Value: asdu.StepHigher}); err == nil {
-				t.Fatal("step command with an ended context succeeded")
+			// Close releases what waits: a step command the station took,
+			// whose caller gave up before its answer.
+			sctx, scancel := context.WithCancel(context.Background())
+			stepDone := make(chan error, 1)
+			go func() { stepDone <- c.Command(sctx, ca, asdu.StepCommand{IOA: 504, Value: asdu.StepHigher}) }()
+			heldRequest(t, st)
+			scancel()
+			if err := <-stepDone; !errors.Is(err, context.Canceled) || errors.Is(err, telecontrol.ErrNotSent) {
+				t.Fatalf("step command: %v, want its context's error, sent", err)
 			}
 			_ = c.Close()
 			if e := endedEvent(t, events); e.Request == nil || e.Request.Type != asdu.C_RC_NA_1 || e.Late != nil ||
