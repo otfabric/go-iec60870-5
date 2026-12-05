@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/otfabric/go-iec60870-5/iec103"
+	"github.com/otfabric/go-iec60870-5/internal/callback"
 )
 
 // Request is what [Config.Authorizer] decides: one control-direction ASDU
@@ -226,8 +227,8 @@ func (s *Server) authorize(f func(context.Context, Request) error, seq uint64, m
 
 // refuse answers a refused request as [Request] describes.
 func (s *Server) refuse(a *iec103.ASDU, err error) {
-	var r *Refusal
-	if errors.As(err, &r) && r.Silent {
+	// The error is the Authorizer's: its methods are application code.
+	if r, ok := callback.As[*Refusal](s.log, "Authorizer error", err); ok && r.Silent {
 		return
 	}
 	switch a.Body.(type) {

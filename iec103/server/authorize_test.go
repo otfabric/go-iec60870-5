@@ -390,3 +390,46 @@ func TestOutcomeAndRefusalNames(t *testing.T) {
 		t.Error("refusal texts")
 	}
 }
+
+// panicUnwrap is an Authorizer's error whose Unwrap panics.
+type panicUnwrap struct{}
+
+func (panicUnwrap) Error() string { return "refused" }
+func (panicUnwrap) Unwrap() error { panic("unwrap broke") }
+
+// cycleErr is an Authorizer's error that unwraps to itself.
+type cycleErr struct{}
+
+func (e *cycleErr) Error() string { return "refused" }
+func (e *cycleErr) Unwrap() error { return e }
+
+// An Authorizer's error is application code too: one whose Unwrap panics
+// or unwraps to itself refuses its request with the default answer, and
+// the station goes on.
+func TestAuthorizerErrorThatDoesNotUnwrap(t *testing.T) {
+	var n atomic.Int32
+	s := newServer(t, Config{
+		Handler: HandlerFunc(func(s *Server, a *iec103.ASDU) { _ = s.AckCommand(a, true) }),
+		Authorizer: func(context.Context, Request) error {
+			switch n.Add(1) {
+			case 1:
+				return panicUnwrap{}
+			case 2:
+				return &cycleErr{}
+			}
+			return nil
+		},
+	})
+	drainStart(t, s)
+	for range 3 {
+		feed(t, s, enc(t, gcmd), false)
+	}
+	var got []*iec103.ASDU
+	eventually(t, "three answers", func() bool { got = append(got, class1All(t, s)...); return len(got) == 3 })
+	want := []iec103.Cause{iec103.CauseCommandNack, iec103.CauseCommandNack, iec103.CauseCommandAck}
+	for i, a := range got {
+		if a.Cause != want[i] {
+			t.Errorf("answer %d: %s, want cause %s", i, a, want[i])
+		}
+	}
+}

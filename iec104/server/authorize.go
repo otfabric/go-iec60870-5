@@ -9,6 +9,7 @@ import (
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
+	"github.com/otfabric/go-iec60870-5/internal/callback"
 )
 
 // Request is what an authorizer ([WithAuthorizer]) decides: one ASDU a
@@ -417,8 +418,8 @@ func (s *Session) authorize(f func(context.Context, Request) error, seq uint64, 
 
 // refuse answers a refused request as err selects (see [Refusal]).
 func (s *Session) refuse(a *asdu.ASDU, err error) {
-	var r *Refusal
-	if errors.As(err, &r) {
+	// The error is the Authorizer's: its methods are application code.
+	if r, ok := callback.As[*Refusal](s.log, "Authorizer error", err); ok {
 		if r.Silent {
 			return
 		}

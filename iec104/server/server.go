@@ -338,6 +338,12 @@ var errAddressLimit = errors.New("address admission limit reached")
 // report, until there are no more.
 func (s *Server) reportRefused() {
 	h := s.tail.Holding() // taken by admit; let go of around the observer
+	normal := false
+	defer func() {
+		if !normal {
+			s.refusalReporterExited()
+		}
+	}()
 	defer h.Release()
 	defer s.enter()()
 	for {
@@ -347,6 +353,7 @@ func (s *Server) reportRefused() {
 		if pending == 0 && address == 0 && sessions == 0 {
 			s.reporting = false
 			s.mu.Unlock()
+			normal = true
 			return
 		}
 		admitting, open := len(s.admitting), len(s.sessions)
@@ -375,6 +382,21 @@ func (s *Server) reportRefused() {
 			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectSessionLimit, Err: err}) })
 		}
 	}
+}
+
+// refusalReporterExited runs when the Observer or the Logger ended the
+// goroutine of reportRefused (runtime.Goexit): the refusals counted since
+// are reported on a new goroutine, and later ones start one as before.
+func (s *Server) refusalReporterExited() {
+	s.log.Error("callback ended its goroutine", "callback", "Observer.Connection")
+	s.mu.Lock()
+	s.reporting = false
+	more := s.refusedPending > 0 || s.refusedAddress > 0 || s.refusedSessions > 0
+	if more && s.tail.Hold() {
+		s.reporting = true
+		go s.reportRefused()
+	}
+	s.mu.Unlock()
 }
 
 // admitted releases the admission count of conn: its session exists, or

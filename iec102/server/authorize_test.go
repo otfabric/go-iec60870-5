@@ -396,3 +396,49 @@ func TestAuthorizerWithoutOctets(t *testing.T) {
 		t.Fatalf("decided on %v", got)
 	}
 }
+
+// panicUnwrap is an Authorizer's error whose Unwrap panics.
+type panicUnwrap struct{}
+
+func (panicUnwrap) Error() string { return "refused" }
+func (panicUnwrap) Unwrap() error { panic("unwrap broke") }
+
+// cycleErr is an Authorizer's error that unwraps to itself.
+type cycleErr struct{}
+
+func (e *cycleErr) Error() string { return "refused" }
+func (e *cycleErr) Unwrap() error { return e }
+
+// An Authorizer's error is application code too: one whose Unwrap panics
+// or unwraps to itself refuses its request with the default answer, and
+// the station goes on.
+func TestAuthorizerErrorThatDoesNotUnwrap(t *testing.T) {
+	var n atomic.Int32
+	s := bare(t, Config{
+		ProductSpec: iec102.ProductSpec{Manufacturer: 7},
+		Authorizer: func(context.Context, Request) error {
+			switch n.Add(1) {
+			case 1:
+				return panicUnwrap{}
+			case 2:
+				return &cycleErr{}
+			}
+			return nil
+		},
+	})
+	for range 3 {
+		feed(t, s, encode(t, readReq(iec102.CauseActivation, iec102.C_RD_NA_2)))
+	}
+	var got []*iec102.ASDU
+	eventually(t, "three answers", func() bool { got = append(got, poll(t, s)...); return len(got) == 3 })
+	want := []iec102.Cause{
+		iec102.CauseActivationCon | iec102.CauseNegative,
+		iec102.CauseActivationCon | iec102.CauseNegative,
+		iec102.CauseRequest, // allowed: the product specification
+	}
+	for i, a := range got {
+		if a.Cause != want[i] {
+			t.Errorf("answer %d: cause %s, want %s", i, a.Cause, want[i])
+		}
+	}
+}

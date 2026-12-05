@@ -31,6 +31,25 @@ return.
   `TestDialerThatEndsTheReconnectLoop`,
   `TestGroupDialerThatEndsItsGoroutine`; each Goexit case fails at
   v0.21.0.
+- **IEC 104 server: an `Observer.Connection` (or the Logger) that ends its
+  goroutine while it reports connections refused at the admission bound
+  no longer ends those reports.** The refusals counted meanwhile are
+  reported on a new goroutine, and later ones start one as before. Before,
+  every later `RejectAdmissionLimit`, `RejectAddressLimit` and
+  `RejectSessionLimit` was counted but never reported again for the
+  server's life. Test:
+  `iec104/e2e.TestRejectionsReportedAfterAnObserverEndsItsGoroutine`; it
+  fails at v0.21.0.
+- **Servers: the Authorizer's error is read inside the containment of
+  application code.** Whether it selects a `Refusal` is found with at most
+  64 errors of its tree looked at, and a panic in its `Unwrap` or `As` is
+  logged; either way the request is refused with the default answer
+  (it was refused already). Before, a panic in its `Unwrap` or `As` was
+  not contained, and an `Unwrap` cycle held the station's goroutine for
+  good.
+  Tests: `TestAuthorizerErrorThatDoesNotUnwrap` in `iec101/server`,
+  `iec102/server`, `iec103/server` and `iec104/server`;
+  `internal/callback.TestAs`.
 
 ---
 

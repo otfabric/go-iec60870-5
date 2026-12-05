@@ -621,3 +621,45 @@ func TestTLSCallbackGoexitRejectsConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// panicUnwrap is an Authorizer's error whose Unwrap panics.
+type panicUnwrap struct{}
+
+func (panicUnwrap) Error() string { return "refused" }
+func (panicUnwrap) Unwrap() error { panic("unwrap broke") }
+
+// cycleErr is an Authorizer's error that unwraps to itself.
+type cycleErr struct{}
+
+func (e *cycleErr) Error() string { return "refused" }
+func (e *cycleErr) Unwrap() error { return e }
+
+// An Authorizer's error is application code too: one whose Unwrap panics
+// or unwraps to itself refuses its request with the default answer, and
+// the session goes on.
+func TestAuthorizerErrorThatDoesNotUnwrap(t *testing.T) {
+	var calls, n atomic.Int32
+	_, addr := serve(t, everyType(&calls), server.WithLogger(iec60870.NopLogger()),
+		server.WithAuthorizer(func(context.Context, server.Request) error {
+			switch n.Add(1) {
+			case 1:
+				return panicUnwrap{}
+			case 2:
+				return &cycleErr{}
+			}
+			return nil
+		}))
+	c := connect(t, addr)
+	ctx := context.Background()
+	for _, what := range []string{"Unwrap panics", "Unwrap cycle"} {
+		if got := cause(t, c.Command(ctx, 1, asdu.SingleCommand{IOA: 1})); got != asdu.CauseActivationCon {
+			t.Errorf("%s: cause %s", what, got)
+		}
+	}
+	if err := c.Command(ctx, 1, asdu.SingleCommand{IOA: 1}); err != nil {
+		t.Fatalf("allowed: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("handled %d, want 1", calls.Load())
+	}
+}
