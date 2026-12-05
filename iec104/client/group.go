@@ -58,10 +58,12 @@ type Group struct {
 
 	active atomic.Pointer[Client]
 
-	// mu serializes reconcile and Switchover. It is held across STARTDT and
-	// STOPDT, which wait for the station, and never across a callback of
-	// the application: those may call the group.
-	mu sync.Mutex
+	// turn serializes reconcile and Switchover (see lock). It is held across
+	// STARTDT and STOPDT, which wait for the station, and never across a
+	// callback of the application: those may call the group. A Switchover
+	// waits for it only until its context ends, the supervisor until the
+	// close; the close itself does not wait for it.
+	turn chan struct{}
 
 	// stateMu guards started and closed and is never held across a call
 	// that blocks, so that Close can be called from anywhere.
@@ -98,7 +100,7 @@ type Group struct {
 }
 
 // switched reports a change of the active connection to the switch handler.
-// The caller holds g.mu; the call itself happens later, see tellSwitches.
+// The caller holds the turn; the call itself happens later, see tellSwitches.
 func (g *Group) switched(next *Client) {
 	if g.onSwitch == nil {
 		return
@@ -110,7 +112,7 @@ func (g *Group) switched(next *Client) {
 
 // settle delivers what Switchover left for the application: the state
 // changes of the connections and the change of the active one. The caller
-// does not hold g.mu.
+// does not hold the turn.
 //
 // The switch handler has been told when settle returns, also when another
 // goroutine was telling it, unless ctx ended first: the call then stays
@@ -273,6 +275,7 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		kick:    make(chan struct{}, 1),
 		pending: make(chan struct{}, 1),
 		closeCh: make(chan struct{}),
+		turn:    make(chan struct{}, 1),
 	}
 	g.tail = lifecycle.NewTail(g.finish)
 	g.closer = lifecycle.Closer{Tail: g.tail, Stop: g.stop, Inside: g.inCallback, FinishInline: true}
@@ -404,11 +407,9 @@ func (g *Group) stop() error {
 // finish completes the close: every connection is closed, and the switch
 // handler is not called again.
 func (g *Group) finish() {
-	// Under mu: a Switchover that was under way has finished, and another
-	// one finds the group closed.
-	g.mu.Lock()
+	// Not under the turn: a Switchover or reconcile that holds it clears
+	// active again when it finds the group closed (see lock).
 	g.active.Store(nil)
-	g.mu.Unlock()
 	g.switchMu.Lock()
 	g.switches = nil
 	g.switchMu.Unlock()
@@ -506,6 +507,32 @@ func (g *Group) dial(i int) {
 	}()
 }
 
+// lock takes the turn of reconcile and Switchover, or returns ctx's error
+// when ctx ends first.
+func (g *Group) lock(ctx context.Context) error {
+	select {
+	case g.turn <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case g.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// unlock gives the turn back. A group closed meanwhile has no active
+// connection: finish cleared it without the turn, and what the holder set
+// since is cleared here.
+func (g *Group) unlock() {
+	if g.isClosed() {
+		g.active.Store(nil)
+	}
+	<-g.turn
+}
+
 // reconcile brings the group towards its invariant: every connection
 // established, exactly one of them started.
 //
@@ -514,8 +541,10 @@ func (g *Group) dial(i int) {
 // slow on the active connection must not delay the switch to another when
 // that connection is lost.
 func (g *Group) reconcile() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	if g.lock(g.ctx) != nil {
+		return // closed
+	}
+	defer g.unlock()
 	if g.isClosed() {
 		return
 	}
@@ -541,7 +570,7 @@ func (g *Group) reconcile() {
 // stopStrays stops data transfer on every connection other than active that
 // has it started: exactly one connection of a group is started. A STARTDT
 // the group gave up on may still be confirmed later; this is where that is
-// put right. The caller holds g.mu.
+// put right. The caller holds the turn.
 func (g *Group) stopStrays(active *Client) {
 	for _, c := range g.clients {
 		if _, started := c.transfer(); c == active || !started {
@@ -558,7 +587,7 @@ func (g *Group) stopStrays(active *Client) {
 
 // start makes a connection other than skip the active one: one that has
 // data transfer started already, or else the first established one, on
-// which it starts data transfer. The caller holds g.mu.
+// which it starts data transfer. The caller holds the turn.
 func (g *Group) start(skip *Client) *Client {
 	for _, c := range g.clients {
 		if _, started := c.transfer(); c != skip && started {
@@ -602,8 +631,13 @@ func (g *Group) start(skip *Client) *Client {
 // are then told after that handler has returned.
 func (g *Group) Switchover(ctx context.Context) error {
 	defer g.settle(ctx)
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	if g.isClosed() {
+		return iec104.ErrClosed
+	}
+	if err := g.lock(ctx); err != nil {
+		return fmt.Errorf("another switchover or a failover is under way: %w", err)
+	}
+	defer g.unlock()
 	if g.isClosed() {
 		return iec104.ErrClosed
 	}

@@ -19,6 +19,16 @@ code blocks.
   without end. Tests:
   `iec104/e2e.TestCloseFromTheDialer` (Connect, reconnect, group) and
   `TestCloseFromTheServeLogger`. Each fails at v0.22.0.
+- **IEC 104 group: a `Switchover` waits for another switchover, or for
+  a failover under way, only until its context ends.** It then returns an
+  error wrapping the context's error. Before, the group held a lock across
+  the STOPDT and STARTDT of a switchover, and that wait was bounded only by
+  the first caller's context. While the active connection's link engine
+  ran application code (Metrics, the Logger), every later `Switchover` and
+  the failover waited without a bound. So did the end of `Close`. The
+  close no longer waits for the switchover. Test:
+  `iec104/e2e.TestSwitchoverWaitsForAnotherOnlyUntilItsContextEnds`. It
+  fails at v0.22.0.
 
 ---
 
