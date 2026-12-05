@@ -133,6 +133,10 @@ func TestCloseFromTheServeLogger(t *testing.T) {
 		if err := srv.Serve(ln); err != server.ErrServerClosed {
 			t.Errorf("Serve = %v, want ErrServerClosed", err)
 		}
+		// The Logger runs on a lane: wait for the call that closed.
+		if err := srv.FlushObservations(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 		closesAtOnce(t, "the Logger on Serve's goroutine", took, cerr)
 		if err := srv.Close(); err != nil {
 			t.Errorf("Close after Serve returned: %v", err)
