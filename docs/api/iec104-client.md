@@ -97,6 +97,10 @@ type Client struct {
 
 	// handlers are the goroutines that call the Handler (handlerQueue).
 
+	// connecting are the goroutines in a connect (Connect, the reconnect
+	// loop), which hold workers while they call the Dialer and the
+	// tls.Config callbacks: a Close from one of those cannot wait for it.
+
 	// boundHolds maps the goroutines of goBound (the start handlers, the
 	// certificate watches) to their hold on workers, which a Close called
 	// on one of them lets go of while it waits.
