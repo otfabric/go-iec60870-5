@@ -391,8 +391,17 @@ func TestReentrantGroupOneStarted(t *testing.T) {
 	b := orderingServe(t, server.HandlerFunc(confirming))
 	g := newGroup(t, []string{a, b})
 	ctx := context.Background()
+	// A standby is a connection established with data transfer stopped:
+	// one still connecting is neither disconnected nor a standby, and
+	// Switchover refuses it.
 	testutil.Eventually(t, "a standby", func() bool {
-		return startedIn(g) == 1 && g.Clients()[0].State() != iec104.StateDisconnected && g.Clients()[1].State() != iec104.StateDisconnected
+		stopped := 0
+		for _, c := range g.Clients() {
+			if c.State() == iec104.StateStopped {
+				stopped++
+			}
+		}
+		return startedIn(g) == 1 && stopped == 1
 	})
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
