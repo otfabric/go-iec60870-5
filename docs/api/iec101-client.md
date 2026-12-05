@@ -62,6 +62,8 @@ type Client struct {
 
 Client is a controlling station.
 
+The errors of a request (Send and the request methods): one that wraps [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) reports a request that was not transmitted, which can be made again. Every other error may come after the station took the request's frame: a refusal by the station's link layer ([link.ErrNack](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/link#ErrNack), [link.ErrNotFunctioning](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/link#ErrNotFunctioning), [link.ErrNotImplemented](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/link#ErrNotImplemented)) may answer an earlier message, and a confirmation that did not come may still come. Do not repeat such a request: it is held until its answer, Config.AbandonTimeout or Close (a request of the same kind meanwhile returns [telecontrol.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrBusy) and [telecontrol.ErrPending](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrPending)), and its outcome comes through the Handler and Config.OnEnded.
+
 #### func New
 
 ```go
@@ -94,6 +96,8 @@ func (c *Client) ClockSync(ctx context.Context, ca asdu.CommonAddr, t time.Time)
 
 ClockSync synchronizes the station's clock (C\_CS\_NA\_1).
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) Close
 
 ```go
@@ -114,6 +118,8 @@ func (c *Client) Command(ctx context.Context, ca asdu.CommonAddr, obj asdu.Infor
 
 Command sends a process command and waits for its activation confirmation. For select-before-operate call it twice, first with the object's Select set. A refusal is a [\*telecontrol.NegativeError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#NegativeError).
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) CounterInterrogate
 
 ```go
@@ -122,6 +128,8 @@ func (c *Client) CounterInterrogate(ctx context.Context, ca asdu.CommonAddr, req
 
 CounterInterrogate runs a counter interrogation (C\_CI\_NA\_1), bounded by Config.MaxResult as Interrogate is.
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) Deactivate
 
 ```go
@@ -129,6 +137,8 @@ func (c *Client) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.In
 ```
 
 Deactivate cancels a selected command (cause deactivation).
+
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
 
 #### func (Client) Done
 
@@ -156,6 +166,8 @@ Interrogate runs an interrogation (C\_IC\_NA\_1) with qualifier qoi ([asdu.QOISt
 
 More ASDUs than Config.MaxResult end it with an error wrapping [telecontrol.ErrResultLimit](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrResultLimit). Called from the Handler or OnState it returns [iec101.ErrInHandler](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec101#ErrInHandler).
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) MeasureDelay
 
 ```go
@@ -163,6 +175,8 @@ func (c *Client) MeasureDelay(ctx context.Context, ca asdu.CommonAddr) (time.Dur
 ```
 
 MeasureDelay measures the transmission delay with the delay acquisition procedure (C\_CD\_NA\_1, cause activation). See [telecontrol.Requester.MeasureDelay](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#Requester.MeasureDelay).
+
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
 
 #### func (Client) NoReplyDropped
 
@@ -180,6 +194,8 @@ func (c *Client) Parameter(ctx context.Context, ca asdu.CommonAddr, obj asdu.Inf
 
 Parameter loads a parameter of measured value (P\_ME\_NA\_1, P\_ME\_NB\_1, P\_ME\_NC\_1: a threshold, smoothing factor or limit of a measured value) or activates parameters (P\_AC\_NA\_1), and waits for the activation confirmation. A refusal is a [\*telecontrol.NegativeError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#NegativeError).
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) Read
 
 ```go
@@ -187,6 +203,8 @@ func (c *Client) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) (*a
 ```
 
 Read reads one information object (C\_RD\_NA\_1).
+
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
 
 #### func (Client) ResetProcess
 
@@ -196,6 +214,8 @@ func (c *Client) ResetProcess(ctx context.Context, ca asdu.CommonAddr, qualifier
 
 ResetProcess sends a reset process command (C\_RP\_NA\_1).
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) Send
 
 ```go
@@ -204,6 +224,8 @@ func (c *Client) Send(ctx context.Context, a *asdu.ASDU) error
 
 Send transmits a in the control direction without waiting for an application answer. It returns when the link layer confirmed it, or at the deadline of ctx: the client's own goroutine (the poller in unbalanced transmission, the supervisor in balanced) then still finishes the exchange, repeating the frame until it is answered or Link.Retries ran out. Answers reach the Handler.
 
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
+
 #### func (Client) SetDelay
 
 ```go
@@ -211,6 +233,8 @@ func (c *Client) SetDelay(ctx context.Context, ca asdu.CommonAddr, d time.Durati
 ```
 
 SetDelay sends the transmission delay to the station (C\_CD\_NA\_1, cause spontaneous), which corrects following clock synchronizations by it. See [telecontrol.Requester.SetDelay](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#Requester.SetDelay).
+
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
 
 #### func (Client) Shutdown
 
@@ -251,6 +275,8 @@ func (c *Client) TestCommand(ctx context.Context, ca asdu.CommonAddr) error
 ```
 
 TestCommand sends C\_TS\_NA\_1 with the fixed test bit pattern.
+
+An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/telecontrol#ErrNotSent) may come after the station took the request: do not repeat it (see [Client](#type-client)).
 
 #### func (Client) WaitUp
 

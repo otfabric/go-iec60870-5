@@ -167,6 +167,17 @@ type Config struct {
 }
 
 // Client is a controlling station.
+//
+// The errors of a request (Send and the request methods): one that wraps
+// [telecontrol.ErrNotSent] reports a request that was not transmitted,
+// which can be made again. Every other error may come after the station
+// took the request's frame: a refusal by the station's link layer
+// ([link.ErrNack], [link.ErrNotFunctioning], [link.ErrNotImplemented])
+// may answer an earlier message, and a confirmation that did not come may
+// still come. Do not repeat such a request: it is held until its answer,
+// Config.AbandonTimeout or Close (a request of the same kind meanwhile
+// returns [telecontrol.ErrBusy] and [telecontrol.ErrPending]), and its
+// outcome comes through the Handler and Config.OnEnded.
 type Client struct {
 	// running counts the callbacks in progress, for Shutdown.
 	running callback.Running
@@ -758,6 +769,9 @@ func (c *Client) sent(err error) error {
 // unbalanced transmission, the supervisor in balanced) then still
 // finishes the exchange, repeating the frame until it is answered or
 // Link.Retries ran out. Answers reach the Handler.
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) Send(ctx context.Context, a *asdu.ASDU) error { return c.send(ctx, a) }
 
 func (c *Client) linkFailed(err error) {
@@ -942,6 +956,9 @@ func (u balancedUser) Busy() bool { return len(u.c.handled) > cap(u.c.handled)/2
 // More ASDUs than Config.MaxResult end it with an error wrapping
 // [telecontrol.ErrResultLimit]. Called from the Handler or OnState it
 // returns [iec101.ErrInHandler].
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) Interrogate(ctx context.Context, ca asdu.CommonAddr, qoi asdu.QOI) ([]*asdu.ASDU, error) {
 	if err := c.usable("interrogation"); err != nil {
 		return nil, err
@@ -951,6 +968,9 @@ func (c *Client) Interrogate(ctx context.Context, ca asdu.CommonAddr, qoi asdu.Q
 
 // CounterInterrogate runs a counter interrogation (C_CI_NA_1), bounded by
 // Config.MaxResult as Interrogate is.
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) CounterInterrogate(ctx context.Context, ca asdu.CommonAddr, request, freeze uint8) ([]*asdu.ASDU, error) {
 	if err := c.usable("counter interrogation"); err != nil {
 		return nil, err
@@ -959,6 +979,9 @@ func (c *Client) CounterInterrogate(ctx context.Context, ca asdu.CommonAddr, req
 }
 
 // Read reads one information object (C_RD_NA_1).
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) (*asdu.ASDU, error) {
 	if err := c.usable("read"); err != nil {
 		return nil, err
@@ -970,6 +993,9 @@ func (c *Client) Read(ctx context.Context, ca asdu.CommonAddr, ioa asdu.IOA) (*a
 // P_ME_NC_1: a threshold, smoothing factor or limit of a measured value)
 // or activates parameters (P_AC_NA_1), and waits for the activation
 // confirmation. A refusal is a [*telecontrol.NegativeError].
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) Parameter(ctx context.Context, ca asdu.CommonAddr, obj asdu.InformationObject) error {
 	if err := c.usable("parameter"); err != nil {
 		return err
@@ -980,6 +1006,9 @@ func (c *Client) Parameter(ctx context.Context, ca asdu.CommonAddr, obj asdu.Inf
 // Command sends a process command and waits for its activation
 // confirmation. For select-before-operate call it twice, first with the
 // object's Select set. A refusal is a [*telecontrol.NegativeError].
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) Command(ctx context.Context, ca asdu.CommonAddr, obj asdu.InformationObject) error {
 	if err := c.usable("command"); err != nil {
 		return err
@@ -988,6 +1017,9 @@ func (c *Client) Command(ctx context.Context, ca asdu.CommonAddr, obj asdu.Infor
 }
 
 // Deactivate cancels a selected command (cause deactivation).
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.InformationObject) error {
 	if err := c.usable("deactivation"); err != nil {
 		return err
@@ -996,6 +1028,9 @@ func (c *Client) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.In
 }
 
 // ClockSync synchronizes the station's clock (C_CS_NA_1).
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) ClockSync(ctx context.Context, ca asdu.CommonAddr, t time.Time) error {
 	if err := c.usable("clock synchronization"); err != nil {
 		return err
@@ -1004,6 +1039,9 @@ func (c *Client) ClockSync(ctx context.Context, ca asdu.CommonAddr, t time.Time)
 }
 
 // TestCommand sends C_TS_NA_1 with the fixed test bit pattern.
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) TestCommand(ctx context.Context, ca asdu.CommonAddr) error {
 	if err := c.usable("test command"); err != nil {
 		return err
@@ -1012,6 +1050,9 @@ func (c *Client) TestCommand(ctx context.Context, ca asdu.CommonAddr) error {
 }
 
 // ResetProcess sends a reset process command (C_RP_NA_1).
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) ResetProcess(ctx context.Context, ca asdu.CommonAddr, qualifier uint8) error {
 	if err := c.usable("reset process"); err != nil {
 		return err
@@ -1022,6 +1063,9 @@ func (c *Client) ResetProcess(ctx context.Context, ca asdu.CommonAddr, qualifier
 // SetDelay sends the transmission delay to the station (C_CD_NA_1,
 // cause spontaneous), which corrects following clock synchronizations by
 // it. See [telecontrol.Requester.SetDelay].
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) SetDelay(ctx context.Context, ca asdu.CommonAddr, d time.Duration) error {
 	return c.req.SetDelay(ctx, ca, d)
 }
@@ -1029,6 +1073,9 @@ func (c *Client) SetDelay(ctx context.Context, ca asdu.CommonAddr, d time.Durati
 // MeasureDelay measures the transmission delay with the delay acquisition
 // procedure (C_CD_NA_1, cause activation). See
 // [telecontrol.Requester.MeasureDelay].
+//
+// An error that does not wrap [telecontrol.ErrNotSent] may come after the
+// station took the request: do not repeat it (see [Client]).
 func (c *Client) MeasureDelay(ctx context.Context, ca asdu.CommonAddr) (time.Duration, error) {
 	if err := c.usable("delay acquisition"); err != nil {
 		return 0, err

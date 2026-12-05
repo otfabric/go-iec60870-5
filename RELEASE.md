@@ -27,9 +27,13 @@ behaviour changes as listed under Breaking.
   `telecontrol.ErrBusy` and `telecontrol.ErrPending` until the first one's
   answer or the abandon timeout. A request held back by data flow control
   before its frame went out (`link.ErrDataFlow`) still wraps
-  `telecontrol.ErrNotSent`. Migration: repeat a refused command after
-  `Config.OnEnded` reports it, as for a request that ended at its
-  deadline (see [docs/upgrading.md](docs/upgrading.md)). Test:
+  `telecontrol.ErrNotSent`. Migration: do not repeat a request whose
+  error does not wrap `telecontrol.ErrNotSent`; its outcome comes through
+  the Handler and `Config.OnEnded`, as for a request that ended at its
+  deadline (see [docs/upgrading.md](docs/upgrading.md)). The
+  documentation of `link.ErrNack`, `link.ErrNotFunctioning`,
+  `link.ErrNotImplemented` and of the client's request methods says so.
+  Test:
   `iec101/e2e.TestLinkRefusalAfterTheWriteHoldsTheRequest` (both modes);
   it fails on v0.21.0.
 

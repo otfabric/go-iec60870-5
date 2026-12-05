@@ -9,8 +9,10 @@ The IEC 101 client.
 
 - **A request whose frame a link response refused is held**
   (`link.ErrNack`, `link.ErrNotFunctioning` or `link.ErrNotImplemented`
-  without `telecontrol.ErrNotSent`). Repeat it after `Config.OnEnded`
-  reports it or after the abandon timeout:
+  without `telecontrol.ErrNotSent`). Do not repeat it on that error: its
+  outcome comes through the Handler and `Config.OnEnded`. When that
+  outcome leaves it unknown (the abandon timeout), read the state of the
+  process before making it again:
 
   ```go
   err := c.Command(ctx, ca, cmd)
@@ -19,7 +21,7 @@ The IEC 101 client.
       // Not transmitted: repeat it when the link is up again.
   case errors.Is(err, link.ErrNack):
       // Refused after its frame went out: it may still be confirmed.
-      // Wait for Config.OnEnded before repeating it.
+      // Do not repeat it; its outcome comes through Config.OnEnded.
   }
   ```
 

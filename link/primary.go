@@ -191,9 +191,10 @@ func (pr *Primary) Init(ctx context.Context, addr uint16) (Status, error) {
 }
 
 // SendConfirm sends user data with confirmation (function 3). It returns
-// [ErrNack] when the secondary did not accept it, and [ErrNoData] for
-// empty data, which has no variable-length frame (IEC 60870-5-101:2003
-// 6.1).
+// [ErrNack] when the secondary answered NACK, which may answer an earlier
+// message while the secondary took this one (see [ErrNack]), and
+// [ErrNoData] for empty data, which has no variable-length frame (IEC
+// 60870-5-101:2003 6.1).
 func (pr *Primary) SendConfirm(ctx context.Context, addr uint16, data []byte) (Status, error) {
 	if len(data) == 0 {
 		return Status{}, ErrNoData

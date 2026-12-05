@@ -77,14 +77,29 @@ var (
 	// ErrTimeout reports that the secondary did not answer within
 	// Config.Timeout after Config.Retries repetitions.
 	ErrTimeout = errors.New("link: no response")
-	// ErrNack reports a secondary that answered NACK (function code 1):
-	// the message was not accepted, the link is busy.
+	// ErrNack reports a secondary that answered NACK (function code 1),
+	// "message not accepted".
+	// FT1.2 responses carry no frame count bit or sequence number, so one
+	// received after a message was written may answer an earlier message,
+	// and the message written may have been taken. Do not repeat it on
+	// this error: its outcome, if any, still comes (from the IEC 101
+	// client, through the Handler and Config.OnEnded).
 	ErrNack = errors.New("link: message not accepted (NACK)")
 	// ErrNotFunctioning reports function code 14: link service not
 	// functioning.
+	// FT1.2 responses carry no frame count bit or sequence number, so one
+	// received after a message was written may answer an earlier message,
+	// and the message written may have been taken. Do not repeat it on
+	// this error: its outcome, if any, still comes (from the IEC 101
+	// client, through the Handler and Config.OnEnded).
 	ErrNotFunctioning = errors.New("link: link service not functioning")
 	// ErrNotImplemented reports function code 15: link service not
 	// implemented.
+	// FT1.2 responses carry no frame count bit or sequence number, so one
+	// received after a message was written may answer an earlier message,
+	// and the message written may have been taken. Do not repeat it on
+	// this error: its outcome, if any, still comes (from the IEC 101
+	// client, through the Handler and Config.OnEnded).
 	ErrNotImplemented = errors.New("link: link service not implemented")
 	// ErrUnexpected reports a response that does not answer the request:
 	// a wrong function code or the address of another station. When only
@@ -585,7 +600,7 @@ ResetUser sends "reset of user process" (function 1).
 func (pr *Primary) SendConfirm(ctx context.Context, addr uint16, data []byte) (Status, error)
 ```
 
-SendConfirm sends user data with confirmation (function 3). It returns ErrNack when the secondary did not accept it, and ErrNoData for empty data, which has no variable-length frame (IEC 60870-5-101:2003 6.1).
+SendConfirm sends user data with confirmation (function 3). It returns ErrNack when the secondary answered NACK, which may answer an earlier message while the secondary took this one (see ErrNack), and ErrNoData for empty data, which has no variable-length frame (IEC 60870-5-101:2003 6.1).
 
 #### func (Primary) SendNoReply
 

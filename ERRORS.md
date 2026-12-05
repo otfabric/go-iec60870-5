@@ -328,10 +328,10 @@ from `link.Config.FrameGap`). It returns the reader's error, or
 | Sentinel | Meaning | Link |
 |---|---|---|
 | `link.ErrTimeout` | no response after `Config.Retries` repetitions | the caller re-initializes it |
-| `link.ErrNack` | the secondary answered NACK (function 1): message not accepted | stays up |
+| `link.ErrNack` | the secondary answered NACK (function 1): message not accepted; received after a write it may answer an earlier message, and the message written may have been taken: do not repeat it | stays up |
 | `link.ErrDataFlow` | DFC is set: the secondary cannot take more user data now, and kept it set while `Init` or a balanced `Send` requested the status of link `Config.Retries` + 1 times | stays up |
-| `link.ErrNotFunctioning` | function 14: link service not functioning | stays up |
-| `link.ErrNotImplemented` | function 15: link service not implemented | stays up |
+| `link.ErrNotFunctioning` | function 14: link service not functioning; after a write, as for `link.ErrNack` | stays up |
+| `link.ErrNotImplemented` | function 15: link service not implemented; after a write, as for `link.ErrNack` | stays up |
 | `link.ErrUnexpected` | a response that does not answer the request (its function code cannot answer the function sent). When only such responses came until the last time-out the error also wraps `link.ErrTimeout`: the message went unanswered | stays up; with `link.ErrTimeout` the caller re-initializes it |
 | `link.ErrNoData` | `SendConfirm`, `SendNoReply` or a balanced `Send` with empty user data: without an ASDU a frame is fixed-length (IEC 60870-5-101:2003 6.1) | stays up |
 | `link.ErrClosed` | the station was closed, or the transport failed (wrapped with the transport error), or a callback (a handler, `OnFrame`, `OnDiscard`) did not return normally: `Err` then wraps it with the callback's name | gone |
@@ -370,7 +370,9 @@ frame went out): no answer can come and it is not held. A request whose
 frame the station's link layer answered with a refusal (`link.ErrNack`,
 `link.ErrNotFunctioning`, `link.ErrNotImplemented`) is held: FT1.2
 responses carry no frame count bit, so the refusal may be a late answer to
-an earlier message while the station took this one. A request whose context had ended
+an earlier message while the station took this one. Do not repeat a
+request whose error does not wrap `telecontrol.ErrNotSent`: its outcome
+comes through the Handler and `Config.OnEnded`. A request whose context had ended
 before it was made is not sent either. Any other error of a request that
 was handed to the link may come after the frame reached the station; the
 request is then held until its answer or the abandon timeout. A
