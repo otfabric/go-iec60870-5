@@ -6,6 +6,7 @@ import (
 	"errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -433,4 +434,49 @@ func TestSaveTimeoutSetting(t *testing.T) {
 			t.Fatalf("SaveTimeout %v: %v", d, err)
 		}
 	}
+}
+
+// TestC10EventHandlerThatEndsItsGoroutine: an OnEvent that ends its
+// goroutine (runtime.Goexit) on the event of a session key change whose
+// save the same call started leaves that save settled: once Save has
+// returned, the keys are not fenced and the next key change is taken.
+func TestC10EventHandlerThatEndsItsGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &gatedStore{}
+		p, _ := storePair(t, g, time.Minute)
+		saves := g.count()
+		var armed atomic.Bool
+		armed.Store(true)
+		p.b.e.cfg.OnEvent = func(e Event) {
+			if armed.Load() && e.Mnemonic == "SKEY_PROC_SUCC" {
+				runtime.Goexit()
+			}
+		}
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			_, _ = renew(t, p)
+		}()
+		<-returned
+		armed.Store(false)
+		synctest.Wait() // the Save, on its own goroutine, has returned
+		if g.count() == saves {
+			t.Fatal("no save ran")
+		}
+		// The answer was lost with the goroutine: the controlling station
+		// times out and the pair recovers.
+		if !p.until(p.ready, time.Hour) {
+			t.Fatal("the pair is not ready again")
+		}
+		changes := p.b.count(StatSuccessfulSessionKeyChanges)
+		out, err := renew(t, p)
+		if err != nil {
+			t.Fatalf("the next session key change: %v (status %+v)", err, p.b.e.Status())
+		}
+		p.send(p.b, out)
+		p.mustReady()
+		if got := p.b.count(StatSuccessfulSessionKeyChanges); got != changes+1 {
+			t.Fatalf("session key changes %d, want %d", got, changes+1)
+		}
+	})
 }

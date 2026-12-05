@@ -278,21 +278,22 @@ func (e *Endpoint) notify() {
 
 // unlock releases the lock, delivers the events collected meanwhile and
 // then saves a State staged meanwhile, waiting for that at most
-// Settings.SaveTimeout (persist.go).
+// Settings.SaveTimeout (persist.go). The save is settled also when
+// OnEvent ends the goroutine.
 func (e *Endpoint) unlock() {
 	job := e.nextSave()
 	e.startFill()
 	ev := e.events
 	e.events = nil
 	e.mu.Unlock()
+	if job != nil {
+		defer e.await(job)
+	}
 	if f := e.cfg.OnEvent; f != nil {
 		for _, x := range ev {
 			// An observation: a panic changes nothing (OBS-R02).
 			_ = callback.Call(e.log, "sec.Config.OnEvent", func() { f(x) })
 		}
-	}
-	if job != nil {
-		e.await(job)
 	}
 }
 
