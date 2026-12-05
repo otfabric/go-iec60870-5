@@ -119,6 +119,11 @@ func (t *Tail) Finish() {
 // is closed. Call it before the station starts.
 func (t *Tail) After(f func()) { t.after = f }
 
+// HasAfter reports whether After set a function: for the tests of a
+// station that what it accounts at its close runs on the tail whose Done
+// its Close and Shutdown wait for.
+func (t *Tail) HasAfter() bool { return t.after != nil }
+
 func (t *Tail) runAfter() {
 	if t.after != nil {
 		t.after()

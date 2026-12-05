@@ -152,10 +152,16 @@ func TestSecurityEntriesPassAFloodOfOrdinaryOnes(t *testing.T) {
 
 		// Every frame each way is an ordinary debug entry.
 		sendN(t, c, drainCmd, lane.Length)
-		testutil.Eventually(t, "ordinary entries dropped", func() bool { return srv.DroppedObservations() > 0 })
+		synctest.Wait() // every frame handled: the bubble's goroutines are all blocked
+		if srv.DroppedObservations() == 0 {
+			t.Fatal("no ordinary entry dropped")
+		}
 
 		sendN(t, c, refusedCmd, 1)
-		testutil.Eventually(t, "the authorizer's refusal written", func() bool { return log.got(securityMessages[0]) == 1 })
+		synctest.Wait()
+		if n := log.got(securityMessages[0]); n != 1 {
+			t.Fatalf("%d authorizer refusals written, want 1", n)
+		}
 
 		refuseTLS.Store(true)
 		refused, err := client.New("station:2404", client.WithDialer(ln), client.WithParams(testutil.Params()), clientTLS)
@@ -164,7 +170,10 @@ func TestSecurityEntriesPassAFloodOfOrdinaryOnes(t *testing.T) {
 		}
 		c11Connect(refused.Connect)
 		_ = refused.Close()
-		testutil.Eventually(t, "the TLS certificate refusal written", func() bool { return log.got(securityMessages[1]) >= 1 })
+		synctest.Wait()
+		if log.got(securityMessages[1]) == 0 {
+			t.Fatal("the TLS certificate refusal was not written")
+		}
 
 		if n := srv.DroppedSecurityLogEntries(); n != 0 {
 			t.Errorf("DroppedSecurityLogEntries = %d, want 0", n)
@@ -200,16 +209,13 @@ func TestSecurityFloodLeavesOrdinaryEntries(t *testing.T) {
 		<-log.secEntered
 		before := log.ordinary.Load()
 		sendN(t, c, drainCmd, 3)
-		testutil.Eventually(t, "ordinary entries written while a security entry is held", func() bool {
-			return log.ordinary.Load() >= before+6 // each command: frame received, frame sent at least
-		})
-		// Every refusal is decided after its frame arrives: wait for the
-		// last, then the count past the bound is exact.
-		const want = refusals - 1 - 256
-		testutil.Eventually(t, "the security entries past the bound dropped", func() bool {
-			return srv.DroppedSecurityLogEntries() >= want
-		})
+		// Every frame handled and every entry that can be written written;
+		// each command logs at least the frame received and the frame sent.
 		synctest.Wait()
+		if got := log.ordinary.Load(); got < before+6 {
+			t.Fatalf("%d ordinary entries written while a security entry is held, want at least 6", got-before)
+		}
+		const want = refusals - 1 - 256
 		if n := srv.DroppedSecurityLogEntries(); n != want {
 			t.Errorf("DroppedSecurityLogEntries = %d, want %d", n, want)
 		}

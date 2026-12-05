@@ -128,9 +128,10 @@ func (fp *flushPair) sendAndWait(t *testing.T, n int) {
 			t.Fatalf("Send during the Flush: %v", err)
 		}
 	}
-	testutil.Eventually(t, "the commands handled and answered", func() bool {
-		return fp.got.Load() == got+int64(n) && fp.echoed.Load() == echoed+int64(n)
-	})
+	synctest.Wait() // every goroutine of the bubble blocked: all handled
+	if fp.got.Load() != got+int64(n) || fp.echoed.Load() != echoed+int64(n) {
+		t.Fatalf("handled %d and answered %d of %d commands", fp.got.Load()-got, fp.echoed.Load()-echoed, n)
+	}
 }
 
 // FlushObservations waits while a Metrics call is held, holding no lock
