@@ -200,7 +200,7 @@ When an earlier request ended before its answer was complete, Request first poll
 func (c *Client) Shutdown(ctx context.Context) error
 ```
 
-Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) only until ctx ends or Config.DrainTimeout passes. It returns what Close returns, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
+Shutdown closes the client as [Client.Close](#func-client-close) does, but waits for the application's callbacks (those of Config, the link's OnFrame and OnDiscard included) and for the transport's Close only until ctx ends or Config.DrainTimeout passes; the transport's Close is not counted. It returns what Close returns, or, when either comes first, an [iec60870.ShutdownError](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ShutdownError) that counts the callbacks still running and wraps ctx's error (also logged at Warn): the close goes on as Close would and completes when those callbacks have returned. Called from a callback it returns at once, as Close does.
 
 #### func (Client) StaleDropped
 
