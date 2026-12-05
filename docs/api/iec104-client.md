@@ -396,9 +396,11 @@ Dialer establishes the transport connection. \*net.Dialer and \*tls.Dialer satis
 type Group struct {
 	// running counts the switch handler in progress, for Shutdown.
 
-	// mu serializes reconcile and Switchover. It is held across STARTDT and
-	// STOPDT, which wait for the station, and never across a callback of
-	// the application: those may call the group.
+	// turn serializes reconcile and Switchover (see lock). It is held across
+	// STARTDT and STOPDT, which wait for the station, and never across a
+	// callback of the application: those may call the group. A Switchover
+	// waits for it only until its context ends, the supervisor until the
+	// close; the close itself does not wait for it.
 
 	// stateMu guards started and closed and is never held across a call
 	// that blocks, so that Close can be called from anywhere.
