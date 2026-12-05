@@ -187,7 +187,7 @@ func New(addr string, opts ...Option) (*Client, error) {
 	c.workers = lifecycle.NewTail(c.finish)
 	c.tail.Hold() // workers', released when the close is told
 	c.closer = lifecycle.Closer{Tail: c.workers, Stop: c.stopParts, Inside: c.inCallback}
-	c.running.Lanes(c.workers, append([]*lane.Lane{&c.obs}, c.log.Lanes()...)...)
+	c.running.Lanes(c.tail, append([]*lane.Lane{&c.obs}, c.log.Lanes()...)...)
 	if o.metrics != nil {
 		c.metrics = clientMetrics{c: c, m: o.metrics}
 	}

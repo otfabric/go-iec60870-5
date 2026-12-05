@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
@@ -202,9 +203,15 @@ func TestSecurityFloodLeavesOrdinaryEntries(t *testing.T) {
 		testutil.Eventually(t, "ordinary entries written while a security entry is held", func() bool {
 			return log.ordinary.Load() >= before+6 // each command: frame received, frame sent at least
 		})
-		testutil.Eventually(t, "security entries dropped", func() bool { return srv.DroppedSecurityLogEntries() > 0 })
-		if n := srv.DroppedSecurityLogEntries(); n != refusals-1-256 {
-			t.Errorf("DroppedSecurityLogEntries = %d, want %d", n, refusals-1-256)
+		// Every refusal is decided after its frame arrives: wait for the
+		// last, then the count past the bound is exact.
+		const want = refusals - 1 - 256
+		testutil.Eventually(t, "the security entries past the bound dropped", func() bool {
+			return srv.DroppedSecurityLogEntries() >= want
+		})
+		synctest.Wait()
+		if n := srv.DroppedSecurityLogEntries(); n != want {
+			t.Errorf("DroppedSecurityLogEntries = %d, want %d", n, want)
 		}
 		if n := srv.DroppedObservations(); n != 0 {
 			t.Errorf("DroppedObservations = %d, want 0", n)
