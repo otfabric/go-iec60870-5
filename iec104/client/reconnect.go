@@ -36,7 +36,7 @@ func (c *Client) reconnectLoop() {
 
 		var err error
 		if !c.isClosed() {
-			if err = c.connect(context.Background()); err == nil {
+			if err = c.connectOrExit(context.Background(), true); err == nil {
 				return
 			}
 		}

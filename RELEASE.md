@@ -1,5 +1,39 @@
 # Release notes
 
+## v0.22.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.21.0
+
+A minor release of how the stations end when application code does not
+return.
+
+### Fixed
+
+- **IEC 104 client and group: a callback that ends its goroutine
+  (`runtime.Goexit`) stops the client or the group, as a panic does.**
+  The client is told "disconnected" with an error wrapping
+  `iec104.ErrClosed` and `iec104.ErrCallbackExited` that names the
+  callback, the entry is logged at Error ("callback ended its goroutine"),
+  and `Close` returns. Before, a switch handler that did so ended the
+  process with `fatal error: sync: unlock of unlocked mutex`; a state or
+  ended handler left the notices undelivered and `Close` waiting without
+  end; a Handler left its queue undrained, so the link stopped
+  acknowledging once 256 ASDUs waited and `Close` did not return; a start
+  handler left the client without a start handler for later connections;
+  a Dialer or `tls.Config` callback at `Connect`, at a reconnect or in a
+  group's dial left the dial marked as running, so the client or the
+  group never dialed again, and a handshake's connection open. Tests:
+  `iec104/client.TestCallbackThatDoesNotReturnNormally`,
+  `TestTLSCallbackThatDoesNotReturnNormally`,
+  `TestSwitchHandlerThatDoesNotReturnNormally` (each now with a Goexit
+  case), `TestHandlerThatEndsItsGoroutineWithMoreQueued`,
+  `TestDialerThatEndsTheReconnectLoop`,
+  `TestGroupDialerThatEndsItsGoroutine`; each Goexit case fails at
+  v0.21.0.
+
+---
+
 ## v0.21.0
 
 **Date:** 2026-12-05

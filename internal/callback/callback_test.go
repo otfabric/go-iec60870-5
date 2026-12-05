@@ -72,3 +72,21 @@ func TestGoroutine(t *testing.T) {
 		t.Fatalf("another goroutine: %d, this one %d", other, me)
 	}
 }
+
+// Exited runs its exit function only when f ends the goroutine.
+func TestExited(t *testing.T) {
+	ran := false
+	if Exited(func() {}, func() { ran = true }); ran {
+		t.Fatalf("returned normally: exit ran %v", ran)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Exited(runtime.Goexit, func() { ran = true })
+		t.Error("the goroutine went on after runtime.Goexit")
+	}()
+	<-done
+	if !ran {
+		t.Fatal("the exit function did not run after runtime.Goexit")
+	}
+}

@@ -54,3 +54,19 @@ func Call(log *logx.Logger, name string, f func()) (err error) {
 	normal = true
 	return nil
 }
+
+// Exited runs f and, when f ends the goroutine instead of returning
+// (runtime.Goexit, which nothing can stop), runs exited before the
+// goroutine ends, so that the caller can put back what it holds and stop
+// the station. f is normally [Call], which turns a panic into an error,
+// so exited runs only for runtime.Goexit.
+func Exited(f func(), exited func()) {
+	normal := false
+	defer func() {
+		if !normal {
+			exited()
+		}
+	}()
+	f()
+	normal = true
+}

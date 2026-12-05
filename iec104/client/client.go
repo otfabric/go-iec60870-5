@@ -248,7 +248,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	defer c.workers.Release()
 	c.setState(ctx, iec104.StateConnecting, nil)
 
-	err := c.connect(ctx)
+	err := c.connectOrExit(ctx, false)
 	if err != nil {
 		c.mu.Lock()
 		c.dialing = false
@@ -262,6 +262,36 @@ func (c *Client) Connect(ctx context.Context) error {
 		}
 		c.setState(ctx, iec104.StateDisconnected, why)
 	}
+	return err
+}
+
+// establishing names the application code a connect runs in each phase,
+// for a callback that ends the goroutine of the connect.
+var establishing = map[Phase]string{
+	PhaseIdle:        "connection callback",
+	PhaseWaiting:     "connection callback",
+	PhaseDialing:     "Dialer",
+	PhaseHandshaking: tlsCallbacks,
+	PhaseStarting:    "connection callback",
+	PhaseEstablished: "connection callback",
+}
+
+// connectOrExit runs connect. When a callback ends the goroutine during it
+// (runtime.Goexit: the Dialer, a TLS callback, the certificate policy),
+// the client is no longer dialing and stops, as after a panic there; for
+// the reconnect loop (reconnecting) the wait for its end ends too.
+func (c *Client) connectOrExit(ctx context.Context, reconnecting bool) (err error) {
+	callback.Exited(func() { err = c.connect(ctx) }, func() {
+		c.mu.Lock()
+		name := establishing[c.phase]
+		c.dialing = false
+		c.phase = PhaseIdle
+		if reconnecting {
+			c.reconnected()
+		}
+		c.mu.Unlock()
+		c.stop(c.exited(name))
+	})
 	return err
 }
 
@@ -442,9 +472,18 @@ func (c *Client) runStart(f func(ctx context.Context, c *Client), call startCall
 			// A call that waited behind the previous one runs only while
 			// its connection is still there.
 			if !waited || call.ctx.Err() == nil {
-				if err := c.running.Call(c.log, "start handler", func() { f(call.ctx, c) }); err != nil {
-					c.stop(err)
-				}
+				callback.Exited(func() {
+					if err := c.running.Call(c.log, "start handler", func() { f(call.ctx, c) }); err != nil {
+						c.stop(err)
+					}
+				}, func() {
+					// runtime.Goexit: the client stops; no call is left
+					// running or queued.
+					c.startMu.Lock()
+					c.starting, c.startNext = false, nil
+					c.startMu.Unlock()
+					c.stop(c.exited("start handler"))
+				})
 			} else {
 				c.skipStart("its connection ended before the previous call returned")
 			}
@@ -643,7 +682,7 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 			// done, which runs the callbacks of its tls.Config here.
 			c.setPhase(PhaseHandshaking)
 			var herr error
-			if !c.call(tlsCallbacks, func() { herr = tc.HandshakeContext(ctx) }) {
+			if !c.handshake(conn, func() { herr = tc.HandshakeContext(ctx) }) {
 				_ = conn.Close()
 				return nil, c.closedErr()
 			}
@@ -665,7 +704,7 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	tc := tls.Client(conn, cfg)
 	c.setPhase(PhaseHandshaking)
 	var herr error
-	if !c.call(tlsCallbacks, func() { herr = tc.HandshakeContext(ctx) }) {
+	if !c.handshake(conn, func() { herr = tc.HandshakeContext(ctx) }) {
 		_ = conn.Close()
 		return nil, c.closedErr()
 	}
@@ -674,6 +713,14 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		return nil, herr
 	}
 	return c.establish(ctx, tc)
+}
+
+// handshake runs the TLS handshake f of conn, which calls the callbacks of
+// the application's tls.Config (see call). One that ends the goroutine
+// (runtime.Goexit) leaves no connection open.
+func (c *Client) handshake(conn net.Conn, f func()) (ok bool) {
+	callback.Exited(func() { ok = c.call(tlsCallbacks, f) }, func() { _ = conn.Close() })
+	return ok
 }
 
 // establish asks the certificate policy ([WithTLSCertPolicy]) about conn
@@ -1320,9 +1367,7 @@ func (c *Client) onDispatcher() bool {
 // ended request. One call at a time: see notify.
 func (c *Client) emit(n notice) {
 	if e := n.ended; e != nil {
-		if cerr := c.running.Call(c.log, "ended handler", func() { c.opts.onEnded(*e) }); cerr != nil {
-			c.stop(cerr)
-		}
+		c.tell("ended handler", func() { c.opts.onEnded(*e) })
 		return
 	}
 	s, err := n.state, n.err
@@ -1332,13 +1377,41 @@ func (c *Client) emit(n notice) {
 		c.log.Info("connection state", "state", s.String())
 	}
 	if f := c.opts.onState; f != nil {
-		if cerr := c.running.Call(c.log, "state handler", func() { f(s, err) }); cerr != nil {
-			c.stop(cerr)
-		}
+		c.tell("state handler", func() { f(s, err) })
 	}
 	if f := c.opts.stateTap; f != nil {
 		f()
 	}
+}
+
+// tell calls the state handler or the ended handler for notify. One that
+// does not return normally stops the client. One that ends the goroutine
+// (runtime.Goexit) also lets go of the delivery, as notify would have
+// done, and what is still queued (the close's "disconnected" among it) is
+// delivered on this goroutine before it ends.
+func (c *Client) tell(name string, f func()) {
+	callback.Exited(func() {
+		if err := c.running.Call(c.log, name, f); err != nil {
+			c.stop(err)
+		}
+	}, func() {
+		err := c.exited(name)
+		c.notifyMu.Lock()
+		c.delivered++
+		c.notifying = false
+		c.notifier.Store(0)
+		c.wakeIdle()
+		c.notifyMu.Unlock()
+		c.stop(err)
+		c.deliverNotices()
+	})
+}
+
+// exited logs that the callback name ended its goroutine and returns the
+// error that stops the client for it.
+func (c *Client) exited(name string) error {
+	c.log.Error("callback ended its goroutine", "callback", name)
+	return fmt.Errorf("%s ended its goroutine: %w", name, iec104.ErrCallbackExited)
 }
 
 // goroutineID returns the id of the calling goroutine, from the header of

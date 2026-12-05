@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/asdu"
+	"github.com/otfabric/go-iec60870-5/internal/callback"
 )
 
 // handlerQueueSize is how many ASDUs of one connection wait for the
@@ -82,9 +83,18 @@ func (q *handlerQueue) run(started chan<- struct{}) {
 		if c.quiet.Load() {
 			continue // closed from inside a callback: what is left is discarded
 		}
-		if err := c.running.Call(c.log, "Handler", func() { h.HandleASDU(a) }); err != nil {
-			c.stop(err)
-		}
+		callback.Exited(func() {
+			if err := c.running.Call(c.log, "Handler", func() { h.HandleASDU(a) }); err != nil {
+				c.stop(err)
+			}
+		}, func() {
+			// runtime.Goexit: the client stops, and what is queued or still
+			// comes until the end of the link is discarded here, so that
+			// the dispatcher never waits for room.
+			c.stop(c.exited("Handler"))
+			for range q.ch {
+			}
+		})
 	}
 }
 

@@ -194,23 +194,42 @@ func (g *Group) tellSwitches(ctx context.Context, wait bool) {
 	}()
 	g.switching = true
 	g.switcher.Store(goroutineID())
+	// Before the tail is let go of, also when the switch handler ends the
+	// goroutine (runtime.Goexit): switchMu is held again then.
+	defer func() {
+		g.switching = false
+		g.switcher.Store(0)
+		close(g.switchIdle)
+		g.switchIdle = make(chan struct{})
+	}()
 	for len(g.switches) > 0 {
 		next := g.switches[0]
 		g.switches = g.switches[1:]
 		g.switchMu.Unlock()
-		if err := g.running.Call(g.log(), "switch handler", func() { g.onSwitch(next) }); err != nil {
-			// Still marked as the switcher: Close does not wait for it.
-			_ = g.Close()
-			g.switchMu.Lock()
-			g.switches = nil
+		var err error
+		callback.Exited(func() {
+			err = g.running.Call(g.log(), "switch handler", func() { g.onSwitch(next) })
+		}, func() {
+			// runtime.Goexit: the group closes as after a panic.
+			g.log().Error("callback ended its goroutine", "callback", "switch handler")
+			g.stopSwitching()
+		})
+		if err != nil {
+			g.stopSwitching()
 			break
 		}
 		g.switchMu.Lock()
 	}
-	g.switching = false
-	g.switcher.Store(0)
-	close(g.switchIdle)
-	g.switchIdle = make(chan struct{})
+}
+
+// stopSwitching closes the group after the switch handler did not return
+// normally, and drops the calls still queued. It runs on the goroutine of
+// that call, still marked as the switcher (Close does not wait for it),
+// without switchMu, which it returns holding.
+func (g *Group) stopSwitching() {
+	_ = g.Close()
+	g.switchMu.Lock()
+	g.switches = nil
 }
 
 // log returns the logger of the group's connections.
@@ -443,7 +462,18 @@ func (g *Group) dial(i int) {
 	go func() {
 		defer g.tail.Release()
 		ctx, cancel := context.WithTimeout(g.ctx, g.connectTimeout)
-		err := c.Connect(ctx) // the state change wakes the supervisor
+		defer cancel()
+		var err error
+		callback.Exited(func() {
+			err = c.Connect(ctx) // the state change wakes the supervisor
+		}, func() {
+			// A callback ended this goroutine: the connection stopped
+			// (Connect); the group may dial the address again.
+			g.dialMu.Lock()
+			g.dialing[i] = false
+			g.dialMu.Unlock()
+			g.wake()
+		})
 		cancel()
 		g.dialMu.Lock()
 		g.dialing[i] = false

@@ -57,15 +57,22 @@ func (st *tlsStation) dropSessions() {
 }
 
 // A callback of the tls.Config given to WithTLS that does not return
-// normally is logged with its stack and closes the client, at Connect as
-// at a reconnect: Connect fails with ErrClosed, the state handler is told
-// "disconnected" with an error that wraps ErrClosed and names the
-// callbacks of the tls.Config, Close returns, no goroutine is left, and
-// the test process goes on.
+// normally (a panic, or runtime.Goexit) is logged and closes the client,
+// at Connect as at a reconnect: Connect fails with ErrClosed (or does not
+// return, its goroutine ended), the state handler is told "disconnected"
+// with an error that wraps ErrClosed and names the callbacks of the
+// tls.Config, Close returns, no goroutine is left, and the test process
+// goes on.
 func TestTLSCallbackThatDoesNotReturnNormally(t *testing.T) {
+	for how, end := range stopWith {
+		t.Run(how, func(t *testing.T) { testTLSCallbackThatDoesNotReturnNormally(t, how, end) })
+	}
+}
+
+func testTLSCallbackThatDoesNotReturnNormally(t *testing.T, how string, end func()) {
 	stop := func(n *atomic.Int32, from int32) {
 		if n.Add(1) >= from {
-			panic(stopValue)
+			end()
 		}
 	}
 	for _, tc := range []struct {
@@ -126,19 +133,21 @@ func TestTLSCallbackThatDoesNotReturnNormally(t *testing.T) {
 			}
 			connected := make(chan error, 1)
 			go func() { connected <- c.Connect(context.Background()) }()
-			var cerr error
-			select {
-			case cerr = <-connected:
-			case <-time.After(10 * time.Second):
-				t.Fatal("Connect did not return")
-			}
-			if tc.reconnect {
-				if cerr != nil {
-					t.Fatalf("Connect: %v", cerr)
+			if tc.reconnect || how != "Goexit" {
+				var cerr error
+				select {
+				case cerr = <-connected:
+				case <-time.After(10 * time.Second):
+					t.Fatal("Connect did not return")
 				}
-				st.dropSessions()
-			} else if !errors.Is(cerr, iec104.ErrClosed) {
-				t.Errorf("Connect: %v, want ErrClosed", cerr)
+				if tc.reconnect {
+					if cerr != nil {
+						t.Fatalf("Connect: %v", cerr)
+					}
+					st.dropSessions()
+				} else if !errors.Is(cerr, iec104.ErrClosed) {
+					t.Errorf("Connect: %v, want ErrClosed", cerr)
+				}
 			}
 			for {
 				var nt notice
@@ -162,7 +171,11 @@ func TestTLSCallbackThatDoesNotReturnNormally(t *testing.T) {
 			mu.Lock()
 			text := logs.String()
 			mu.Unlock()
-			if !strings.Contains(text, "did not return normally") || !strings.Contains(text, "goroutine ") {
+			if how == "Goexit" {
+				if !strings.Contains(text, "callback ended its goroutine") {
+					t.Errorf("no log entry:\n%s", text)
+				}
+			} else if !strings.Contains(text, "did not return normally") || !strings.Contains(text, "goroutine ") {
 				t.Errorf("no log entry with the stack:\n%s", text)
 			}
 		})
