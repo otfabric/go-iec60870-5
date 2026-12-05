@@ -25,6 +25,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/internal/station"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // errBox collects errors reported from callbacks.
@@ -134,6 +135,7 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 }
 
 func (s *syncBuffer) String() string {
+	lane.Settle() // the Logger and Metrics run on lanes
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
@@ -880,11 +882,12 @@ func TestStopDuringEventStream(t *testing.T) {
 	}
 }
 
-// streamWire records, on the client's link goroutine and so in the order
-// of the wire, the events (I frames of M_BO_NA_1) the client receives, how
+// streamWire records, through the client's Metrics and so in the order of
+// the wire, the events (I frames of M_BO_NA_1) the client receives, how
 // many had arrived when each STOPDT con did, and how many arrived while
 // data transfer was stopped: after a STOPDT con, before the next STARTDT
-// con.
+// con. The Metrics run behind the link: seen tells of each STOPDT con and
+// STARTDT con recorded.
 type streamWire struct {
 	iec104.NopMetrics
 	mu      sync.Mutex
@@ -892,6 +895,8 @@ type streamWire struct {
 	stopped bool
 	atStop  []int
 	late    []int // per round
+	starts  int
+	seen    chan struct{}
 }
 
 func (w *streamWire) OnFrameReceived(_ net.Addr, f apci.Frame, _ int) {
@@ -907,8 +912,24 @@ func (w *streamWire) OnFrameReceived(_ net.Addr, f apci.Frame, _ int) {
 		w.stopped = true
 		w.atStop = append(w.atStop, w.events)
 		w.late = append(w.late, 0)
+		w.seen <- struct{}{}
 	case f.Format == apci.FormatU && f.Function == apci.StartDTCon:
 		w.stopped = false
+		w.starts++
+		if w.starts > 1 {
+			w.seen <- struct{}{}
+		}
+	}
+}
+
+// recorded waits until the Metrics have recorded the confirmation of the
+// STOPDT or STARTDT that returned.
+func (w *streamWire) recorded(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-w.seen:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for the Metrics to record %s", what)
 	}
 }
 
@@ -928,7 +949,7 @@ func stopDuringEventStream(t *testing.T, p apci.Params) {
 	var mu sync.Mutex
 	var got []int
 	changed := make(chan struct{}, 1)
-	wire := &streamWire{}
+	wire := &streamWire{seen: make(chan struct{}, 1)}
 	c := l.dial(t, client.WithMetrics(wire), client.WithHandler(client.HandlerFunc(func(a *asdu.ASDU) {
 		if v, ok := a.First().(asdu.Bitstring32); ok {
 			mu.Lock()
@@ -981,6 +1002,7 @@ func stopDuringEventStream(t *testing.T, p apci.Params) {
 		if err := c.StopDT(ctx); err != nil {
 			t.Fatalf("StopDT %d: %v", round, err)
 		}
+		wire.recorded(t, "STOPDT con")
 		// The Handler runs on the dispatcher, which may still deliver what
 		// arrived before the confirmation: it is given exactly that, and
 		// nothing arrives on the wire until STARTDT is confirmed.
@@ -996,6 +1018,7 @@ func stopDuringEventStream(t *testing.T, p apci.Params) {
 		if err := c.StartDT(ctx); err != nil {
 			t.Fatalf("StartDT %d: %v", round, err)
 		}
+		wire.recorded(t, "STARTDT con")
 		if _, late := wire.round(round); late != 0 {
 			t.Errorf("round %d: %d events arrived while data transfer was stopped", round, late)
 		}
@@ -1027,6 +1050,9 @@ func stopDuringEventStream(t *testing.T, p apci.Params) {
 	}
 	if d := srv.Dropped("default"); d != 0 {
 		t.Errorf("%d events dropped", d)
+	}
+	if d := c.DroppedObservations(); d != 0 {
+		t.Errorf("%d Metrics calls dropped: the record of the wire is incomplete", d)
 	}
 }
 

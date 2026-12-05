@@ -13,16 +13,15 @@ import (
 // Metrics is an optional callback interface for observing connections and
 // traffic of a client or a server. A nil Metrics disables collection.
 //
-// The methods are called synchronously on the protocol path, possibly from
-// several goroutines at once; implementations must be safe for concurrent
-// use and must not block (increment a counter, send on a buffered channel).
-// OnFrameSent and OnFrameReceived run on the goroutine that runs the
-// protocol of the connection: while one blocks, that connection sends no
-// acknowledgement and no test frame and handles no timer, and Close of its
-// client or server waits for it. Close called from one of them (of the
-// session, the server or the client) returns at once; the connection ends
-// when the method has returned. The logger's Debug entries of each frame
-// are written on the same goroutine.
+// The methods are never called on a goroutine of the protocol: the client
+// or server queues each call on a goroutine of its own, which makes them
+// one at a time, in order. The queue holds 1024 calls; a call that finds
+// it full is dropped and counted (DroppedObservations of the client,
+// group or server). A method that blocks delays only later calls, and
+// Close does not wait for it. The frame given to OnFrameSent and
+// OnFrameReceived is a copy that the method may keep. Close may be called
+// from a method; it waits for the station as from any other goroutine
+// that is not one of its callbacks.
 //
 // Embed [NopMetrics] to implement only the callbacks you need and to stay
 // compatible when methods are added.
@@ -74,8 +73,7 @@ func (NopMetrics) OnDecodeError(net.Addr, error) {}
 // failed and will be repeated.
 //
 // remote is the address of the station, or nil while the client has never
-// been connected. Implementations must be safe for concurrent use and must
-// not block.
+// been connected. It is called as the methods of [Metrics] are.
 type RequestMetrics interface {
 	// OnRequest is called before a request is sent.
 	OnRequest(remote net.Addr, t asdu.TypeID, ca asdu.CommonAddr)
@@ -93,7 +91,7 @@ type RequestMetrics interface {
 // HandlerMetrics is an optional extension of [Metrics] for a server. When
 // the value given to server.WithMetrics also implements it, the server
 // reports every ASDU it passed to the Handler and how long the handler took.
-// Implementations must be safe for concurrent use and must not block.
+// It is called as the methods of [Metrics] are.
 type HandlerMetrics interface {
 	// OnHandled is called after the handler returned, or panicked.
 	OnHandled(remote net.Addr, t asdu.TypeID, cause asdu.Cause, duration time.Duration)

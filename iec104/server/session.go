@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
+	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
@@ -190,10 +192,12 @@ func (s *Session) closing() <-chan struct{} {
 	return nil
 }
 
-// observeMetrics runs the Metrics hook name. One that panics is logged
-// with its stack and changes nothing else: the session goes on.
+// observeMetrics queues the Metrics hook name on the server's lane: it
+// runs on a goroutine of its own, in order, and is dropped, counted, when
+// the lane is full. One that panics is logged with its stack and changes
+// nothing else: the session goes on.
 func (s *Session) observeMetrics(name string, f func()) {
-	_ = s.srv.running.Call(s.log, name, f)
+	s.srv.obs.Put(func() { _ = callback.Call(s.log, name, f) })
 }
 
 // abort ends the session from any of its goroutines without waiting:
@@ -224,10 +228,12 @@ func (sm sessionMetrics) OnDisconnect(remote net.Addr, err error) {
 }
 
 func (sm sessionMetrics) OnFrameSent(remote net.Addr, f apci.Frame, size int) {
+	f.ASDU = bytes.Clone(f.ASDU) // the link reuses it
 	sm.s.observeMetrics("Metrics.OnFrameSent", func() { sm.m.OnFrameSent(remote, f, size) })
 }
 
 func (sm sessionMetrics) OnFrameReceived(remote net.Addr, f apci.Frame, size int) {
+	f.ASDU = bytes.Clone(f.ASDU) // the link reuses it
 	sm.s.observeMetrics("Metrics.OnFrameReceived", func() { sm.m.OnFrameReceived(remote, f, size) })
 }
 
@@ -314,7 +320,9 @@ func (s *Session) onASDU(raw []byte) {
 	if hm, ok := o.metrics.(iec104.HandlerMetrics); ok {
 		begin := time.Now()
 		defer func() {
-			s.observeMetrics("HandlerMetrics.OnHandled", func() { hm.OnHandled(s.conn.RemoteAddr(), a.Type, a.Cause, time.Since(begin)) })
+			// The hook runs later, on the server's lane: it gets copies.
+			remote, t, cause, d := s.conn.RemoteAddr(), a.Type, a.Cause, time.Since(begin)
+			s.observeMetrics("HandlerMetrics.OnHandled", func() { hm.OnHandled(remote, t, cause, d) })
 		}()
 	}
 	defer func() {

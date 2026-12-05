@@ -31,6 +31,9 @@ type Tail struct {
 	finish   func()
 	done     chan struct{}
 	finisher atomic.Uint64 // the goroutine that runs finish
+	// after runs once finish has returned, before Done is closed; set
+	// before the station starts (see After).
+	after func()
 }
 
 // NewTail returns a Tail that runs finish once, when the station is
@@ -107,8 +110,19 @@ func (t *Tail) Closing() bool { return t.state.Load()&closing != 0 }
 func (t *Tail) Finish() {
 	t.finisher.Store(callback.Goroutine())
 	defer close(t.done)
+	defer t.runAfter()
 	defer t.finisher.Store(0) // the caller goes on outside the close
 	t.finish()
+}
+
+// After sets f to run when the close completes: after finish, before Done
+// is closed. Call it before the station starts.
+func (t *Tail) After(f func()) { t.after = f }
+
+func (t *Tail) runAfter() {
+	if t.after != nil {
+		t.after()
+	}
 }
 
 // Finishing reports whether the caller runs finish: a Close from the

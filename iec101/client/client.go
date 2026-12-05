@@ -32,6 +32,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
+	"github.com/otfabric/go-iec60870-5/internal/linklane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 	"github.com/otfabric/go-iec60870-5/telecontrol"
@@ -292,6 +293,7 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("%w: %w", iec101.ErrInvalidConfig, err)
 		}
 	}
+	c.running.Lanes(c.tail, c.log.Lane(), linklane.Of(c.pri), linklane.Of(c.bal))
 	c.tail.Go(c.deliver)
 	if c.bal != nil {
 		c.tail.Go(c.runBalanced)
@@ -403,12 +405,28 @@ func (c *Client) Close() error {
 // Abandoned returns how many of the application's callbacks a Close or
 // Shutdown that stopped waiting for them (Config.DrainTimeout, or its
 // context) left running and are still running; zero once the close has
-// completed.
+// completed. A call of the Logger still running when the close completed
+// counts too, until it returns: no close waits for it.
 func (c *Client) Abandoned() int { return c.running.Abandoned() }
 
 // AbandonedTotal returns how many of the application's callbacks were
-// running when a Close or Shutdown first stopped waiting for them.
+// running when a Close or Shutdown first stopped waiting for them, and how
+// many calls of the Logger were running when the close completed.
 func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
+
+// DroppedObservations returns how many entries for Config.Logger the
+// client dropped, its link's included: the Logger runs on a goroutine of
+// its own, never on a goroutine of the protocol, and its queue holds 1024
+// entries.
+func (c *Client) DroppedObservations() uint64 { return c.log.Dropped() + linkDropped(c.pri, c.bal) }
+
+// linkDropped is DroppedLogEntries of the link in use.
+func linkDropped(pri *link.Primary, bal *link.Balanced) uint64 {
+	if bal != nil {
+		return bal.DroppedLogEntries()
+	}
+	return pri.DroppedLogEntries()
+}
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and

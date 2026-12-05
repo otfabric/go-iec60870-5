@@ -30,7 +30,9 @@ func TestCallReturnsNormally(t *testing.T) {
 // the value it ended with, and is logged with the stack.
 func TestCallDoesNotReturnNormally(t *testing.T) {
 	var buf bytes.Buffer
-	err := Call(logx.New(iec60870.NewStdLogger(log.New(&buf, "", 0)), "test"), "OnState", func() { panic("stopped") })
+	l := logx.New(iec60870.NewStdLogger(log.New(&buf, "", 0)), "test")
+	err := Call(l, "OnState", func() { panic("stopped") })
+	<-l.Flush()
 	if err == nil || !strings.Contains(err.Error(), "OnState") || !strings.Contains(err.Error(), "stopped") {
 		t.Fatalf("Call: %v", err)
 	}

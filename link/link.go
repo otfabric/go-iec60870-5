@@ -153,6 +153,8 @@ type Config struct {
 	// logged as an error with its stack, and stops the station: Done is
 	// closed and Err reports it, wrapping [ErrClosed]. A Read or Write of
 	// the transport that panics is handled the same way. Nil is silent.
+	// The Logger is called on a goroutine of its own, never on the reader
+	// or the writer; see [iec60870.Logger] and DroppedLogEntries.
 	Logger iec60870.Logger
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 )
 
@@ -79,6 +80,33 @@ func closeIsBounded(t *testing.T, gate *drainGate, stop func() error) {
 	gate.open()
 }
 
+// abandoning is a station that counts the callbacks its close left
+// running.
+type abandoning interface {
+	Abandoned() int
+	AbandonedTotal() uint64
+}
+
+// closesWithoutWaiting calls stop while gate holds Metrics and checks
+// that it returns nil at once: the close does not wait for the lane. The
+// held call is accounted: counted in AbandonedTotal, and in Abandoned
+// until it returns.
+func closesWithoutWaiting(t *testing.T, gate *drainGate, st abandoning, stop func() error) {
+	t.Helper()
+	start := time.Now()
+	if err := stop(); err != nil || time.Since(start) != 0 {
+		t.Errorf("close with Metrics held = %v after %v, want nil at once", err, time.Since(start))
+	}
+	if n, total := st.Abandoned(), st.AbandonedTotal(); n != 1 || total != 1 {
+		t.Errorf("after the close, with Metrics held: Abandoned %d, AbandonedTotal %d; want 1 and 1", n, total)
+	}
+	gate.open()
+	lane.Settle()
+	if n, total := st.Abandoned(), st.AbandonedTotal(); n != 0 || total != 1 {
+		t.Errorf("after the release: Abandoned %d, AbandonedTotal %d; want 0 and 1", n, total)
+	}
+}
+
 func (g *drainGate) open() {
 	select {
 	case <-g.release:
@@ -89,11 +117,11 @@ func (g *drainGate) open() {
 
 var drainCmd = asdu.New(asdu.CauseActivation, 1, asdu.SingleCommand{IOA: 1})
 
-// Server.Close and Server.Shutdown(context.Background()) wait for
-// application code at most the drain timeout: a Handler, and Metrics on
-// the link engine, that do not return.
+// Server.Close and Server.Shutdown(context.Background()) wait for a
+// Handler that does not return at most the drain timeout, and not at all
+// for Metrics, which run on a lane of their own.
 func TestServerCloseIsBoundedWhileACallbackBlocks(t *testing.T) {
-	for _, where := range []string{"Handler", "Metrics on the link engine"} {
+	for _, where := range []string{"Handler", "Metrics"} {
 		for _, how := range []string{"Close", "Shutdown(Background)"} {
 			t.Run(where+"/"+how, func(t *testing.T) {
 				leakcheck.Bubble(t, 30*time.Second, func(t *testing.T) {
@@ -122,7 +150,11 @@ func TestServerCloseIsBoundedWhileACallbackBlocks(t *testing.T) {
 					if how != "Close" {
 						stop = func() error { return srv.Shutdown(context.Background()) }
 					}
-					closeIsBounded(t, gate, stop)
+					if where == "Metrics" {
+						closesWithoutWaiting(t, gate, srv, stop)
+					} else {
+						closeIsBounded(t, gate, stop)
+					}
 					_ = c.Close()
 					_ = srv.Close()
 					_ = ln.Close()
@@ -133,10 +165,10 @@ func TestServerCloseIsBoundedWhileACallbackBlocks(t *testing.T) {
 }
 
 // Client.Close and Client.Shutdown(context.Background()) wait for the
-// Handler, the state handler or Metrics on the link engine at most the
-// drain timeout.
+// Handler or the state handler at most the drain timeout, and not at all
+// for Metrics, which run on a lane of their own.
 func TestClientCloseIsBoundedWhileACallbackBlocks(t *testing.T) {
-	for _, where := range []string{"Handler", "state handler", "Metrics on the link engine"} {
+	for _, where := range []string{"Handler", "state handler", "Metrics"} {
 		for _, how := range []string{"Close", "Shutdown(Background)"} {
 			t.Run(where+"/"+how, func(t *testing.T) {
 				leakcheck.Bubble(t, 30*time.Second, func(t *testing.T) {
@@ -174,7 +206,11 @@ func TestClientCloseIsBoundedWhileACallbackBlocks(t *testing.T) {
 					if how != "Close" {
 						stop = func() error { return c.Shutdown(context.Background()) }
 					}
-					closeIsBounded(t, gate, stop)
+					if where == "Metrics" {
+						closesWithoutWaiting(t, gate, c, stop)
+					} else {
+						closeIsBounded(t, gate, stop)
+					}
 					_ = c.Close()
 					_ = srv.Close()
 					_ = ln.Close()

@@ -148,6 +148,11 @@ func (s *Secondary) NoReplyDropped() uint64 { return s.dropped.Load() }
 // [Primary.Err]).
 func (s *Secondary) Err() error { return s.p.err() }
 
+// DroppedLogEntries returns how many entries for Config.Logger the
+// station dropped: the Logger runs on a goroutine of its own, never on
+// the reader or the writer, and its queue holds 1024 entries.
+func (s *Secondary) DroppedLogEntries() uint64 { return s.p.log.Dropped() }
+
 func (s *Secondary) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle {
 		return

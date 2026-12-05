@@ -112,6 +112,11 @@ func (b *Balanced) NoReplyDropped() uint64 { return b.dropped.Load() }
 // [Primary.Err]).
 func (b *Balanced) Err() error { return b.p.err() }
 
+// DroppedLogEntries returns how many entries for Config.Logger the
+// station dropped: the Logger runs on a goroutine of its own, never on
+// the reader or the writer, and its queue holds 1024 entries.
+func (b *Balanced) DroppedLogEntries() uint64 { return b.p.log.Dropped() }
+
 func (b *Balanced) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle || !Control(f.Control).PRM() {
 		b.x.offer(f)

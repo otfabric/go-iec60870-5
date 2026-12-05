@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/tlscert"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -57,6 +58,9 @@ func (f HandlerFunc) HandleASDU(s *Session, a *asdu.ASDU) { f(s, a) }
 type Server struct {
 	// running counts the callbacks in progress, for Shutdown.
 	running callback.Running
+	// obs is the lane of the Metrics hooks of every session: they never
+	// run on a goroutine of the protocol.
+	obs     lane.Lane
 	handler Handler
 	opts    options
 	log     *logx.Logger
@@ -158,6 +162,7 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	}
 	srv.tail = lifecycle.NewTail(func() {})
 	srv.closer = lifecycle.Closer{Tail: srv.tail, Stop: srv.stop, Inside: srv.inCallback, FinishInline: true, Drain: o.drain}
+	srv.running.Lanes(srv.tail, &srv.obs, srv.log.Lane())
 	groups, err := newGroups(srv, o.groups, o.queueSize)
 	if err != nil {
 		return nil, err
@@ -715,11 +720,13 @@ func (s *Server) Close() error {
 // Abandoned returns how many of the application's callbacks a Close or
 // Shutdown that stopped waiting for them (the drain timeout, or its
 // context) left running and are still running; zero once the close has
-// completed.
+// completed. A call of the Logger or Metrics still running when the close completed
+// counts too, until it returns: no close waits for it.
 func (s *Server) Abandoned() int { return s.running.Abandoned() }
 
 // AbandonedTotal returns how many of the application's callbacks were
-// running when a Close or Shutdown first stopped waiting for them.
+// running when a Close or Shutdown first stopped waiting for them, and how
+// many calls of the Logger or Metrics were running when the close completed.
 func (s *Server) AbandonedTotal() uint64 { return s.running.AbandonedTotal() }
 
 // stop stops the server without waiting, for the first close: it closes
@@ -778,6 +785,12 @@ func (s *Server) inCallback() bool {
 	}
 	return false
 }
+
+// DroppedObservations returns how many calls of the Logger and of the
+// Metrics hooks the server dropped: queued on a full lane, or ended
+// without returning normally. Neither runs on a goroutine of the
+// protocol; each has a lane of its own that holds 1024 calls.
+func (s *Server) DroppedObservations() uint64 { return s.obs.Dropped() + s.log.Dropped() }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (handlers, state handlers, authorizers,

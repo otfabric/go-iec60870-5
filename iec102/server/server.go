@@ -41,6 +41,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec102"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
+	"github.com/otfabric/go-iec60870-5/internal/linklane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -248,6 +249,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	}
 	s.sec = sec
 	close(s.built)
+	s.running.Lanes(s.tail, s.log.Lane(), linklane.Of(sec))
 	s.tail.Go(s.work)
 	return s, nil
 }
@@ -289,12 +291,20 @@ func (s *Server) Close() error {
 // Abandoned returns how many of the application's callbacks a Close or
 // Shutdown that stopped waiting for them (Config.DrainTimeout, or its
 // context) left running and are still running; zero once the close has
-// completed.
+// completed. A call of the Logger still running when the close completed
+// counts too, until it returns: no close waits for it.
 func (s *Server) Abandoned() int { return s.running.Abandoned() }
 
 // AbandonedTotal returns how many of the application's callbacks were
-// running when a Close or Shutdown first stopped waiting for them.
+// running when a Close or Shutdown first stopped waiting for them, and how
+// many calls of the Logger were running when the close completed.
 func (s *Server) AbandonedTotal() uint64 { return s.running.AbandonedTotal() }
+
+// DroppedObservations returns how many entries for Config.Logger the
+// server dropped, its link's included: the Logger runs on a goroutine of
+// its own, never on a goroutine of the protocol, and its queue holds 1024
+// entries.
+func (s *Server) DroppedObservations() uint64 { return s.log.Dropped() + s.sec.DroppedLogEntries() }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and

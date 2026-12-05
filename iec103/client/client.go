@@ -39,6 +39,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec103"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
+	"github.com/otfabric/go-iec60870-5/internal/linklane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -335,6 +336,7 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	c.closer = lifecycle.Closer{Tail: tail, Stop: c.stopParts, Inside: c.own, Drain: c.cfg.DrainTimeout}
 	c.closer.StopAside = c.running.Aside
 	c.closer.Prepare = func() { c.cancel() }
+	c.running.Lanes(tail, c.log.Lane(), linklane.Of(pri))
 	tail.Go(c.deliver)
 	tail.Go(c.run)
 	return c, nil
@@ -444,12 +446,20 @@ func (c *Client) Close() error {
 // Abandoned returns how many of the application's callbacks a Close or
 // Shutdown that stopped waiting for them (Config.DrainTimeout, or its
 // context) left running and are still running; zero once the close has
-// completed.
+// completed. A call of the Logger still running when the close completed
+// counts too, until it returns: no close waits for it.
 func (c *Client) Abandoned() int { return c.running.Abandoned() }
 
 // AbandonedTotal returns how many of the application's callbacks were
-// running when a Close or Shutdown first stopped waiting for them.
+// running when a Close or Shutdown first stopped waiting for them, and how
+// many calls of the Logger were running when the close completed.
 func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
+
+// DroppedObservations returns how many entries for Config.Logger the
+// client dropped, its link's included: the Logger runs on a goroutine of
+// its own, never on a goroutine of the protocol, and its queue holds 1024
+// entries.
+func (c *Client) DroppedObservations() uint64 { return c.log.Dropped() + c.pri.DroppedLogEntries() }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and

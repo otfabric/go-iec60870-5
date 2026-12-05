@@ -386,12 +386,6 @@ func TestCallbackGoexitReleasesSession(t *testing.T) {
 				}
 			})}
 		}, nil},
-		{"HandlerMetrics.OnHandled", func() []server.Option {
-			return []server.Option{server.WithMetrics(goexitMetrics{stop: "OnHandled", n: new(atomic.Int32)})}
-		}, nil},
-		{"Metrics.OnFrameReceived", func() []server.Option {
-			return []server.Option{server.WithMetrics(goexitMetrics{stop: "OnFrameReceived", n: new(atomic.Int32)})}
-		}, nil},
 		{"Observer.Request", func() []server.Option {
 			first := once()
 			return []server.Option{server.WithObserver(server.Observer{Request: func(server.RequestEvent) {
@@ -446,6 +440,31 @@ func TestCallbackGoexitReleasesSession(t *testing.T) {
 			c2 := connect(t, addr)
 			if err := c2.Command(context.Background(), 1, asdu.SingleCommand{IOA: 2}); err != nil {
 				t.Fatalf("next session: %v", err)
+			}
+		})
+	}
+}
+
+// A Metrics hook that ends its goroutine (runtime.Goexit) runs on the
+// server's lane, not on the session's: the call is counted as dropped, and
+// the session and later calls go on.
+func TestMetricsGoexitLeavesTheSession(t *testing.T) {
+	for _, stop := range []string{"OnHandled", "OnFrameReceived"} {
+		t.Run(stop, func(t *testing.T) {
+			srv, addr := serve(t, server.HandlerFunc(confirmAll), server.WithLogger(iec60870.NopLogger()),
+				server.WithMetrics(goexitMetrics{stop: stop, n: new(atomic.Int32)}))
+			c := connect(t, addr)
+			for ioa := range asdu.IOA(2) {
+				if err := c.Command(context.Background(), 1, asdu.SingleCommand{IOA: ioa + 1}); err != nil {
+					t.Fatalf("command %d: %v", ioa+1, err)
+				}
+			}
+			server.FlushObservations(srv)
+			if n := srv.DroppedObservations(); n != 1 {
+				t.Errorf("DroppedObservations %d, want 1", n)
+			}
+			if n := len(srv.Sessions()); n != 1 {
+				t.Errorf("%d sessions, want 1", n)
 			}
 		})
 	}

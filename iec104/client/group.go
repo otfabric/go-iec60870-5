@@ -382,12 +382,41 @@ func (g *Group) Close() error {
 // Abandoned returns how many of the application's callbacks (the switch
 // handler and those of every connection) a Close or Shutdown that stopped
 // waiting for them ([WithDrainTimeout], or its context) left running and
-// are still running; zero once the close has completed.
-func (g *Group) Abandoned() int { return g.running.Abandoned() }
+// are still running; zero once the close has completed. Calls of the
+// Logger and of the Metrics hooks of the connections still running when
+// their close completed count too, until they return.
+func (g *Group) Abandoned() int {
+	n := g.running.Abandoned()
+	for _, c := range g.clients {
+		now, _ := c.running.LanesLeft()
+		n += now
+	}
+	return n
+}
+
+// DroppedObservations returns how many calls of the Logger and of the
+// Metrics hooks the connections of the group dropped (see
+// [Client.DroppedObservations]).
+func (g *Group) DroppedObservations() uint64 {
+	var n uint64
+	for _, c := range g.clients {
+		n += c.DroppedObservations()
+	}
+	return n
+}
 
 // AbandonedTotal returns how many of the group's callbacks were running
-// when a Close or Shutdown first stopped waiting for them.
-func (g *Group) AbandonedTotal() uint64 { return g.running.AbandonedTotal() }
+// when a Close or Shutdown first stopped waiting for them, and how many
+// calls of the connections' Logger and Metrics hooks were running when
+// their close completed.
+func (g *Group) AbandonedTotal() uint64 {
+	n := g.running.AbandonedTotal()
+	for _, c := range g.clients {
+		_, total := c.running.LanesLeft()
+		n += total
+	}
+	return n
+}
 
 // stop stops the group without waiting, for the first close: the
 // supervisor and the dials end, a STARTDT or STOPDT the group waits for is

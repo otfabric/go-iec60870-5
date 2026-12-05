@@ -39,6 +39,9 @@ DefaultMaxResult is the default bound of [WithMaxResult](#func-withmaxresult), a
 type Client struct {
 	// running counts the callbacks in progress, for Shutdown.
 
+	// obs is the lane of the Metrics hooks: they never run on a goroutine
+	// of the protocol.
+
 	// metrics are the metrics of the client as it calls them, through
 	// call; nil without metrics.
 
@@ -140,7 +143,7 @@ New returns a client for the controlled station at addr ("host:port"). A missing
 func (c *Client) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed. A call of the Logger or Metrics still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Client) AbandonedTotal
 
@@ -148,7 +151,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (c *Client) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger or Metrics were running when the close completed.
 
 #### func (Client) Addr
 
@@ -217,6 +220,14 @@ func (c *Client) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.In
 ```
 
 Deactivate cancels a previously selected command: it sends obj with cause "deactivation" and waits for the deactivation confirmation.
+
+#### func (Client) DroppedObservations
+
+```go
+func (c *Client) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many calls of the Logger and of the Metrics hooks the client dropped: queued on a full lane, or ended without returning normally. Neither runs on a goroutine of the protocol; each has a lane of its own that holds 1024 calls.
 
 #### func (Client) GetFile
 
@@ -451,7 +462,7 @@ NewGroup returns a redundancy group over the given station addresses, which are 
 func (g *Group) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks (the switch handler and those of every connection) a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks (the switch handler and those of every connection) a Close or Shutdown that stopped waiting for them ([WithDrainTimeout](#func-withdraintimeout), or its context) left running and are still running; zero once the close has completed. Calls of the Logger and of the Metrics hooks of the connections still running when their close completed count too, until they return.
 
 #### func (Group) AbandonedTotal
 
@@ -459,7 +470,7 @@ Abandoned returns how many of the application's callbacks (the switch handler an
 func (g *Group) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the group's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the group's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the connections' Logger and Metrics hooks were running when their close completed.
 
 #### func (Group) Active
 
@@ -526,6 +537,14 @@ func (g *Group) Deactivate(ctx context.Context, ca asdu.CommonAddr, obj asdu.Inf
 ```
 
 Deactivate cancels a selected command over the active connection. See [Client.Deactivate](#func-client-deactivate).
+
+#### func (Group) DroppedObservations
+
+```go
+func (g *Group) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many calls of the Logger and of the Metrics hooks the connections of the group dropped (see [Client.DroppedObservations](#func-client-droppedobservations)).
 
 #### func (Group) GetFile
 
@@ -761,7 +780,7 @@ WithHandler sets the receiver of ASDUs. Without one, received ASDUs are only vis
 func WithLogger(l iec60870.Logger) Option
 ```
 
-WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the client goes on.
+WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the client goes on. The logger runs on a goroutine of its own (see [iec60870.Logger](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#Logger)).
 
 #### func WithMaxResult
 
@@ -777,7 +796,7 @@ WithMaxResult bounds what one collecting request returns: the ASDUs of [Client.I
 func WithMetrics(m iec104.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. Nil, the default, disables them. A callback that does not return normally, of [iec104.RequestMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#RequestMetrics) included, is logged with its stack and closes the client, as for the [Handler](#type-handler); Connect, the reconnect loop or the request that called it goes on to fail with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed).
+WithMetrics sets the metrics callbacks. Nil, the default, disables them. They run on a goroutine of their own, in order, and are dropped, counted, when 1024 wait ([Client.DroppedObservations](#func-client-droppedobservations); see [iec104.Metrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#Metrics)). A callback that does not return normally, of [iec104.RequestMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#RequestMetrics) included, is logged with its stack and changes nothing else: the client goes on.
 
 #### func WithOriginator
 

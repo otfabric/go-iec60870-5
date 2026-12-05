@@ -3,6 +3,27 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.23.0
+
+Every client, server, group and link station.
+
+- **The Logger and the IEC 104 Metrics run on a goroutine of their own,
+  behind a queue of 1024 entries.** Nothing to change unless your code
+  reads a log entry or a Metrics count right after the call that produced
+  it: the entry may not be written yet, so wait for it. Entries that find
+  the queue full are dropped; `DroppedObservations()` (clients, servers,
+  groups) and `DroppedLogEntries()` (link stations) count them. Entries
+  queued before `Close` returned may be written after it, so a logger
+  whose sink you close after `Close` should accept a late call. A call of
+  the Logger or Metrics still running when the close completes is counted
+  in `AbandonedTotal()`, and in `Abandoned()` until it returns.
+
+  ```go
+  if n := srv.DroppedObservations(); n > 0 {
+      log.Printf("%d log entries or Metrics calls dropped", n)
+  }
+  ```
+
 ## v0.22.0
 
 The IEC 101 client.

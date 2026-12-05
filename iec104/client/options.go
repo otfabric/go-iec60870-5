@@ -242,16 +242,18 @@ func WithEndedHandler(f func(e telecontrol.Ended)) Option {
 // WithLogger sets the logger. Nil, the default, disables logging. A call of
 // the logger that does not return normally loses its entry, which is
 // written once more, with the value and the stack, through the logger's
-// Errorf; the client goes on.
+// Errorf; the client goes on. The logger runs on a goroutine of its own
+// (see [iec60870.Logger]).
 func WithLogger(l iec60870.Logger) Option {
 	return func(o *options) { o.logger = l }
 }
 
 // WithMetrics sets the metrics callbacks. Nil, the default, disables them.
-// A callback that does not return normally, of [iec104.RequestMetrics]
-// included, is logged with its stack and closes the client, as for the
-// [Handler]; Connect, the reconnect loop or the request that called it
-// goes on to fail with [iec104.ErrClosed].
+// They run on a goroutine of their own, in order, and are dropped, counted,
+// when 1024 wait ([Client.DroppedObservations]; see [iec104.Metrics]). A
+// callback that does not return normally, of [iec104.RequestMetrics]
+// included, is logged with its stack and changes nothing else: the client
+// goes on.
 func WithMetrics(m iec104.Metrics) Option {
 	return func(o *options) { o.metrics = m }
 }

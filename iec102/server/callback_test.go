@@ -16,6 +16,7 @@ import (
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/ft12"
 	"github.com/otfabric/go-iec60870-5/iec102"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -164,6 +165,7 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 			_ = srv.Close()
 			_ = pri.Close()
 			check()
+			lane.Settle()
 			mu.Lock()
 			text := logs.String()
 			mu.Unlock()

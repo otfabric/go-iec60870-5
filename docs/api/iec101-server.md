@@ -318,7 +318,7 @@ New starts a controlled station on rw. Close stops it and closes rw when it is a
 func (s *Server) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed. A call of the Logger still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Server) AbandonedTotal
 
@@ -326,7 +326,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (s *Server) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger were running when the close completed.
 
 #### func (Server) Close
 
@@ -355,6 +355,14 @@ func (s *Server) Done() <-chan struct{}
 ```
 
 Done is closed when the station stops: after Close, or when the transport fails (for example the TCP connection to a terminal server closes). Err tells which.
+
+#### func (Server) DroppedObservations
+
+```go
+func (s *Server) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many entries for Config.Logger the server dropped, its link's included: the Logger runs on a goroutine of its own, never on a goroutine of the protocol, and its queue holds 1024 entries.
 
 #### func (Server) Err
 

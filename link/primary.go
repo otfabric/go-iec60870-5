@@ -96,6 +96,11 @@ func (pr *Primary) Done() <-chan struct{} { return pr.p.readDone }
 // [ErrClosed]).
 func (pr *Primary) Err() error { return pr.p.err() }
 
+// DroppedLogEntries returns how many entries for Config.Logger the
+// station dropped: the Logger runs on a goroutine of its own, never on
+// the reader or the writer, and its queue holds 1024 entries.
+func (pr *Primary) DroppedLogEntries() uint64 { return pr.p.log.Dropped() }
+
 // nextFCB toggles and returns the FCB for a new message to addr.
 func (pr *Primary) nextFCB(addr uint16) bool {
 	pr.mu.Lock()

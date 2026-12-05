@@ -38,6 +38,7 @@ func TestFormattedPath(t *testing.T) {
 	l.Error("handler panic", "panic", "boom")
 	l.DebugContext(context.Background(), "request", "type", "C_IC_NA_1")
 	l.WarnContext(context.Background(), "retrying", "attempt", 1)
+	<-l.Flush()
 	want := "DEBUG iec104 server session=3: frame sent format=S nr=7\n" +
 		"INFO  iec104 server session=3: listening address=:2404\n" +
 		"WARN  iec104 server session=3: rejected\n" +
@@ -62,6 +63,7 @@ func TestStructuredPath(t *testing.T) {
 	l.Error("e")
 	l.WarnContext(context.Background(), "retrying", "attempt", 2)
 	l.DebugContext(context.Background(), "dropped too")
+	<-l.Flush()
 	out := buf.String()
 	for _, want := range []string{
 		`level=INFO msg="connection state" component=iec104.client remote=10.0.0.5:2404 path=a state=started`,

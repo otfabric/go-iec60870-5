@@ -78,7 +78,7 @@ New starts a controlling station on rw. Close stops it and closes rw when it is 
 func (c *Client) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed. A call of the Logger still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Client) AbandonedTotal
 
@@ -86,7 +86,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (c *Client) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger were running when the close completed.
 
 #### func (Client) ClockSync
 
@@ -147,6 +147,14 @@ func (c *Client) Done() <-chan struct{}
 ```
 
 Done is closed when the link station stops: after Close, or when the transport fails. Err tells which.
+
+#### func (Client) DroppedObservations
+
+```go
+func (c *Client) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many entries for Config.Logger the client dropped, its link's included: the Logger runs on a goroutine of its own, never on a goroutine of the protocol, and its queue holds 1024 entries.
 
 #### func (Client) Err
 

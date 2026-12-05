@@ -1,5 +1,68 @@
 # Release notes
 
+## v0.24.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.23.0
+
+A minor release of where the stations call the Logger and the IEC 104
+Metrics: on a goroutine of their own, behind a bounded queue. gorelease
+against v0.23.0 reports only additions (`DroppedObservations`,
+`DroppedLogEntries`); one behaviour changes as listed under Breaking.
+
+### Breaking
+
+- **The Logger and the IEC 104 Metrics are called on a goroutine of
+  their own, never on the protocol's.** Each client, server, group member
+  and link station queues every log entry and every Metrics call; one
+  goroutine per logger, and one per IEC 104 client or server for Metrics,
+  makes the calls in order. The queue holds 1024 entries; one that finds
+  it full is dropped and counted (`DroppedObservations` of every client,
+  server and group, `DroppedLogEntries` of the link stations). The
+  `*asdu.ASDU` bytes given to `OnFrameSent` and `OnFrameReceived` are a
+  copy. `DebugEnabled` is asked when the station is made and after each
+  entry; a `FieldLogger`'s `With` is called on the logging goroutine.
+  Before, these calls ran on the goroutine of the link or the session:
+  while one blocked, that link sent no acknowledgement, no test frame and
+  no answer, `Server.Broadcast` waited for it, and `Close` waited for it
+  up to the drain timeout. Who notices: an application
+  that reads its log or its Metrics counts right after the call that
+  produced them returns (the entry may not be written yet); one that
+  writes more than 1024 entries faster than its logger takes them (the
+  rest are dropped, where they used to slow the station down); one whose
+  logger or Metrics relies on running on the station's goroutine; one
+  that closes its log sink right after `Close` returns (entries already
+  queued may still be written). Migration: wait for the entry or the
+  count rather than read it at once; read `DroppedObservations` to see
+  what was dropped; make the logger tolerate a call after its sink is
+  closed. Close from a Logger or Metrics method now waits for the
+  station, as from any goroutine that is not one of its callbacks. No
+  close waits for the queue: a Logger or Metrics call still running when
+  the close completes is counted in `AbandonedTotal`, and in `Abandoned`
+  until it returns, as a callback that a close stopped waiting for. See
+  [docs/upgrading.md](docs/upgrading.md).
+
+### Added
+
+- `DroppedObservations` on every client, server and group (log entries
+  and Metrics calls dropped at a full queue), and `DroppedLogEntries` on
+  the link stations (`link.Balanced`, `link.Primary`, `link.Secondary`).
+  Both are cumulative totals.
+
+### Fixed
+
+- **IEC 104 server: `Broadcast` no longer waits for a Metrics method that
+  blocks.** Before, a Metrics method that blocked on one session's frame
+  held that session's link, and `Broadcast` waited for it until its
+  context ended; the sessions after that one were served only then. The
+  wait for a session's send window is unchanged: a session whose window
+  of k unacknowledged frames is full still holds `Broadcast` until its
+  controlling station acknowledges, the context ends or the session
+  times out (t1). Test: `iec104/e2e.TestBroadcastWhileMetricsAreHeld`;
+  it fails at v0.23.0.
+
+---
+
 ## v0.23.0
 
 **Date:** 2026-12-05

@@ -74,6 +74,7 @@ func TestDisturbanceChannelQueuedWhole(t *testing.T) {
 	if len(b) != 3 || b[2].(iec103.EndOfTransmission).TOO != iec103.TOOEndChannelAbortPrt {
 		t.Fatalf("channel without room: %+v", b)
 	}
+	<-s.log.Flush()
 	if !log.has("disturbance channel not queued") {
 		t.Errorf("no warning in %q", log.warns)
 	}
@@ -104,6 +105,7 @@ func TestDisturbanceSelectNOE(t *testing.T) {
 	if len(b) != 1 || b[0].(iec103.EndOfTransmission).TOO != iec103.TOOEndDataAbortProt {
 		t.Fatalf("selection: %+v", b)
 	}
+	<-s.log.Flush()
 	if !log.has("disturbance record not announced") {
 		t.Errorf("no warning in %q", log.warns)
 	}

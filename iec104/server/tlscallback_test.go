@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // syncBuffer is a log the server writes from several goroutines.
@@ -35,6 +36,7 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *syncBuffer) String() string {
+	lane.Settle() // the Logger and Metrics run on lanes
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.String()
@@ -125,6 +127,7 @@ func checkTLSRejection(t *testing.T, srv *server.Server, addr string, clientTLS 
 	stillServes(t, srv, c1, 1)
 	c3 := connect(t, addr, client.WithTLS(clientTLS))
 	stillServes(t, srv, c3, 2)
+	lane.Settle()
 	text := logs.String()
 	if !strings.Contains(text, "connection rejected") || !strings.Contains(text, "tls.Config callback did not return normally") ||
 		!strings.Contains(text, "goroutine ") {

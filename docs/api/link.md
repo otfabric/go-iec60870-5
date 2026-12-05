@@ -167,6 +167,14 @@ func (b *Balanced) Done() <-chan struct{}
 
 Done is closed when the station stops (see [Primary.Done](#func-primary-done)).
 
+#### func (Balanced) DroppedLogEntries
+
+```go
+func (b *Balanced) DroppedLogEntries() uint64
+```
+
+DroppedLogEntries returns how many entries for Config.Logger the station dropped: the Logger runs on a goroutine of its own, never on the reader or the writer, and its queue holds 1024 entries.
+
 #### func (Balanced) Err
 
 ```go
@@ -364,6 +372,8 @@ type Config struct {
 	// logged as an error with its stack, and stops the station: Done is
 	// closed and Err reports it, wrapping [ErrClosed]. A Read or Write of
 	// the transport that panics is handled the same way. Nil is silent.
+	// The Logger is called on a goroutine of its own, never on the reader
+	// or the writer; see [iec60870.Logger] and DroppedLogEntries.
 	Logger iec60870.Logger
 }
 ```
@@ -538,6 +548,14 @@ func (pr *Primary) Done() <-chan struct{}
 
 Done is closed when the station stops: after Close or a transport failure, or when a callback did not return normally (see Err).
 
+#### func (Primary) DroppedLogEntries
+
+```go
+func (pr *Primary) DroppedLogEntries() uint64
+```
+
+DroppedLogEntries returns how many entries for Config.Logger the station dropped: the Logger runs on a goroutine of its own, never on the reader or the writer, and its queue holds 1024 entries.
+
 #### func (Primary) Err
 
 ```go
@@ -655,6 +673,14 @@ func (s *Secondary) Done() <-chan struct{}
 ```
 
 Done is closed when the station stops (see [Primary.Done](#func-primary-done)).
+
+#### func (Secondary) DroppedLogEntries
+
+```go
+func (s *Secondary) DroppedLogEntries() uint64
+```
+
+DroppedLogEntries returns how many entries for Config.Logger the station dropped: the Logger runs on a goroutine of its own, never on the reader or the writer, and its queue holds 1024 entries.
 
 #### func (Secondary) Err
 

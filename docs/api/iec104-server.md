@@ -467,7 +467,7 @@ WithEventQueue sets how many events each redundancy group buffers for [Server.En
 func WithLogger(l iec60870.Logger) Option
 ```
 
-WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the server and the session that logged go on.
+WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the server and the session that logged go on. The logger runs on a goroutine of its own (see [iec60870.Logger](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#Logger)).
 
 #### func WithMaxPendingConnections
 
@@ -501,7 +501,7 @@ WithMaxSessions limits the number of simultaneous connections. A connection that
 func WithMetrics(m iec104.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. Nil, the default, disables them. The server also uses [iec104.HandlerMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#HandlerMetrics) when m implements it, found by a type assertion on m: a wrapper around another Metrics value must implement and forward it, or it is not called. A hook that does not return normally is logged with its stack and changes nothing: the session goes on. One that ends its goroutine (runtime.Goexit) ends the session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited).
+WithMetrics sets the metrics callbacks. Nil, the default, disables them. The server also uses [iec104.HandlerMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#HandlerMetrics) when m implements it, found by a type assertion on m: a wrapper around another Metrics value must implement and forward it, or it is not called. The hooks run on a goroutine of their own, in order, and are dropped, counted, when 1024 wait ([Server.DroppedObservations](#func-server-droppedobservations); see [iec104.Metrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#Metrics)). A hook that does not return normally, also one that ends its goroutine (runtime.Goexit), is logged and changes nothing: the session goes on.
 
 #### func WithObserver
 
@@ -796,6 +796,9 @@ RequestEvent is the outcome of one ASDU a controlling station sent.
 type Server struct {
 	// running counts the callbacks in progress, for Shutdown.
 
+	// obs is the lane of the Metrics hooks of every session: they never
+	// run on a goroutine of the protocol.
+
 	// live holds every session whose callbacks may still run: a session
 	// leaves sessions when it ends or is closed, and live only when its
 	// last callback has returned.
@@ -854,7 +857,7 @@ New returns a server that passes received ASDUs to h. A nil h rejects every ASDU
 func (s *Server) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (the drain timeout, or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (the drain timeout, or its context) left running and are still running; zero once the close has completed. A call of the Logger or Metrics still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Server) AbandonedTotal
 
@@ -862,7 +865,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (s *Server) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger or Metrics were running when the close completed.
 
 #### func (Server) Addr
 
@@ -907,6 +910,14 @@ func (s *Server) Dropped(group string) uint64
 ```
 
 Dropped returns how many events a redundancy group has dropped because its queue was full.
+
+#### func (Server) DroppedObservations
+
+```go
+func (s *Server) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many calls of the Logger and of the Metrics hooks the server dropped: queued on a full lane, or ended without returning normally. Neither runs on a goroutine of the protocol; each has a lane of its own that holds 1024 calls.
 
 #### func (Server) Enqueue
 

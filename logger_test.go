@@ -5,6 +5,7 @@ package iec60870
 import (
 	"bytes"
 	"context"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"log"
 	"log/slog"
 	"strings"
@@ -61,6 +62,7 @@ func TestStructuredLoggers(t *testing.T) {
 	cl.InfoContext(ctx, "ci", "k", 7)
 	cl.WarnContext(ctx, "cw", "k", 8)
 	cl.ErrorContext(ctx, "ce", "k", 9)
+	lane.Settle()
 	out := buf.String()
 	for _, want := range []string{
 		"level=DEBUG msg=d site=north k=1", "level=INFO msg=i site=north k=2", "level=WARN msg=w site=north k=3",

@@ -19,6 +19,7 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/telecontrol"
 )
 
@@ -506,6 +507,7 @@ func (r *recorder) endedEvents(t *testing.T, n int) []telecontrol.Ended {
 }
 
 func (r *recorder) snapshot() (calls []string, states []error, logs string) {
+	lane.Settle() // the Logger and Metrics run on lanes
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.calls...), append([]error(nil), r.states...), r.logs.String()

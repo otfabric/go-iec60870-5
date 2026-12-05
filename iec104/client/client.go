@@ -21,6 +21,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/tlscert"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -32,9 +33,12 @@ import (
 type Client struct {
 	// running counts the callbacks in progress, for Shutdown.
 	running callback.Running
-	addr    string
-	opts    options
-	log     *logx.Logger
+	// obs is the lane of the Metrics hooks: they never run on a goroutine
+	// of the protocol.
+	obs  lane.Lane
+	addr string
+	opts options
+	log  *logx.Logger
 	// metrics are the metrics of the client as it calls them, through
 	// call; nil without metrics.
 	metrics iec104.Metrics
@@ -183,6 +187,7 @@ func New(addr string, opts ...Option) (*Client, error) {
 	c.workers = lifecycle.NewTail(c.finish)
 	c.tail.Hold() // workers', released when the close is told
 	c.closer = lifecycle.Closer{Tail: c.workers, Stop: c.stopParts, Inside: c.inCallback}
+	c.running.Lanes(c.workers, &c.obs, c.log.Lane())
 	if o.metrics != nil {
 		c.metrics = clientMetrics{c: c, m: o.metrics}
 	}
@@ -829,11 +834,13 @@ func (c *Client) Close() error {
 // Abandoned returns how many of the application's callbacks a Close or
 // Shutdown that stopped waiting for them ([WithDrainTimeout], or its
 // context) left running and are still running; zero once the close has
-// completed.
+// completed. A call of the Logger or Metrics still running when the close completed
+// counts too, until it returns: no close waits for it.
 func (c *Client) Abandoned() int { return c.running.Abandoned() }
 
 // AbandonedTotal returns how many of the application's callbacks were
-// running when a Close or Shutdown first stopped waiting for them.
+// running when a Close or Shutdown first stopped waiting for them, and how
+// many calls of the Logger or Metrics were running when the close completed.
 func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
 
 // shutdownStop is what Close and Shutdown pass to Running.Shutdown.
@@ -955,12 +962,20 @@ func (c *Client) call(name string, f func()) bool {
 	return true
 }
 
-// observeMetrics runs the Metrics or RequestMetrics hook name. One that
+// observeMetrics queues the Metrics or RequestMetrics hook name on the
+// client's lane: it runs on a goroutine of its own, in order, and is
+// dropped, counted, when the lane is full (DroppedObservations). One that
 // panics is logged with its stack and changes nothing else: the client
 // goes on.
 func (c *Client) observeMetrics(name string, f func()) {
-	_ = c.running.Call(c.log, name, f)
+	c.obs.Put(func() { _ = callback.Call(c.log, name, f) })
 }
+
+// DroppedObservations returns how many calls of the Logger and of the
+// Metrics hooks the client dropped: queued on a full lane, or ended
+// without returning normally. Neither runs on a goroutine of the
+// protocol; each has a lane of its own that holds 1024 calls.
+func (c *Client) DroppedObservations() uint64 { return c.obs.Dropped() + c.log.Dropped() }
 
 // abort closes the client after one of its callbacks did not return
 // normally, from any goroutine and without waiting: it may run on one that
@@ -1002,10 +1017,12 @@ func (cm clientMetrics) OnDisconnect(remote net.Addr, err error) {
 }
 
 func (cm clientMetrics) OnFrameSent(remote net.Addr, f apci.Frame, size int) {
+	f.ASDU = bytes.Clone(f.ASDU) // the link reuses it
 	cm.c.observeMetrics("Metrics.OnFrameSent", func() { cm.m.OnFrameSent(remote, f, size) })
 }
 
 func (cm clientMetrics) OnFrameReceived(remote net.Addr, f apci.Frame, size int) {
+	f.ASDU = bytes.Clone(f.ASDU) // the link reuses it
 	cm.c.observeMetrics("Metrics.OnFrameReceived", func() { cm.m.OnFrameReceived(remote, f, size) })
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 )
 
@@ -168,6 +169,7 @@ func testTLSCallbackThatDoesNotReturnNormally(t *testing.T, how string, end func
 			if s := c.State(); s != iec104.StateDisconnected {
 				t.Errorf("state %s", s)
 			}
+			lane.Settle()
 			mu.Lock()
 			text := logs.String()
 			mu.Unlock()

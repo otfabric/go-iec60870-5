@@ -133,9 +133,15 @@ entries carry `remote`; entries of a server session carry `session`,
 `remote` and `group`.
 
 Messages are constants: match on `msg` and the fields, not on formatted
-text. Log calls are made synchronously on the protocol path; keep
-implementations non-blocking. Per-frame debug entries are not built at all
-when a `NewSlogLogger` handler is not enabled for debug.
+text. The logger is never called on the protocol path: each client,
+server and link station queues its entries, up to 1024, and one goroutine
+per logger writes them in order. An entry that finds the queue full is
+dropped and counted (`DroppedObservations()` of a client, server or group,
+`DroppedLogEntries()` of a link station). A logger that blocks delays only
+the entries after it, and `Close` does not wait for it; entries queued
+before `Close` returned may be written after it. `DebugEnabled` is asked
+when the station is made and after each entry. Per-frame debug entries are
+not built at all when the logger is not enabled for debug.
 
 Other adapters: `iec60870.NewStdLogger(logger)` for the standard `log` package
 and `iec60870.NopLogger()`.
@@ -219,12 +225,17 @@ func (m *metrics) OnRequestDone(_ net.Addr, t asdu.TypeID, _ asdu.CommonAddr, d 
 }
 ```
 
-The callbacks run synchronously on the protocol path, from several goroutines
-on a server. They must be safe for concurrent use and must not block. One
-that panics is logged as `callback did not return normally` with its stack
-and changes nothing else: the client or the session goes on. One that ends
-its goroutine (`runtime.Goexit`) ends that connection with
-`iec104.ErrCallbackExited`.
+The callbacks never run on the protocol path. A client or a server queues
+each call, up to 1024, and one goroutine of its own makes them in order, so
+they are called one at a time. A call that finds the queue full is dropped
+and counted (`DroppedObservations()`). One that blocks delays only the calls
+after it; `Close` does not wait for it, and `Close` called from it waits for
+the station as from any other goroutine. The frame given to `OnFrameSent`
+and `OnFrameReceived` is a copy the callback may keep. One that panics is
+logged as `callback did not return normally` with its stack and changes
+nothing else. One that ends its goroutine (`runtime.Goexit`) is logged and
+counted as dropped, and the calls after it go on; the connection is not
+affected.
 
 `RequestMetrics` and `HandlerMetrics` are found by a type assertion on the
 value given to `WithMetrics`. A wrapper around another `Metrics` value

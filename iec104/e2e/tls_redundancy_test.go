@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
 
@@ -215,6 +216,7 @@ func (l *errorLog) Handle(_ context.Context, r slog.Record) error {
 }
 
 func (l *errorLog) has(target error) bool {
+	lane.Settle() // the Logger and Metrics run on lanes
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, err := range l.errs {

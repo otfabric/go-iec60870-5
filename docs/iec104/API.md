@@ -1081,11 +1081,15 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
   the change; "disconnected" follows its last call. A server `Handler` that blocks delays what follows on its session.
   Neither delays acknowledgements or test frames: the protocol machine
   keeps running.
-- `Metrics.OnFrameSent` and `OnFrameReceived`, the logger's per-frame Debug
-  entries and `sec.Config.OnEvent` run on the protocol goroutine of the
-  connection and stop it while they run. `Close` called from them
-  (`Session`, `Server`, `Client`, `Group`) returns at once; the connection
-  ends when they return.
+- `sec.Config.OnEvent` runs on the protocol goroutine of the connection
+  and stops it while it runs. `Close` called from it (`Session`, `Server`,
+  `Client`, `Group`) returns at once; the connection ends when it returns.
+- `Metrics` and the logger run on a goroutine of their own, never on the
+  protocol goroutine: each client and server queues their calls, up to
+  1024, and drops and counts what finds the queue full
+  (`DroppedObservations`). One that blocks delays only the calls after it;
+  `Close` does not wait for it, and `Close` called from it waits for the
+  station.
 - `Close` (`Client`, `Group`, `Session`, `Server`) returns when the last
   callback has returned and none follows; concurrent callers all wait for
   that. `Client.Close` first gives the `Handler` what the connection had
@@ -1117,9 +1121,11 @@ Errors: `ErrInvalidStart`, `ErrInvalidLength`, `ErrInvalidControl`,
   loses its entry and is written once more through `Errorf` as `logger
   did not return normally`; the client, the server and the session go on.
 - A `Metrics`, `RequestMetrics` or `HandlerMetrics` hook or an `Observer`
-  function that panics is logged with its stack and changes nothing. A
-  callback that ends its goroutine (`runtime.Goexit`) closes its
-  connection with `iec104.ErrCallbackExited`, or rejects it.
+  function that panics is logged with its stack and changes nothing. An
+  `Observer` function that ends its goroutine (`runtime.Goexit`) closes its
+  connection with `iec104.ErrCallbackExited`, or rejects it; a `Metrics`
+  hook that does is logged and counted by `DroppedObservations`, and the
+  connection goes on.
 - A server `Handler`, state handler, `WithAccept` filter,
   `WithSecurity` endpoint factory, `sec.Config.OnEvent` of a session's
   endpoint, or callback of the `tls.Config` of `WithTLS` or of a TLS

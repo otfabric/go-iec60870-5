@@ -136,7 +136,8 @@ func WithTLSCertPolicy(p iec104.TLSCertPolicy) Option {
 // WithLogger sets the logger. Nil, the default, disables logging. A call of
 // the logger that does not return normally loses its entry, which is
 // written once more, with the value and the stack, through the logger's
-// Errorf; the server and the session that logged go on.
+// Errorf; the server and the session that logged go on. The logger runs on
+// a goroutine of its own (see [iec60870.Logger]).
 func WithLogger(l iec60870.Logger) Option {
 	return func(o *options) { o.logger = l }
 }
@@ -154,10 +155,11 @@ func WithDrainTimeout(d time.Duration) Option {
 // WithMetrics sets the metrics callbacks. Nil, the default, disables them.
 // The server also uses [iec104.HandlerMetrics] when m implements it,
 // found by a type assertion on m: a wrapper around another Metrics value
-// must implement and forward it, or it is not called. A hook that does not
-// return normally is logged with its stack and changes nothing: the
-// session goes on. One that ends its goroutine (runtime.Goexit) ends the
-// session with [iec104.ErrCallbackExited].
+// must implement and forward it, or it is not called. The hooks run on a
+// goroutine of their own, in order, and are dropped, counted, when 1024
+// wait ([Server.DroppedObservations]; see [iec104.Metrics]). A hook that
+// does not return normally, also one that ends its goroutine
+// (runtime.Goexit), is logged and changes nothing: the session goes on.
 func WithMetrics(m iec104.Metrics) Option {
 	return func(o *options) { o.metrics = m }
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/ft12"
 	"github.com/otfabric/go-iec60870-5/iec103"
 	"github.com/otfabric/go-iec60870-5/iec103/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/serialline"
 	"github.com/otfabric/go-iec60870-5/link"
@@ -139,6 +140,7 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 				t.Errorf("Err = %v, want ErrClosed naming %s", err, name)
 			}
 			_ = c.Close()
+			lane.Settle()
 			mu.Lock()
 			text := logs.String()
 			mu.Unlock()

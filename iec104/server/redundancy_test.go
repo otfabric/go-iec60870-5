@@ -21,6 +21,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // events collects the scaled values a client receives, in order.
@@ -525,6 +526,7 @@ func (w *warnings) Warnf(format string, args ...any) {
 }
 
 func (w *warnings) count() int {
+	lane.Settle() // the Logger and Metrics run on lanes
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.full
@@ -536,6 +538,7 @@ func TestClearEventsEndsOverflow(t *testing.T) {
 	w := &warnings{}
 	srv, _ := serve(t, server.HandlerFunc(confirmAll), server.WithEventQueue(4), server.WithLogger(w))
 	enqueue(t, srv, 1, 6)
+	server.FlushObservations(srv)
 	if w.count() != 1 || srv.Dropped("default") != 2 {
 		t.Fatalf("after the overflow: %d warnings, %d dropped; want 1 and 2", w.count(), srv.Dropped("default"))
 	}
@@ -543,6 +546,7 @@ func TestClearEventsEndsOverflow(t *testing.T) {
 		t.Fatalf("ClearEvents = %d, want 4", n)
 	}
 	enqueue(t, srv, 7, 11)
+	server.FlushObservations(srv)
 	if w.count() != 2 {
 		t.Errorf("%d warnings after the second overflow, want 2", w.count())
 	}

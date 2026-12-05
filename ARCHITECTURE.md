@@ -177,8 +177,12 @@ iec103 servers take a token for the change and its call, which Close
 waits for; the clients report StateClosed after their goroutines have
 ended; the iec102 client tells OnState on a goroutine of its own,
 outside the request slot. Every call of the application's logger goes
-through `internal/logx`, which turns one that does not return normally
-into a lost entry and a report through `Errorf`.
+through `internal/logx`, which queues it on a lane of its own
+(`internal/lane`: a bounded queue of 1024 and a goroutine that runs while
+it is not empty, so that no goroutine of a station calls the logger or
+waits for it; an entry that finds the lane full is dropped and counted)
+and turns one that does not return normally into a lost entry and a
+report through `Errorf`.
 
 Each station counts the application's callbacks in progress (those of its
 Config and the link's OnFrame and OnDiscard; not the logger, and not the
@@ -233,7 +237,7 @@ it, and the station's close completes after it.
 | OnState | the handler goroutine or supervisor (changes to up and down), the goroutine that finishes the close (StateClosed); the iec102 client: a notifier goroutine | one at a time, in the order of the changes, StateClosed last | none; a request of the iec102 client waits for it only within its own context and until the close | not queued: the link answers while it runs | StateClosed is told after every other call has returned |
 | OnRequest, Authorizer (servers) | the handler goroutine, before the Handler | one at a time | the Authorizer's context has no deadline and ends with the close; a decision that allows after it refuses | as the Handler | as the Handler |
 | link `OnFrame`, `OnDiscard`, `OnStopped` | the link's reader or writer; `OnStopped` on the last of them | reader and writer may overlap | none | none | waits for a call in progress |
-| Logger | the caller's goroutine | any | none | none | not counted; a call that does not return normally loses its entry |
+| Logger | the logger's lane, a goroutine of its own | one entry at a time, in order | none | 1024 entries; more are dropped and counted (`DroppedObservations`, `DroppedLogEntries`) | not waited for; a call still running when the close completes is counted (`Abandoned`, `AbandonedTotal`); a call that does not return normally loses its entry |
 
 `iec101/server` holds class 1 and class 2 queues (unbalanced) or a send
 queue (balanced). Control-direction ASDUs are queued to a handler goroutine;

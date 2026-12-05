@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/iec101/client"
 	"github.com/otfabric/go-iec60870-5/iec101/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/serialline"
 	"github.com/otfabric/go-iec60870-5/link"
@@ -241,6 +242,7 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 				} else {
 					_ = s.Close()
 				}
+				lane.Settle()
 				mu.Lock()
 				text := logs.String()
 				mu.Unlock()
@@ -256,11 +258,21 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 type lockedWriter struct {
 	mu *sync.Mutex
 	w  *bytes.Buffer
+	// With seen set, a write that contains on is told on seen, which
+	// holds one: the logger runs on a goroutine of its own.
+	on   string
+	seen chan struct{}
 }
 
 func (l *lockedWriter) Write(b []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.seen != nil && bytes.Contains(b, []byte(l.on)) {
+		select {
+		case l.seen <- struct{}{}:
+		default:
+		}
+	}
 	return l.w.Write(b)
 }
 
