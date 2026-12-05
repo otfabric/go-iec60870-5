@@ -11,6 +11,7 @@ import (
 	"time"
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 )
 
@@ -39,7 +40,8 @@ func (l *heldLogger) Errorf(string, ...any) {
 
 // FlushLogEntries of each link station waits for the entries queued
 // before it: context.DeadlineExceeded while its Logger is held, nil after
-// the release with every entry written. Called from the Logger, it
+// the release with every entry written that was not dropped past the
+// lane's bound and counted in DroppedLogEntries. Called from the Logger, it
 // returns iec60870.ErrFlushFromObserver at once.
 func TestFlushLogEntries(t *testing.T) {
 	for _, kind := range []string{"primary", "secondary", "balanced"} {
@@ -48,13 +50,14 @@ func TestFlushLogEntries(t *testing.T) {
 				release: make(chan struct{}), flushed: make(chan error, 1)}
 			p := &port{log: logx.New(l, "link")}
 			var flush func(context.Context) error
+			var dropped func() uint64
 			switch kind {
 			case "primary":
-				flush = (&Primary{p: p}).FlushLogEntries
+				flush, dropped = (&Primary{p: p}).FlushLogEntries, (&Primary{p: p}).DroppedLogEntries
 			case "secondary":
-				flush = (&Secondary{p: p}).FlushLogEntries
+				flush, dropped = (&Secondary{p: p}).FlushLogEntries, (&Secondary{p: p}).DroppedLogEntries
 			default:
-				flush = (&Balanced{p: p}).FlushLogEntries
+				flush, dropped = (&Balanced{p: p}).FlushLogEntries, (&Balanced{p: p}).DroppedLogEntries
 			}
 			l.flush = flush
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -74,15 +77,22 @@ func TestFlushLogEntries(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("FlushLogEntries with the Logger held = %v, want context.DeadlineExceeded", err)
 			}
+			// The second entry and lane.Length more: one past the bound.
+			for range lane.Length {
+				p.log.Error("flood")
+			}
+			if d := dropped(); d != 1 {
+				t.Errorf("DroppedLogEntries = %d with the Logger held, want 1", d)
+			}
 			close(l.release)
 			if err := flush(ctx); err != nil {
 				t.Errorf("FlushLogEntries after the release = %v", err)
 			}
-			if n := l.entries.Load(); n != 2 {
-				t.Errorf("%d entries written after the Flush, want 2", n)
+			if n := l.entries.Load(); n != 1+lane.Length {
+				t.Errorf("%d entries written after the Flush, want %d", n, 1+lane.Length)
 			}
-			if d := p.log.Dropped(); d != 0 {
-				t.Errorf("%d entries dropped", d)
+			if d := dropped(); d != 1 {
+				t.Errorf("DroppedLogEntries = %d after the Flush, want 1", d)
 			}
 		})
 	}

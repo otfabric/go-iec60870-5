@@ -314,7 +314,8 @@ func TestFlushObservationsFromAnObserver(t *testing.T) {
 }
 
 // Group.FlushObservations waits for the Metrics calls of its connections:
-// context.DeadlineExceeded while one is held, nil after the release.
+// context.DeadlineExceeded while one is held, nil after the release, with
+// nothing dropped.
 func TestGroupFlushObservations(t *testing.T) {
 	leakcheck.Bubble(t, 30*time.Second, func(t *testing.T) {
 		srv, ln := c11Server(t)
@@ -342,6 +343,9 @@ func TestGroupFlushObservations(t *testing.T) {
 		defer cancel()
 		if err := g.FlushObservations(ctx); err != nil {
 			t.Errorf("Group.FlushObservations after the release = %v, want nil", err)
+		}
+		if d, ds := g.DroppedObservations(), g.DroppedSecurityLogEntries(); d != 0 || ds != 0 {
+			t.Errorf("Group DroppedObservations %d, DroppedSecurityLogEntries %d; want 0 and 0", d, ds)
 		}
 		_ = g.Close()
 		_ = srv.Close()

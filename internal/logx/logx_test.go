@@ -78,3 +78,22 @@ func TestStructuredPath(t *testing.T) {
 		t.Errorf("debug entries written at info level:\n%s", out)
 	}
 }
+
+// A logged byte slice is copied when the entry is queued: the caller may
+// reuse it at once, and the entry written on the lane shows what it held
+// at the call.
+func TestByteSlicesCopiedAtTheCall(t *testing.T) {
+	var buf bytes.Buffer
+	l := New(iec60870.NewStdLogger(log.New(&buf, "", 0)), "link")
+	b := []byte{0x68, 0x04}
+	l.Info("frame", "raw", b, "n", 2)
+	b[0], b[1] = 0, 0
+	<-l.Flush()
+	var want bytes.Buffer
+	w := New(iec60870.NewStdLogger(log.New(&want, "", 0)), "link")
+	w.Info("frame", "raw", []byte{0x68, 0x04}, "n", 2)
+	<-w.Flush()
+	if buf.String() != want.String() {
+		t.Errorf("got %q, want %q", buf.String(), want.String())
+	}
+}

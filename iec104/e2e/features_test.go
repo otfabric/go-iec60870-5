@@ -1054,6 +1054,9 @@ func stopDuringEventStream(t *testing.T, p apci.Params) {
 	if d := c.DroppedObservations(); d != 0 {
 		t.Errorf("%d Metrics calls dropped: the record of the wire is incomplete", d)
 	}
+	if d := c.DroppedSecurityLogEntries(); d != 0 {
+		t.Errorf("%d security entries dropped", d)
+	}
 }
 
 // Many requests at once on one connection: every answer goes to the request
