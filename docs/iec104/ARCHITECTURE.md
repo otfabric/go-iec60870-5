@@ -162,14 +162,14 @@ No callback runs under a lock of the station.
 | start handler | one goroutine per client | one call at a time; the call for a newer connection waits in one slot, replacing an older waiting one | ctx ends with its connection or the close | at most one call running; calls that did not run are counted (`StartHandlerSkipped`) | waits for the call in progress (its ctx cancelled) | a call whose connection ended while it waited does not run |
 | switch handler (Group) | the group's notifier | one at a time, in order | `Switchover` waits for it only within its context | not queued | waits for the call in progress | per group |
 | `Dialer`, `tls.Config` callbacks, `TLSCertPolicy` | `Connect` or the reconnect loop; the certificate watch | one connect at a time | the connect's context (bounded by t0) | one dial at a time | waits | each reconnect dials anew |
-| `Metrics`, frame hooks | the link's loop or reader | per connection | none | none: must return soon | waits; `Close` from a hook returns at once | per connection |
+| `Metrics`, frame hooks | the client's or server's metrics lane, a goroutine of its own | one call at a time, in order | none | 1024 calls; more are dropped and counted (`DroppedObservations`) | not waited for; a call still running when the close completes is counted (`Abandoned`, `AbandonedTotal`); `Close` from a hook waits for the station | per client or server |
 | server Handler, state handler | the session's dispatcher | one at a time per session, in protocol order; sessions run concurrently | `Session.Context` ends with the session | 256 events, then the window | waits for every session's call in progress | n/a |
 | accept filter (`WithAccept`) | the connection's admission goroutine | one per pending connection, bounded by `WithMaxPendingConnections` and the share per source | none | the admission bounds | not waited for; counted; an allow after `Close` opens no session | n/a |
 | Authorizer, `Observer` | the session's dispatcher (rejections: the admission goroutine) | as the Handler | the authorizer's ctx ends with the session | as the Handler | as the Handler | n/a |
 | security endpoint factory (`WithSecurity`) | the session's goroutine, outside the group's lock | at most 8 calls per group, one per source | bounded wait | counted budget | not waited for past its bound; counted | n/a |
 | `sec.KeyStore.Save`, `sec.Config.Rand`, `OnEvent` | the goroutine that drives the endpoint | as the session | `SaveTimeout`, `RandTimeout` | abandoned calls counted (`SavesAbandoned`, `RandomAbandoned`) | as the session | n/a |
 | `FileServer` callbacks | the session's dispatcher; an `OnDone` after the session ended, the session's last goroutine | as the Handler | as the Handler | as the Handler | as the Handler | n/a |
-| Logger | the caller's goroutine | any | none | none | not counted; a call that does not return normally loses its entry | - |
+| Logger | the logger's lane, a goroutine of its own | one entry at a time, in order | none | 1024 entries; more are dropped and counted (`DroppedObservations`) | not waited for; a call still running when the close completes is counted (`Abandoned`, `AbandonedTotal`); a call that does not return normally loses its entry | - |
 
 ### Security in the loop
 

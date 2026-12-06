@@ -4,11 +4,13 @@ package callback
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 )
 
@@ -26,6 +28,23 @@ type Running struct {
 	// for callbacks: the close it gave up on and how it counts them.
 	abandoned atomic.Pointer[abandonment]
 	total     atomic.Uint64
+
+	// lanes are the station's observation lanes, which no close waits
+	// for; left are the calls running on them when the close completed.
+	// lanes and has are guarded by lmu: AddLanes adds to them while the
+	// station runs; has holds the lanes of lanes, so that adding one is
+	// O(1).
+	lmu       sync.Mutex
+	lanes     []*lane.Lane
+	has       map[*lane.Lane]struct{}
+	left      atomic.Pointer[[]laneCall]
+	laneTotal atomic.Uint64
+}
+
+// laneCall is a call running on a lane: the lane and its Current.
+type laneCall struct {
+	l  *lane.Lane
+	id uint64
 }
 
 // abandonment is a close that stopped waiting for callbacks.
@@ -174,6 +193,10 @@ func (r *Running) Shutdown(ctx context.Context, log *logx.Logger, s Stop) error 
 // waiting for them left running and are still running: zero once the
 // close has completed.
 func (r *Running) Abandoned() int {
+	return r.abandonedCallbacks() + r.leftOnLanes()
+}
+
+func (r *Running) abandonedCallbacks() int {
 	a := r.abandoned.Load()
 	if a == nil {
 		return 0
@@ -187,8 +210,86 @@ func (r *Running) Abandoned() int {
 }
 
 // AbandonedTotal returns how many callbacks were running when a Shutdown
-// or Close first stopped waiting for them.
-func (r *Running) AbandonedTotal() uint64 { return r.total.Load() }
+// or Close first stopped waiting for them, and how many calls were running
+// on the station's lanes when its close completed (see [Running.Lanes]).
+func (r *Running) AbandonedTotal() uint64 { return r.total.Load() + r.laneTotal.Load() }
+
+// LanesLeft returns the part of Abandoned and of AbandonedTotal that is
+// calls on the station's lanes, for a group that adds up its members'.
+func (r *Running) LanesLeft() (now int, total uint64) {
+	return r.leftOnLanes(), r.laneTotal.Load()
+}
+
+// Lanes makes the calls on ls (the Logger's, Metrics') accounted at the
+// close of the station: tail runs [Running.LeaveLanes] when the close
+// completes. No close waits for a lane. Nil lanes are skipped; call it
+// before the station starts.
+func (r *Running) Lanes(tail interface{ After(func()) }, ls ...*lane.Lane) {
+	r.AddLanes(ls...)
+	tail.After(r.LeaveLanes)
+}
+
+// AddLanes adds lanes to those of [Running.Lanes] while the station runs:
+// the lanes of the security events of an association the station keeps.
+// A lane it has already is not added again, in O(1); nil lanes are
+// skipped.
+// One added after the close completed is not accounted.
+func (r *Running) AddLanes(ls ...*lane.Lane) {
+	r.lmu.Lock()
+	defer r.lmu.Unlock()
+	for _, l := range ls {
+		if _, ok := r.has[l]; l == nil || ok {
+			continue
+		}
+		if r.has == nil {
+			r.has = map[*lane.Lane]struct{}{}
+		}
+		r.has[l] = struct{}{}
+		r.lanes = append(r.lanes, l)
+	}
+}
+
+// LaneList returns the station's lanes, for a group that flushes its
+// members'.
+func (r *Running) LaneList() []*lane.Lane {
+	r.lmu.Lock()
+	defer r.lmu.Unlock()
+	return slices.Clone(r.lanes)
+}
+
+// FlushLanes returns nil once what was queued on the station's lanes
+// before the call has run or been dropped, or ctx.Err() (see
+// lane.WaitAll). No goroutine of the library calls it.
+func (r *Running) FlushLanes(ctx context.Context) error { return lane.WaitAll(ctx, r.LaneList()...) }
+
+// LeaveLanes records the calls running on the station's lanes, once: each
+// is counted in AbandonedTotal, and in Abandoned until it returns.
+func (r *Running) LeaveLanes() {
+	var left []laneCall
+	for _, l := range r.LaneList() {
+		if id := l.Current(); id != 0 {
+			left = append(left, laneCall{l, id})
+		}
+	}
+	if r.left.CompareAndSwap(nil, &left) {
+		r.laneTotal.Add(uint64(len(left)))
+	}
+}
+
+// leftOnLanes returns how many of the calls LeaveLanes recorded still run.
+func (r *Running) leftOnLanes() int {
+	p := r.left.Load()
+	if p == nil {
+		return 0
+	}
+	n := 0
+	for _, c := range *p {
+		if c.l.Current() == c.id {
+			n++
+		}
+	}
+	return n
+}
 
 // Counted returns f counted by r while it runs, for a callback that
 // another package calls on its own goroutine (the link's OnFrame and

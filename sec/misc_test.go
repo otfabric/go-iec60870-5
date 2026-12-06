@@ -106,7 +106,7 @@ func TestLifecycle(t *testing.T) {
 	if !p.b.hasEvent("KEY_STORE_ERR") {
 		t.Error("store error not reported")
 	}
-	for _, ev := range p.b.events {
+	for _, ev := range p.b.evs() {
 		if ev.Mnemonic == "KEY_STORE_ERR" && (ev.Stat != NumStats || ev.Severity != Alarm || ev.Err == nil) {
 			t.Errorf("store event %+v", ev)
 		}

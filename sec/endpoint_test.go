@@ -33,8 +33,15 @@ func (s *station) lastErr() error {
 	return s.errs[len(s.errs)-1]
 }
 
+// evs returns the events told to OnEvent: those queued so far, once the
+// Endpoint's goroutine has told them.
+func (s *station) evs() []Event {
+	<-s.e.events.Flush()
+	return s.events
+}
+
 func (s *station) hasEvent(mnemonic string) bool {
-	for _, e := range s.events {
+	for _, e := range s.evs() {
 		if e.Mnemonic == mnemonic {
 			return true
 		}
@@ -243,7 +250,7 @@ func TestAssociation(t *testing.T) {
 					t.Errorf("%s: statistics %v", s.e.Role(), s.e.Statistics())
 				}
 				if !s.hasEvent("STAS_PROC_SUCC") || !s.hasEvent("SKEY_PROC_SUCC") || len(s.errs) != 0 {
-					t.Errorf("%s: events %v, errs %v", s.e.Role(), s.events, s.errs)
+					t.Errorf("%s: events %v, errs %v", s.e.Role(), s.evs(), s.errs)
 				}
 			}
 			if p.a.e.Status().State != "idle" || p.b.e.Status().State != "session idle" {

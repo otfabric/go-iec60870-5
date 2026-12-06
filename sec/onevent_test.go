@@ -11,6 +11,7 @@ import (
 	"time"
 
 	iec60870 "github.com/otfabric/go-iec60870-5"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 type lockedBuffer struct {
@@ -25,6 +26,7 @@ func (l *lockedBuffer) Write(p []byte) (int, error) {
 }
 
 func (l *lockedBuffer) String() string {
+	lane.Settle() // the Logger and Metrics run on lanes
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
@@ -59,12 +61,13 @@ func TestOnEventPanicChangesNothing(t *testing.T) {
 	p.mustReady()
 	for _, s := range []*station{p.a, p.b} {
 		if !s.hasEvent("STAS_PROC_SUCC") || !s.hasEvent("SKEY_PROC_SUCC") {
-			t.Fatalf("events %+v", s.events)
+			t.Fatalf("events %+v", s.evs())
 		}
 		if st := s.e.Statistics(); st[StatSuccessfulAssociations] != 1 || st[StatSuccessfulSessionKeyChanges] != 1 {
 			t.Fatalf("statistics %v", st)
 		}
 	}
+	lane.Settle()
 	text := logs.String()
 	if !strings.Contains(text, "sec.Config.OnEvent") || !strings.Contains(text, "did not return normally") || !strings.Contains(text, "goroutine ") {
 		t.Fatalf("no log entry with the stack:\n%s", text)

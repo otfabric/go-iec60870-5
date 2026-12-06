@@ -158,6 +158,10 @@ func TestServerWithoutHandlerRejects(t *testing.T) {
 		t.Errorf("states %v", states)
 	}
 	mu.Unlock()
+	// The Logger runs on a lane of its own: wait for what was queued.
+	if err := c.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if logs.Len() == 0 {
 		t.Error("nothing logged")
 	}

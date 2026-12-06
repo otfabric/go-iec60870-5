@@ -467,7 +467,7 @@ WithEventQueue sets how many events each redundancy group buffers for [Server.En
 func WithLogger(l iec60870.Logger) Option
 ```
 
-WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the server and the session that logged go on.
+WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the server and the session that logged go on. The logger runs on a goroutine of its own (see [iec60870.Logger](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#Logger)).
 
 #### func WithMaxPendingConnections
 
@@ -501,7 +501,7 @@ WithMaxSessions limits the number of simultaneous connections. A connection that
 func WithMetrics(m iec104.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks. Nil, the default, disables them. The server also uses [iec104.HandlerMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#HandlerMetrics) when m implements it, found by a type assertion on m: a wrapper around another Metrics value must implement and forward it, or it is not called. A hook that does not return normally is logged with its stack and changes nothing: the session goes on. One that ends its goroutine (runtime.Goexit) ends the session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited).
+WithMetrics sets the metrics callbacks. Nil, the default, disables them. The server also uses [iec104.HandlerMetrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#HandlerMetrics) when m implements it, found by a type assertion on m: a wrapper around another Metrics value must implement and forward it, or it is not called. The hooks run on a goroutine of their own, in order, and are dropped, counted, when 1024 wait ([Server.DroppedObservations](#func-server-droppedobservations); see [iec104.Metrics](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#Metrics)). A hook that does not return normally, also one that ends its goroutine (runtime.Goexit), is logged and changes nothing: the session goes on.
 
 #### func WithObserver
 
@@ -545,7 +545,7 @@ A connection is bound to the association its first security message names once a
 
 With security, an ASDU that is not protected is discarded, the [Handler](#type-handler) sees only the verified application data, and what the station sends waits until the controlling station has established a session. A request that the roles of the association do not permit is answered with a negative confirmation with cause [asdu.CauseNotAuthorized](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#CauseNotAuthorized) before it reaches the Handler. Security can be combined with [WithTLS](#func-withtls).
 
-An association tells its sec.Config.OnEvent of security events on the goroutine of the session that drives it. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing. One that ends its goroutine (runtime.Goexit) ends that session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited); the server goes on serving the others. The factory is given the group and the AIM, so an OnEvent made in it can key the events of its association.
+No goroutine of a session calls sec.Config.OnEvent. A kept association (one a message has authenticated) tells the security events of the connection that carries it in order on a goroutine of its own, and at most sec.EventQueueLength of them wait for it (see [sec.Endpoint.DroppedSecurityEvents](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/sec#Endpoint.DroppedSecurityEvents)). The events of the connections of a group that do not carry an association yet (what their key management reports until a message authenticates them, for an association that is kept or one that is not) are told on one queue of the group, with one goroutine: it holds sec.EventQueueLength events, at most an eighth of them from the connections of one source (an IPv4 address or an IPv6 /64 prefix; the connections without one are one source), and what it drops is counted in [Server.DroppedSecurityEvents](#func-server-droppedsecurityevents). So an OnEvent that blocks holds no session; one held on a kept association's event holds no other association's events, and one held on the group's queue holds the events of connections that do not carry an association yet, never those of a kept association. Each queue keeps its order, not both together: events reported before a message authenticated a connection may be told after later ones of its association, and OnEvent of one Endpoint may run on both goroutines at once. The lane of an association's events is the server's once the association is kept; an association that is not kept leaves nothing with the server. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing, and one that ends its goroutine (runtime.Goexit) loses that event, counted. The server accounts the calls of OnEvent with those of the Logger and the Metrics: [Server.FlushObservations](#func-server-flushobservations) waits for them, and one still running when the close completes is counted in Abandoned and AbandonedTotal. The factory is given the group and the AIM, so an OnEvent made in it can key the events of its association.
 
 newEndpoint is called on a goroutine of its own, never under a lock of the server and never on a connection's goroutines, one call at a time per AIM and at most 8 calls at once per redundancy group, of which the connections of one source (one IPv4 address, or one IPv6 /64 prefix) start at most one, abandoned calls included, until it returns; a message that names another AIM while 8 calls run, or while a call its source started runs, is discarded. A connection waits for the call of its AIM at most for the link parameter t2 and only until it closes; then that message is discarded and the connection goes on. A call still running after t2 is abandoned: until it returns, a message that names its AIM is discarded at once, and the call keeps its place among the 8. What a call returns after every connection waiting for it has stopped waiting is discarded, and the AIM is made again when that station is heard next. Server.Close does not wait for newEndpoint. A newEndpoint that panics or ends its goroutine ends the sessions waiting for it. newEndpoint may call the server, Server.Close included.
 
@@ -796,6 +796,9 @@ RequestEvent is the outcome of one ASDU a controlling station sent.
 type Server struct {
 	// running counts the callbacks in progress, for Shutdown.
 
+	// obs is the lane of the Metrics hooks of every session: they never
+	// run on a goroutine of the protocol.
+
 	// live holds every session whose callbacks may still run: a session
 	// leaves sessions when it ends or is closed, and live only when its
 	// last callback has returned.
@@ -854,7 +857,7 @@ New returns a server that passes received ASDUs to h. A nil h rejects every ASDU
 func (s *Server) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (the drain timeout, or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (the drain timeout, or its context) left running and are still running; zero once the close has completed. A call of the Logger or Metrics still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Server) AbandonedTotal
 
@@ -862,7 +865,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (s *Server) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger or Metrics were running when the close completed.
 
 #### func (Server) Addr
 
@@ -908,6 +911,30 @@ func (s *Server) Dropped(group string) uint64
 
 Dropped returns how many events a redundancy group has dropped because its queue was full.
 
+#### func (Server) DroppedObservations
+
+```go
+func (s *Server) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many calls of the Logger and of the Metrics hooks the server dropped: queued on a full lane, or ended without returning normally. Neither runs on a goroutine of the protocol; each has a lane of its own that holds 1024 calls.
+
+#### func (Server) DroppedSecurityEvents
+
+```go
+func (s *Server) DroppedSecurityEvents() uint64
+```
+
+DroppedSecurityEvents returns how many security events of connections not bound to an association the server did not tell sec.Config.OnEvent ([WithSecurity](#func-withsecurity)). Until a message authenticates a connection for its association, its events are on a queue of its redundancy group with one goroutine, which holds sec.EventQueueLength events, at most an eighth of them from the connections of one source (an IPv4 address or an IPv6 /64 prefix): an event past either is dropped and counted here, and so is one whose OnEvent ends its goroutine. The events of a kept association, of the connection that carries it, are on the queue of its Endpoint and counted by sec.Endpoint.DroppedSecurityEvents. A cumulative total, apart from DroppedObservations and DroppedSecurityLogEntries.
+
+#### func (Server) DroppedSecurityLogEntries
+
+```go
+func (s *Server) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the server dropped: refusals of a request or a connection, by the authorizer, the roles, an admission limit, the accept filter or the TLS certificate policy, ASDUs that the security association discarded, and what binds a connection to an association. They have a queue of their own, with its own goroutine, that holds 256 entries: ordinary entries never take its room, and a Logger call for an ordinary entry that blocks does not hold them. A cumulative total, apart from DroppedObservations.
+
 #### func (Server) Enqueue
 
 ```go
@@ -923,6 +950,14 @@ Enqueue queues an event (spontaneous or periodic data) for every redundancy grou
 In the "default" group with [WithSecurity](#func-withsecurity), only a connection bound to its association is given the queue, and with [WithTLS](#func-withtls), in every group, only a connection with a verified client certificate (see [WithRedundancyGroups](#func-withredundancygroups)). Without WithRedundancyGroups, the first Enqueue logs a warning once when the tls.Config of WithTLS does not require and verify client certificates (and has no GetConfigForClient).
 
 Enqueue never blocks. Compare [Server.Broadcast](#func-server-broadcast), which sends immediately to every started session and buffers nothing.
+
+#### func (Server) FlushObservations
+
+```go
+func (s *Server) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every call of the Logger and of the Metrics hooks that the server queued before the call, and every call of sec.Config.OnEvent of its kept associations and of its connections that do not carry one yet ([WithSecurity](#func-withsecurity)), has been made or dropped and counted (DroppedObservations, DroppedSecurityEvents, sec.Endpoint.DroppedSecurityEvents), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the calls still queued. While it waits it holds no lock of the server and takes no worker: the link goes on sending, acknowledging and timing. A call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger, a Metrics hook or OnEvent, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Server) ListenAndServe
 

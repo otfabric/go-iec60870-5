@@ -88,18 +88,34 @@ type Config struct {
 	Reports map[Stat]StatisticReport
 
 	// OnEvent is called for every security event (a statistic with an
-	// event mnemonic was incremented). It is called without locks held,
-	// on the goroutine that drove the Endpoint, after the call's work is
-	// done, and must not block. It is an observation: one that panics is
-	// logged to Logger with its stack and changes nothing, the call's
-	// result and the other events included. One that ends its goroutine
-	// (runtime.Goexit) ends that goroutine: on an iec104 client or server
-	// it closes that client or ends that session with
-	// iec104.ErrCallbackExited (see their WithSecurity). The event says
-	// nothing of which association it is about: the Endpoint is one
-	// association, so an OnEvent made for each Endpoint (for an iec104
-	// server, in the factory of server.WithSecurity, which is given the
-	// group and the AIM) keys it.
+	// event mnemonic was incremented), in order, on the Endpoint's own
+	// goroutine for security events, after the call that made the event
+	// has released the Endpoint's lock: never on the goroutine that drives
+	// the Endpoint (on an iec104 client or server, the link's), so a slow
+	// OnEvent holds no connection. It may run concurrently with the
+	// application's other callbacks (the Logger, Metrics, handlers) and
+	// with calls of the Endpoint, and must be safe for that. At most
+	// EventQueueLength events wait for it; past that an event is dropped
+	// and counted ([Endpoint.DroppedSecurityEvents]). It is an observation:
+	// one that panics is logged to Logger with its stack and changes
+	// nothing; one that ends its goroutine (runtime.Goexit) loses that
+	// event, counted, and the events behind it are told. Use
+	// [Endpoint.FlushSecurityEvents] (or FlushObservations of the iec104
+	// client or server) to wait, bounded by a context, for the events
+	// queued so far. The event says nothing of which association it is
+	// about: the Endpoint is one association, so an OnEvent made for each
+	// Endpoint (for an iec104 server, in the factory of
+	// server.WithSecurity, which is given the group and the AIM) keys it.
+	//
+	// An iec104 server tells the events of its connections that do not
+	// carry an association yet (what their key management reports before
+	// a message authenticates them) on a queue of its own instead, with
+	// its own goroutine and bound (server.WithSecurity): those are in
+	// order on that queue, the Endpoint's own in order on the Endpoint's,
+	// not across the two, and OnEvent of one Endpoint may run on both
+	// goroutines at once. [Endpoint.FlushSecurityEvents] and
+	// [Endpoint.DroppedSecurityEvents] cover the Endpoint's own queue;
+	// the server's FlushObservations and DroppedSecurityEvents cover its.
 	OnEvent func(Event)
 
 	// Logger receives the log entry of an OnEvent that panicked; nil is

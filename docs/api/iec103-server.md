@@ -376,7 +376,7 @@ New starts a protection equipment station on rw. Close stops it and closes rw wh
 func (s *Server) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed. A call of the Logger still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Server) AbandonedTotal
 
@@ -384,7 +384,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (s *Server) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger were running when the close completed.
 
 #### func (Server) AckCommand
 
@@ -438,6 +438,22 @@ func (s *Server) Done() <-chan struct{}
 
 Done is closed when the station stops: after Close, a transport failure, or a callback that did not return normally. Err tells which.
 
+#### func (Server) DroppedObservations
+
+```go
+func (s *Server) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many entries for Config.Logger the server dropped, its link's included: the Logger runs on a goroutine of its own, never on a goroutine of the protocol, and its queue holds 1024 entries.
+
+#### func (Server) DroppedSecurityLogEntries
+
+```go
+func (s *Server) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the server dropped: requests refused by Config.Authorizer. They have a queue of their own, with its own goroutine, that holds 256 entries: ordinary entries never take its room, and a Logger call for an ordinary entry that blocks does not hold them. A cumulative total, apart from DroppedObservations.
+
 #### func (Server) Err
 
 ```go
@@ -453,6 +469,14 @@ func (s *Server) Event(cause iec103.Cause, fun iec103.FunctionType, inf iec103.I
 ```
 
 Event queues a time-tagged message (ASDU 1) with the station's time as class 1 data.
+
+#### func (Server) FlushObservations
+
+```go
+func (s *Server) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every entry for Config.Logger that the server queued before the call, its link's included, has been written or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the entries still queued. While it waits it holds no lock of the server and stops nothing: the protocol goes on. A Logger call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Server) GenericAnswer
 

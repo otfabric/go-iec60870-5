@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/otfabric/go-iec60870-5/iec103"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/serialline"
 )
 
@@ -28,6 +29,7 @@ func (r *warnRecorder) Warnf(format string, args ...any) {
 }
 
 func (r *warnRecorder) has(s string) bool {
+	lane.Settle() // the Logger and Metrics run on lanes
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, w := range r.warns {
@@ -65,6 +67,7 @@ func TestClass1QueueFull(t *testing.T) {
 	if n := s.Pending(Class1); n != 2 {
 		t.Errorf("class 1 queue %d, want 2", n)
 	}
+	<-s.log.Flush()
 	for _, w := range []string{"identification not queued", "disturbance data not queued"} {
 		if !log.has(w) {
 			t.Errorf("no warning %q in %q", w, log.warns)

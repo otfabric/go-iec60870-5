@@ -23,6 +23,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 func serve(t *testing.T, h server.Handler, opts ...server.Option) (*server.Server, string) {
@@ -745,6 +746,7 @@ func TestHandlerMetricsAndStructuredLog(t *testing.T) {
 		defer m.mu.Unlock()
 		return len(m.types) == 2
 	})
+	lane.Settle() // HandlerMetrics run on the server's lane
 	m.mu.Lock()
 	if m.types[0] != asdu.C_TS_TA_1 || m.types[1] != asdu.C_SC_NA_1 || m.bad {
 		t.Errorf("handler metrics: %v, bad=%v", m.types, m.bad)
@@ -756,6 +758,7 @@ func TestHandlerMetricsAndStructuredLog(t *testing.T) {
 		defer bufMu.Unlock()
 		return strings.Contains(buf.String(), `"msg":"handler panic"`)
 	})
+	lane.Settle()
 	bufMu.Lock()
 	out := buf.String()
 	bufMu.Unlock()

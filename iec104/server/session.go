@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/link"
+	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
@@ -129,7 +131,7 @@ func newSession(srv *Server, conn net.Conn, grp *group) *Session {
 	}
 	if grp.assoc != nil {
 		src, _ := sourceOf(conn.RemoteAddr())
-		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, call: s.call, closing: s.closing,
+		s.sec = &route{set: grp.assoc, log: s.log, abort: s.abort, closing: s.closing,
 			bound: func() { s.group.bound(s) }, source: src}
 		cfg.Security, cfg.NotReady = s.sec, sec.ErrNotReady
 	}
@@ -190,10 +192,12 @@ func (s *Session) closing() <-chan struct{} {
 	return nil
 }
 
-// observeMetrics runs the Metrics hook name. One that panics is logged
-// with its stack and changes nothing else: the session goes on.
+// observeMetrics queues the Metrics hook name on the server's lane: it
+// runs on a goroutine of its own, in order, and is dropped, counted, when
+// the lane is full. One that panics is logged with its stack and changes
+// nothing else: the session goes on.
 func (s *Session) observeMetrics(name string, f func()) {
-	_ = s.srv.running.Call(s.log, name, f)
+	s.srv.obs.Put(func() { _ = callback.Call(s.log, name, f) })
 }
 
 // abort ends the session from any of its goroutines without waiting:
@@ -224,10 +228,12 @@ func (sm sessionMetrics) OnDisconnect(remote net.Addr, err error) {
 }
 
 func (sm sessionMetrics) OnFrameSent(remote net.Addr, f apci.Frame, size int) {
+	f.ASDU = bytes.Clone(f.ASDU) // the link reuses it
 	sm.s.observeMetrics("Metrics.OnFrameSent", func() { sm.m.OnFrameSent(remote, f, size) })
 }
 
 func (sm sessionMetrics) OnFrameReceived(remote net.Addr, f apci.Frame, size int) {
+	f.ASDU = bytes.Clone(f.ASDU) // the link reuses it
 	sm.s.observeMetrics("Metrics.OnFrameReceived", func() { sm.m.OnFrameReceived(remote, f, size) })
 }
 
@@ -289,10 +295,8 @@ func (s *Session) onASDU(raw []byte) {
 		return
 	}
 	if ep := s.Security(); ep != nil && !ep.PermitsASDU(a) {
-		if !s.call(onEvent, func() { ep.Refused(a.Type) }) {
-			return // the security event handler ended the session
-		}
-		s.log.Warn("request not permitted by the roles of the controlling station", "asdu", a.String())
+		ep.Refused(a.Type)
+		s.log.Security().Warn("request not permitted by the roles of the controlling station", "asdu", a.String())
 		s.observe(seq, a, OutcomeNotPermitted, sec.ErrNotPermitted)
 		_ = s.Reply(a, asdu.CauseNotAuthorized, true)
 		return
@@ -314,7 +318,9 @@ func (s *Session) onASDU(raw []byte) {
 	if hm, ok := o.metrics.(iec104.HandlerMetrics); ok {
 		begin := time.Now()
 		defer func() {
-			s.observeMetrics("HandlerMetrics.OnHandled", func() { hm.OnHandled(s.conn.RemoteAddr(), a.Type, a.Cause, time.Since(begin)) })
+			// The hook runs later, on the server's lane: it gets copies.
+			remote, t, cause, d := s.conn.RemoteAddr(), a.Type, a.Cause, time.Since(begin)
+			s.observeMetrics("HandlerMetrics.OnHandled", func() { hm.OnHandled(remote, t, cause, d) })
 		}()
 	}
 	defer func() {

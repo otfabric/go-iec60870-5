@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // SecondaryHandler is the user of a secondary station: it receives the
@@ -147,6 +148,23 @@ func (s *Secondary) NoReplyDropped() uint64 { return s.dropped.Load() }
 // Err returns the error that stopped the station, if any (see
 // [Primary.Err]).
 func (s *Secondary) Err() error { return s.p.err() }
+
+// DroppedLogEntries returns how many entries for Config.Logger the
+// station dropped: the Logger runs on a goroutine of its own, never on
+// the reader or the writer, and its queue holds 1024 entries.
+func (s *Secondary) DroppedLogEntries() uint64 { return s.p.log.Dropped() }
+
+// FlushLogEntries returns nil once every entry for Config.Logger that the
+// station queued before the call has been written or dropped and counted
+// (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works
+// after the station stopped. While it waits it holds no lock of the
+// station and stops nothing: the reader and the writer go on. A Logger
+// call that does not return is waited for only until ctx ends. Called from
+// the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
+// goroutine of this module calls it.
+func (s *Secondary) FlushLogEntries(ctx context.Context) error {
+	return lane.WaitAll(ctx, s.p.log.Lanes()...)
+}
 
 func (s *Secondary) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle {

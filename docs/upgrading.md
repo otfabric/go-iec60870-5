@@ -3,6 +3,85 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.24.0
+
+Every client, server, group and link station.
+
+- **The Logger and the IEC 104 Metrics run on a goroutine of their own,
+  behind a queue of 1024 entries.** Nothing to change unless your code
+  reads a log entry or a Metrics count right after the call that produced
+  it: the entry may not be written yet, so wait for it. Entries that find
+  the queue full are dropped; `DroppedObservations()` (clients, servers,
+  groups) and `DroppedLogEntries()` (link stations) count them. Entries
+  queued before `Close` returned may be written after it, so a logger
+  whose sink you close after `Close` should accept a late call. A call of
+  the Logger or Metrics still running when the close completes is counted
+  in `AbandonedTotal()`, and in `Abandoned()` until it returns.
+
+  To have every entry and Metrics call made before you read the log or
+  the counts, or close the logger's sink, call `FlushObservations` after
+  `Close` (`FlushLogEntries` on a link station), with a context of your
+  own that bounds the wait: a Logger or Metrics method that does not
+  return holds it until that context ends. Do not call it from a Logger
+  or Metrics method; there it returns `iec60870.ErrFlushFromObserver`.
+
+  ```go
+  _ = c.Close()
+  ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+  defer cancel()
+  if err := c.FlushObservations(ctx); err != nil {
+      log.Printf("log entries or Metrics calls still queued: %v", err)
+  }
+  if n := c.DroppedObservations(); n > 0 {
+      log.Printf("%d log entries or Metrics calls dropped", n)
+  }
+  ```
+
+- **Security entries have a queue of their own: the Logger is called on
+  two goroutines at once, in order per kind.** Refusals of a request or a
+  connection, TLS certificate refusals and the other security entries
+  (OBSERVABILITY.md lists them) are written on their own goroutine, from a
+  queue of 256 that ordinary entries cannot fill;
+  `DroppedSecurityLogEntries()` counts what it dropped. Nothing to change
+  if your Logger is safe for concurrent use, as a `slog.Handler` behind
+  `iec60870.NewSlogLogger` is. A Logger that is not must take a lock; one
+  that needs the entries of both kinds in one order must order them by
+  time or by the fields.
+
+  ```go
+  if n := srv.DroppedSecurityLogEntries(); n > 0 {
+      alert("%d security log entries dropped", n)
+  }
+  ```
+
+- **`sec.Config.OnEvent` is called on a goroutine of its own, after the
+  call that made the event.** Each `sec.Endpoint` tells its security
+  events in order on its own goroutine for them, never on the IEC 104
+  link's, so an `OnEvent` that blocks no longer holds a session or a
+  client. It may now run at the same time as your Logger, Metrics and
+  handlers: make it safe for concurrent use. At most 256 events
+  (`sec.EventQueueLength`) wait for it; `Endpoint.DroppedSecurityEvents()`
+  counts the ones dropped, and those of an `OnEvent` that ended its
+  goroutine, which no longer ends the session or closes the client. To
+  read what `OnEvent` recorded, wait for it first, with a context that
+  bounds the wait: `FlushObservations` of the client or server covers the
+  events of its endpoints, `Endpoint.FlushSecurityEvents` those of one
+  Endpoint. An IEC 104 server tells the events of connections that do not
+  carry an association yet on a queue of their redundancy group, with
+  its own goroutine and bound; `Server.DroppedSecurityEvents()` counts
+  what it drops, and `FlushObservations` waits for it.
+
+  ```go
+  ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+  defer cancel()
+  if err := ep.FlushSecurityEvents(ctx); err != nil {
+      log.Printf("security events still queued: %v", err)
+  }
+  if n := ep.DroppedSecurityEvents(); n > 0 {
+      alert("%d security events dropped", n)
+  }
+  ```
+
 ## v0.22.0
 
 The IEC 101 client.

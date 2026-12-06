@@ -208,7 +208,7 @@ func (s *Server) authorize(f func(context.Context, Request) error, seq uint64, m
 	normal = true
 	switch {
 	case cerr != nil:
-		s.log.Warn("request refused: the authorizer did not return normally", "asdu", m.a.String())
+		s.log.Security().Warn("request refused: the authorizer did not return normally", "asdu", m.a.String())
 		s.observe(seq, m, OutcomeFailed, errAuthorizerPanicked)
 		s.refuse(m.a, nil)
 		return false
@@ -216,7 +216,7 @@ func (s *Server) authorize(f func(context.Context, Request) error, seq uint64, m
 		s.observe(seq, m, OutcomeEnded, iec103.ErrDecisionEnded)
 		return false
 	case derr != nil:
-		s.log.Info("request refused by the authorizer", "asdu", m.a.String(), "error", derr)
+		s.log.Security().Info("request refused by the authorizer", "asdu", m.a.String(), "error", derr)
 		s.observe(seq, m, OutcomeRefused, derr)
 		s.refuse(m.a, derr)
 		return false

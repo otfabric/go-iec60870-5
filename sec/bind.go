@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/secbind"
 )
 
@@ -30,18 +31,27 @@ import (
 // Key Change follows on it.
 
 func init() {
-	secbind.ReceiveAs = func(ep, owner any, now time.Time, raw []byte) ([]byte, [][]byte, bool, error) {
+	secbind.ReceiveAs = func(ep, owner any, now time.Time, raw []byte, events func(func()) bool) ([]byte, [][]byte, bool, error) {
 		e, ok := ep.(*Endpoint)
 		if !ok || e == nil {
 			return nil, nil, false, fmt.Errorf("%w: not an endpoint", ErrConfig)
 		}
-		return e.receiveAs(owner, now, raw)
+		return e.receiveAs(owner, now, raw, events)
+	}
+	secbind.Events = func(ep any) *lane.Lane {
+		if e, ok := ep.(*Endpoint); ok && e != nil {
+			return &e.events
+		}
+		return nil
 	}
 }
 
 // receiveAs is [Endpoint.Receive] for a connection owner that does not
-// carry the association; bound reports that owner carries it now.
-func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte) (data []byte, out [][]byte, bound bool, err error) {
+// carry the association; bound reports that owner carries it now. The
+// security events of the call go to events, when it is not nil, unless
+// the call binds owner: then they go to the Endpoint's own queue, as those
+// of the connection that carries the association.
+func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte, events func(func()) bool) (data []byte, out [][]byte, bound bool, err error) {
 	// Random data is prepared for the connection that carries the
 	// association only: a candidate's challenge data comes from
 	// crypto/rand (random.go), and what it receives starts no fill.
@@ -50,11 +60,13 @@ func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte) (data []byte,
 	}
 	e.mu.Lock()
 	defer e.unlock()
+	e.sink = events
 	e.clock = now
 	if e.cfg.Role != Controlled {
 		return nil, nil, false, fmt.Errorf("%w: only a controlled station binds connections to a shared association", ErrConfig)
 	}
 	if e.up && e.owner == owner {
+		e.sink = nil
 		data, out, err = e.receive(now, raw)
 		return data, e.flushReports(now, out), true, err
 	}
@@ -76,6 +88,7 @@ func (e *Endpoint) receiveAs(owner any, now time.Time, raw []byte) (data []byte,
 		return data, out, false, err
 	}
 	delete(e.cands, owner)
+	e.sink = nil
 	e.takeOver(c, owner, now)
 	// The association has a connection now: its own random data is
 	// prepared for what comes next.

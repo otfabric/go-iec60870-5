@@ -228,6 +228,16 @@ Package `sec` (IEC 62351-5) has its own sentinels. They are usually wrapped with
   still running, and it wraps the context's error, so
   `errors.Is(err, context.DeadlineExceeded)` holds. The close completes
   when those callbacks return.
+- **FlushObservations** (every client, group and server of each standard)
+  and **FlushLogEntries** (`link.Primary`, `link.Secondary`,
+  `link.Balanced`) wait for the queued Logger and Metrics calls, and on an
+  IEC 104 client or server for the `sec.Config.OnEvent` calls of its
+  endpoints, until their context ends, then return its error
+  (`context.DeadlineExceeded`, `context.Canceled`);
+  **`sec.Endpoint.FlushSecurityEvents`** does the same for one Endpoint's
+  events. Called from a Logger, Metrics or `OnEvent` method they return
+  `iec60870.ErrFlushFromObserver` at once, without waiting: those calls run
+  in order on one goroutine, which the flush would wait for.
 
 ## Retries
 

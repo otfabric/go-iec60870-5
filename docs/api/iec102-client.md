@@ -90,7 +90,7 @@ New starts a controlling station on rw. Close stops it and closes rw when it is 
 func (c *Client) Abandoned() int
 ```
 
-Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed.
+Abandoned returns how many of the application's callbacks a Close or Shutdown that stopped waiting for them (Config.DrainTimeout, or its context) left running and are still running; zero once the close has completed. A call of the Logger still running when the close completed counts too, until it returns: no close waits for it.
 
 #### func (Client) AbandonedTotal
 
@@ -98,7 +98,7 @@ Abandoned returns how many of the application's callbacks a Close or Shutdown th
 func (c *Client) AbandonedTotal() uint64
 ```
 
-AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them.
+AbandonedTotal returns how many of the application's callbacks were running when a Close or Shutdown first stopped waiting for them, and how many calls of the Logger were running when the close completed.
 
 #### func (Client) Close
 
@@ -128,6 +128,22 @@ func (c *Client) Done() <-chan struct{}
 
 Done is closed when the station stops: after Close, when the transport fails, or when a callback did not return normally. Err tells which.
 
+#### func (Client) DroppedObservations
+
+```go
+func (c *Client) DroppedObservations() uint64
+```
+
+DroppedObservations returns how many entries for Config.Logger the client dropped, its link's included: the Logger runs on a goroutine of its own, never on a goroutine of the protocol, and its queue holds 1024 entries.
+
+#### func (Client) DroppedSecurityLogEntries
+
+```go
+func (c *Client) DroppedSecurityLogEntries() uint64
+```
+
+DroppedSecurityLogEntries returns how many security entries for the Logger the client dropped, a cumulative total apart from DroppedObservations. The client writes none at present: the refusals of its controlled station reach it as negative confirmations. Security entries have a queue of their own, with its own goroutine, that holds 256 entries.
+
 #### func (Client) Err
 
 ```go
@@ -135,6 +151,14 @@ func (c *Client) Err() error
 ```
 
 Err returns the error that stopped the station: the transport's, or that of a callback that did not return normally (wrapping [iec102.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec102#ErrClosed)); nil while it runs or after Close.
+
+#### func (Client) FlushObservations
+
+```go
+func (c *Client) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations returns nil once every entry for Config.Logger that the client queued before the call, its link's included, has been written or dropped and counted (DroppedObservations), or ctx.Err() when ctx ends first. It also works after Close, which does not wait for the entries still queued. While it waits it holds no lock of the client and stops nothing: the protocol goes on. A Logger call that does not return is waited for only until ctx ends; one still running when the close completed is counted in Abandoned and AbandonedTotal. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Client) HandlerDropped
 

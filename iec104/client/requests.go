@@ -469,8 +469,10 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 	rm, _ := c.opts.metrics.(iec104.RequestMetrics)
 	remote := c.remoteAddr()
 	begin := time.Now()
+	// The hooks run later, on the client's lane: they get copies.
+	t, ca := req.Type, req.CommonAddr
 	if rm != nil {
-		c.observeMetrics("RequestMetrics.OnRequest", func() { rm.OnRequest(remote, req.Type, req.CommonAddr) })
+		c.observeMetrics("RequestMetrics.OnRequest", func() { rm.OnRequest(remote, t, ca) })
 	}
 
 	attempts := 1
@@ -490,7 +492,8 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 		c.log.WarnContext(ctx, "request failed, retrying", "type", req.Type.String(),
 			"ca", req.CommonAddr, "attempt", i, "retry_in", pause.String(), "error", err)
 		if rm != nil {
-			c.observeMetrics("RequestMetrics.OnRetry", func() { rm.OnRetry(remote, req.Type, req.CommonAddr, i, err) })
+			n, aerr := i, err
+			c.observeMetrics("RequestMetrics.OnRetry", func() { rm.OnRetry(remote, t, ca, n, aerr) })
 		}
 		timer := time.NewTimer(pause)
 		select {
@@ -507,7 +510,8 @@ func (c *Client) run(ctx context.Context, req *asdu.ASDU, idempotent bool, attem
 
 	elapsed := time.Since(begin)
 	if rm != nil {
-		c.observeMetrics("RequestMetrics.OnRequestDone", func() { rm.OnRequestDone(remote, req.Type, req.CommonAddr, elapsed, err) })
+		derr := err
+		c.observeMetrics("RequestMetrics.OnRequestDone", func() { rm.OnRequestDone(remote, t, ca, elapsed, derr) })
 	}
 	if c.log.DebugEnabled() {
 		kv := []any{"type", req.Type.String(), "ca", req.CommonAddr, "duration", elapsed.String()}

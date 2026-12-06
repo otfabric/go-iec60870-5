@@ -161,7 +161,7 @@ func (e *Endpoint) runFill(f *randFill) {
 		case err != nil:
 			clear(buf)
 			e.randRetry = time.Now().Add(e.cfg.Settings.RandTimeout)
-			e.events = append(e.events, Event{Stat: NumStats, Mnemonic: "RANDOM_SOURCE_ERR", Severity: Alarm,
+			e.pendingEvents = append(e.pendingEvents, Event{Stat: NumStats, Mnemonic: "RANDOM_SOURCE_ERR", Severity: Alarm,
 				Err: fmt.Errorf("%w: %w", ErrRandomSource, err)})
 		case stale:
 			clear(buf)
@@ -174,7 +174,7 @@ func (e *Endpoint) runFill(f *randFill) {
 		e.unlock()
 		close(f.done)
 	}()
-	if cerr := callback.Call(e.log, "sec.Config.Rand", func() { _, err = io.ReadFull(e.cfg.Rand, buf) }); cerr != nil {
+	if cerr := callback.Call(e.log.Security(), "sec.Config.Rand", func() { _, err = io.ReadFull(e.cfg.Rand, buf) }); cerr != nil {
 		err = cerr
 	}
 	normal = true

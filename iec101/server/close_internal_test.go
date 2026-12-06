@@ -15,6 +15,7 @@ import (
 	iec60870 "github.com/otfabric/go-iec60870-5"
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/iec101"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 )
 
@@ -31,6 +32,7 @@ func (w *syncBuffer) Write(p []byte) (int, error) {
 }
 
 func (w *syncBuffer) String() string {
+	lane.Settle() // the Logger and Metrics run on lanes
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.b.String()
@@ -106,6 +108,8 @@ func TestCloseReportsWhatIsQueued(t *testing.T) {
 				t.Errorf("outcomes %v, want one dropped and one undecodable", outcomes)
 			}
 			mu.Unlock()
+			<-s.log.Flush()
+			lane.Settle()
 			out := logs.String()
 			if !strings.Contains(out, "ASDUs dropped at close") || !strings.Contains(out, "received=1") {
 				t.Errorf("Warn entry missing or without the queued ASDUs:\n%s", out)

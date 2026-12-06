@@ -151,6 +151,7 @@ func TestLoggerThatDoesNotReturnNormally(t *testing.T) {
 			if !returns(func() { tc.do(t, l) }) {
 				t.Fatalf("the logger's %s did not return normally through the call", tc.method)
 			}
+			<-l.Flush()
 			text := s.text()
 			if strings.Contains(text, "entry") != (tc.want != "") || !strings.Contains(text, tc.want) {
 				t.Errorf("lines:\n%s\nwant the entry only as %q", text, tc.want)

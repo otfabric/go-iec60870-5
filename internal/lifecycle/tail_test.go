@@ -146,3 +146,29 @@ func TestCloserBeginFinishesInline(t *testing.T) {
 		t.Errorf("Finishing during finish = %v, after = %v", inside, tl.Finishing())
 	}
 }
+
+// After runs once the close completes: after finish, before Done.
+func TestTailAfter(t *testing.T) {
+	var order []string
+	tail := NewTail(func() { order = append(order, "finish") })
+	if tail.HasAfter() {
+		t.Error("HasAfter before After")
+	}
+	tail.After(func() {
+		select {
+		case <-tail.Done():
+			order = append(order, "after Done")
+		default:
+			order = append(order, "after")
+		}
+	})
+	if !tail.HasAfter() {
+		t.Error("HasAfter after After")
+	}
+	tail.Close()
+	tail.Finish()
+	<-tail.Done()
+	if len(order) != 2 || order[0] != "finish" || order[1] != "after" {
+		t.Errorf("order %v, want [finish after]", order)
+	}
+}

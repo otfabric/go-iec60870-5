@@ -68,9 +68,11 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   default refusal is the mirror with the P/N bit set.
 - A callback that ends its goroutine (`runtime.Goexit`) cannot be stopped;
   the library ends what that goroutine served (the session or the station),
-  so an `Observer` function, a `Metrics` hook, an `OnRequest` or a
-  `sec.Config.OnEvent` that calls it ends a session or stops a station
-  although a panic in it changes nothing.
+  so an `Observer` function, an `OnRequest` or a `sec.Config.OnEvent`
+  that calls it ends a session or stops a station although a panic in it
+  changes nothing. A logger or an IEC 104 `Metrics` hook runs on a lane of
+  its own: one that calls it loses that call, which is counted as dropped,
+  and the lane goes on.
 
 ## IEC 60870-5-101
 

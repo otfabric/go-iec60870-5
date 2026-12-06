@@ -19,6 +19,7 @@ import (
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/iec104/apci"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 )
 
@@ -106,6 +107,9 @@ func TestMetricsThatDoNotReturnNormally(t *testing.T) {
 			if err := c.failure(); err != nil {
 				t.Errorf("failure %v, want none", err)
 			}
+			<-c.obs.Flush()
+			<-c.log.Flush()
+			lane.Settle()
 			mu.Lock()
 			text := logs.String()
 			mu.Unlock()

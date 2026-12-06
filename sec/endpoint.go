@@ -4,6 +4,7 @@ package sec
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/x509"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/otfabric/go-iec60870-5/asdu"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 )
 
@@ -91,9 +93,11 @@ type Status struct {
 // Session Key Change and Secure Data state machines of either role.
 //
 // It does no I/O of its own and keeps no protocol time of its own: the
-// caller passes the time. The application code it calls, Config.Store's
-// Save and a configured Config.Rand, runs on goroutines of the Endpoint,
-// never under its lock, and the call that needs it waits at most
+// caller passes the time. The application code it calls runs on
+// goroutines of the Endpoint, never under its lock: Config.OnEvent on one
+// of its own that no call waits for (see [Config].OnEvent), and
+// Config.Store's Save and a configured Config.Rand on goroutines that the
+// call that needs them waits for at most
 // Settings.SaveTimeout or Settings.RandTimeout of wall-clock time (see
 // [KeyStore] and [Config].Rand). The caller reports the
 // connection with [Endpoint.Up] and [Endpoint.Down], passes every received
@@ -108,18 +112,24 @@ type Status struct {
 //
 // An Endpoint is safe for concurrent use.
 type Endpoint struct {
-	mu     sync.Mutex
-	cfg    Config
-	log    *logx.Logger // for an OnEvent that panics
-	priv   *ecdh.PrivateKey
-	curve  Curve
-	reasm  reassembler
-	seq    uint8 // ASC sequence number of the next segment sent
-	up     bool
-	owner  any
-	clock  time.Time // the latest time the caller passed
-	stats  Statistics
-	events []Event
+	mu  sync.Mutex
+	cfg Config
+	log *logx.Logger // for an OnEvent that panics
+	// events runs Config.OnEvent, in order, on a goroutine of its own.
+	events        lane.Lane
+	priv          *ecdh.PrivateKey
+	curve         Curve
+	reasm         reassembler
+	seq           uint8 // ASC sequence number of the next segment sent
+	up            bool
+	owner         any
+	clock         time.Time // the latest time the caller passed
+	stats         Statistics
+	pendingEvents []Event // told to OnEvent when the lock is released
+	// sink, when set, queues the events collected meanwhile in place of
+	// events: those of a connection that does not carry the association
+	// (receiveAs), on the queue its station keeps for such connections.
+	sink func(func()) bool
 
 	// statistic reports (controlled station)
 	reported  Statistics // the value last reported
@@ -219,6 +229,7 @@ func New(cfg Config) (*Endpoint, error) {
 		return nil, err
 	}
 	e := &Endpoint{cfg: cfg, changed: make(chan struct{}), log: logx.New(cfg.Logger, "sec", "association", cfg.AssociationID)}
+	e.events.Max = EventQueueLength
 	e.reasm = reassembler{p: cfg.Params, discarded: func() { e.inc(StatDiscardedMessages, nil) }}
 	if cfg.Identity != nil {
 		e.curve, e.priv, _ = cfg.Identity.check()
@@ -276,26 +287,61 @@ func (e *Endpoint) notify() {
 	e.changed = make(chan struct{})
 }
 
-// unlock releases the lock, delivers the events collected meanwhile and
-// then saves a State staged meanwhile, waiting for that at most
-// Settings.SaveTimeout (persist.go). The save is settled also when
-// OnEvent ends the goroutine.
+// unlock releases the lock, queues the events collected meanwhile for
+// OnEvent and then saves a State staged meanwhile, waiting for that at
+// most Settings.SaveTimeout (persist.go).
 func (e *Endpoint) unlock() {
 	job := e.nextSave()
 	e.startFill()
-	ev := e.events
-	e.events = nil
+	ev := e.pendingEvents
+	e.pendingEvents = nil
+	put := e.events.Put
+	if e.sink != nil {
+		put, e.sink = e.sink, nil
+	}
 	e.mu.Unlock()
 	if job != nil {
 		defer e.await(job)
 	}
 	if f := e.cfg.OnEvent; f != nil {
 		for _, x := range ev {
-			// An observation: a panic changes nothing (OBS-R02).
-			_ = callback.Call(e.log, "sec.Config.OnEvent", func() { f(x) })
+			// An observation, on the Endpoint's goroutine for events (or
+			// the station's, see sink), never on the caller's; a panic
+			// changes nothing (OBS-R02).
+			put(func() { _ = callback.Call(e.log.Security(), "sec.Config.OnEvent", func() { f(x) }) })
 		}
 	}
 }
+
+// EventQueueLength is the number of security events an Endpoint holds for
+// Config.OnEvent; past it an event is dropped and counted
+// ([Endpoint.DroppedSecurityEvents]). A security event follows a key
+// management procedure, a refused request or a discarded message of one
+// association, so an OnEvent that keeps up leaves the queue nearly empty;
+// the bound keeps the memory of one that stopped or fell behind small.
+// The queue holds security events only: no log entry or Metrics call
+// takes its room or runs before them.
+const EventQueueLength = 256
+
+// DroppedSecurityEvents returns how many security events the Endpoint did
+// not tell Config.OnEvent: those dropped because EventQueueLength were
+// queued, and those whose OnEvent ended its goroutine (runtime.Goexit).
+// A cumulative total. The events an iec104 server queues on its own
+// queue for connections that do not carry the association are counted by
+// the server (see [Config].OnEvent).
+func (e *Endpoint) DroppedSecurityEvents() uint64 { return e.events.Dropped() }
+
+// FlushSecurityEvents returns nil once every security event the Endpoint
+// queued before the call has been told to Config.OnEvent or dropped and
+// counted (DroppedSecurityEvents), or ctx.Err() when ctx ends first. While
+// it waits it holds no lock of the Endpoint and stops nothing. An OnEvent
+// that does not return is waited for only until ctx ends, so call it with
+// a context that bounds the wait. Called from OnEvent, or from a Logger or
+// Metrics method of a station, it returns [iec60870.ErrFlushFromObserver]
+// at once. No goroutine of this module calls it; FlushObservations of an
+// iec104 client or server waits for the events of its endpoints too, and
+// for those a server queues on its own (see [Config].OnEvent).
+func (e *Endpoint) FlushSecurityEvents(ctx context.Context) error { return e.events.Wait(ctx) }
 
 func (e *Endpoint) inc(s Stat, err error) {
 	if p := e.parent; p != nil {
@@ -315,7 +361,7 @@ func (e *Endpoint) inc(s Stat, err error) {
 		e.due[s] = true
 	}
 	if name, sev, ok := s.Event(); ok {
-		e.events = append(e.events, Event{Stat: s, Mnemonic: name, Severity: sev, Count: e.stats[s], Err: err})
+		e.pendingEvents = append(e.pendingEvents, Event{Stat: s, Mnemonic: name, Severity: sev, Count: e.stats[s], Err: err})
 	}
 }
 

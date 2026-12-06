@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec101"
 	"github.com/otfabric/go-iec60870-5/iec101/client"
 	"github.com/otfabric/go-iec60870-5/iec101/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 )
 
@@ -42,10 +43,11 @@ func TestCloseReportsAcceptedCommandsAsDropped(t *testing.T) {
 			var dropped []server.RequestEvent
 			var logs bytes.Buffer
 			var confirmations atomic.Int32
+			warned := make(chan struct{}, 1)
 			p := params(mode)
 			c, s, _, _ := stations(t, mode, func(cc *client.Config, sc *server.Config) {
 				sc.NoEndOfInit = true
-				sc.Logger = iec60870.NewStdLogger(log.New(&lockedWriter{mu: &mu, w: &logs}, "", 0))
+				sc.Logger = iec60870.NewStdLogger(log.New(&lockedWriter{mu: &mu, w: &logs, on: "ASDUs dropped at close", seen: warned}, "", 0))
 				sc.Handler = server.HandlerFunc(func(s *server.Server, a *asdu.ASDU) {
 					if handled.Add(1) == 1 {
 						close(inHandler)
@@ -95,8 +97,10 @@ func TestCloseReportsAcceptedCommandsAsDropped(t *testing.T) {
 			if k := confirmations.Load(); k != 0 {
 				t.Errorf("%d confirmations sent, want 0", k)
 			}
+			recv(t, warned, "the Warn entry for the dropped ASDUs")
+			// The logger shares mu: settle it before taking mu.
+			lane.Settle()
 			mu.Lock()
-			defer mu.Unlock()
 			if len(dropped) != n {
 				t.Fatalf("%d ASDUs reported dropped, want %d: %+v", len(dropped), n, dropped)
 			}
@@ -115,6 +119,7 @@ func TestCloseReportsAcceptedCommandsAsDropped(t *testing.T) {
 			if k := strings.Count(logs.String(), "ASDUs dropped at close"); k != 1 {
 				t.Errorf("%d Warn entries for the dropped ASDUs, want 1:\n%s", k, logs.String())
 			}
+			mu.Unlock()
 			if err := c.Close(); err != nil {
 				t.Fatal(err)
 			}

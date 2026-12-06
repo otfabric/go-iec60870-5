@@ -303,3 +303,17 @@ func TestEndpointFactoryPanicEndsTheSession(t *testing.T) {
 		t.Fatalf("%d associations kept and %d pending after the factory failed", kept, pending)
 	}
 }
+
+// A session not bound to an association has no timers of the security:
+// Tick returns nothing and Deadline is zero.
+func TestUnboundSessionHasNoSecurityTimers(t *testing.T) {
+	f := newSecFixture(t)
+	s := f.session()
+	s.r.Attach(s.owner, f.now)
+	if out := s.r.Tick(f.now); out != nil {
+		t.Errorf("Tick of an unbound session = %d frames, want none", len(out))
+	}
+	if d := s.r.Deadline(); !d.IsZero() {
+		t.Errorf("Deadline of an unbound session = %v, want zero", d)
+	}
+}

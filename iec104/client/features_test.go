@@ -23,6 +23,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/client"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // requestLog records the callbacks of iec104.RequestMetrics.
@@ -58,6 +59,7 @@ func (r *requestLog) OnRequestDone(_ net.Addr, _ asdu.TypeID, _ asdu.CommonAddr,
 }
 
 func (r *requestLog) snapshot() (requests, retries, done int, last error) {
+	lane.Settle() // the Logger and Metrics run on lanes
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.done) > 0 {
@@ -162,6 +164,7 @@ func TestRetryOfIdempotentRequests(t *testing.T) {
 	if v := a.First().(asdu.MeasuredScaled).Value; v != 3 || st.count(asdu.C_RD_NA_1) != 3 {
 		t.Errorf("answered by attempt %d, station saw %d reads", v, st.count(asdu.C_RD_NA_1))
 	}
+	client.FlushObservations(c)
 	requests, retries, done, last := m.snapshot()
 	if requests != 1 || retries < 2 || done != 1 || last != nil {
 		t.Errorf("metrics: %d requests, %d retries, %d done, last error %v", requests, retries, done, last)
@@ -258,6 +261,7 @@ func TestRetryStopsWhereItShould(t *testing.T) {
 		client.WithRetry(client.Retry{Attempts: 2, Backoff: 5 * time.Millisecond}))
 	before := silent.count(asdu.C_IC_NA_1)
 	_, err = c3.Interrogate(context.Background(), 1, asdu.QOIStation)
+	client.FlushObservations(c3)
 	if _, retries, _, last := m3.snapshot(); err == nil || !errors.Is(last, err) || retries != 1 {
 		t.Errorf("Interrogate: %v after %d retries, last attempt %v", err, retries, last)
 	}
@@ -413,8 +417,10 @@ func TestStructuredLogging(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = c.Close()
+	client.FlushObservations(c)
 
 	var entries []map[string]any
+	lane.Settle()
 	for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
 		var e map[string]any
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
@@ -446,6 +452,7 @@ func TestStructuredLogging(t *testing.T) {
 	buf.Reset()
 	c = dial(t, st.addr, client.WithLogger(iec60870.NewSlogLogger(slog.NewJSONHandler(&buf, nil))))
 	_ = c.Close()
+	lane.Settle()
 	if strings.Contains(buf.String(), "frame") || !strings.Contains(buf.String(), `"state":"started"`) {
 		t.Errorf("info-level log:\n%s", buf.String())
 	}
@@ -455,6 +462,7 @@ func TestStructuredLogging(t *testing.T) {
 	c = dial(t, st.addr, client.WithLogger(iec60870.NewStdLogger(log.New(&buf, "", 0))))
 	_ = c.Close()
 	want := "INFO  iec104 client remote=" + st.addr + ": connection state state=started"
+	lane.Settle()
 	if !strings.Contains(buf.String(), want) {
 		t.Errorf("printf-style log misses %q:\n%s", want, buf.String())
 	}
@@ -472,6 +480,7 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 }
 
 func (s *syncBuffer) String() string {
+	lane.Settle() // the Logger and Metrics run on lanes
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()

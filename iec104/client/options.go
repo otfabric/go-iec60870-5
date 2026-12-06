@@ -96,6 +96,9 @@ type options struct {
 	onStart    func(ctx context.Context, c *Client)
 	onSwitch   func(active *Client)
 	stateTap   func() // Group: called after every state change
+	// member is set for a connection of a Group, which accounts the lane
+	// of the shared endpoint's security events itself, once.
+	member bool
 	// failpoint, when not nil, is called at named points inside the client
 	// where a test wants to hold it: the windows between two steps that
 	// belong together. Tests only.
@@ -242,16 +245,18 @@ func WithEndedHandler(f func(e telecontrol.Ended)) Option {
 // WithLogger sets the logger. Nil, the default, disables logging. A call of
 // the logger that does not return normally loses its entry, which is
 // written once more, with the value and the stack, through the logger's
-// Errorf; the client goes on.
+// Errorf; the client goes on. The logger runs on a goroutine of its own
+// (see [iec60870.Logger]).
 func WithLogger(l iec60870.Logger) Option {
 	return func(o *options) { o.logger = l }
 }
 
 // WithMetrics sets the metrics callbacks. Nil, the default, disables them.
-// A callback that does not return normally, of [iec104.RequestMetrics]
-// included, is logged with its stack and closes the client, as for the
-// [Handler]; Connect, the reconnect loop or the request that called it
-// goes on to fail with [iec104.ErrClosed].
+// They run on a goroutine of their own, in order, and are dropped, counted,
+// when 1024 wait ([Client.DroppedObservations]; see [iec104.Metrics]). A
+// callback that does not return normally, of [iec104.RequestMetrics]
+// included, is logged with its stack and changes nothing else: the client
+// goes on.
 func WithMetrics(m iec104.Metrics) Option {
 	return func(o *options) { o.metrics = m }
 }
@@ -280,9 +285,16 @@ func WithDialer(d Dialer) Option {
 // the connection with data transfer started carries it. Security can be
 // combined with [WithTLS].
 //
-// The endpoint tells its sec.Config.OnEvent of security events on the
-// goroutine that drives it, the connection's. OnEvent is an observation:
-// one that panics is logged to sec.Config.Logger and changes nothing.
+// The endpoint tells its sec.Config.OnEvent of security events in order on
+// a goroutine of its own, never on the connection's: an OnEvent that
+// blocks holds no connection, and at most sec.EventQueueLength events wait
+// for it (see [sec.Endpoint.DroppedSecurityEvents]). OnEvent is an
+// observation: one that panics is logged to sec.Config.Logger and changes
+// nothing, and one that ends its goroutine (runtime.Goexit) loses that
+// event, counted. The client accounts the calls of OnEvent with those of
+// the Logger and the Metrics: [Client.FlushObservations] waits for them,
+// and one still running when the close completes is counted in Abandoned
+// and AbandonedTotal.
 func WithSecurity(ep *sec.Endpoint) Option {
 	return func(o *options) { o.security = ep }
 }

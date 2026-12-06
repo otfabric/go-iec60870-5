@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec103"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
+	"github.com/otfabric/go-iec60870-5/internal/linklane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/link"
 )
@@ -351,6 +353,7 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("%w: %w", iec103.ErrInvalidConfig, err)
 	}
 	close(s.built)
+	s.running.Lanes(s.tail, slices.Concat(s.log.Lanes(), linklane.Of(s.sec))...)
 	s.tail.Go(s.handle)
 	return s, nil
 }
@@ -381,12 +384,40 @@ func (s *Server) Close() error {
 // Abandoned returns how many of the application's callbacks a Close or
 // Shutdown that stopped waiting for them (Config.DrainTimeout, or its
 // context) left running and are still running; zero once the close has
-// completed.
+// completed. A call of the Logger still running when the close completed
+// counts too, until it returns: no close waits for it.
 func (s *Server) Abandoned() int { return s.running.Abandoned() }
 
 // AbandonedTotal returns how many of the application's callbacks were
-// running when a Close or Shutdown first stopped waiting for them.
+// running when a Close or Shutdown first stopped waiting for them, and how
+// many calls of the Logger were running when the close completed.
 func (s *Server) AbandonedTotal() uint64 { return s.running.AbandonedTotal() }
+
+// DroppedObservations returns how many entries for Config.Logger the
+// server dropped, its link's included: the Logger runs on a goroutine of
+// its own, never on a goroutine of the protocol, and its queue holds 1024
+// entries.
+func (s *Server) DroppedObservations() uint64 { return s.log.Dropped() + s.sec.DroppedLogEntries() }
+
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the server dropped: requests refused by Config.Authorizer.
+// They have a queue of their own, with its own goroutine, that holds 256
+// entries: ordinary entries never take its room, and a Logger call for an
+// ordinary entry that blocks does not hold them. A cumulative total, apart
+// from DroppedObservations.
+func (s *Server) DroppedSecurityLogEntries() uint64 { return s.log.DroppedSecurity() }
+
+// FlushObservations returns nil once every entry for Config.Logger that the
+// server queued before the call, its link's included, has been written or
+// dropped and counted (DroppedObservations), or ctx.Err() when ctx ends
+// first. It also works after Close, which does not wait for the entries
+// still queued. While it waits it holds no lock of the server and stops
+// nothing: the protocol goes on. A Logger call that does not return is
+// waited for only until ctx ends; one still running when the close
+// completed is counted in Abandoned and AbandonedTotal. Called from the
+// Logger, it returns [iec60870.ErrFlushFromObserver] at once. No goroutine
+// of this module calls it.
+func (s *Server) FlushObservations(ctx context.Context) error { return s.running.FlushLanes(ctx) }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and

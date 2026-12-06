@@ -12,8 +12,10 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/lifecycle"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
+	"github.com/otfabric/go-iec60870-5/internal/secbind"
 )
 
 // Group is a redundancy group in the sense of IEC 60870-5-104: several
@@ -283,7 +285,7 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	for _, addr := range addrs {
 		all := append([]Option{WithReconnect(Reconnect{})}, opts...)
-		all = append(all, WithAutoStart(false), func(o *options) { o.stateTap = g.wake })
+		all = append(all, WithAutoStart(false), func(o *options) { o.stateTap, o.member = g.wake, true })
 		c, err := New(addr, all...)
 		if err != nil {
 			// Every address has the same options, so only the first New
@@ -296,6 +298,11 @@ func NewGroup(addrs []string, opts ...Option) (*Group, error) {
 		g.clients = append(g.clients, c)
 	}
 	first := g.clients[0].opts
+	// The connections share the endpoint: the lane of its security events
+	// is the group's, accounted once when the group's close completes.
+	if first.security != nil {
+		g.running.Lanes(g.tail, secbind.Events(first.security))
+	}
 	g.closer.Drain = first.drainTimeout
 	g.onSwitch = first.onSwitch
 	g.interval = first.reconnect.MinDelay
@@ -382,12 +389,67 @@ func (g *Group) Close() error {
 // Abandoned returns how many of the application's callbacks (the switch
 // handler and those of every connection) a Close or Shutdown that stopped
 // waiting for them ([WithDrainTimeout], or its context) left running and
-// are still running; zero once the close has completed.
-func (g *Group) Abandoned() int { return g.running.Abandoned() }
+// are still running; zero once the close has completed. Calls of the
+// Logger and of the Metrics hooks of the connections still running when
+// their close completed count too, until they return, and so does a call
+// of sec.Config.OnEvent of their shared endpoint still running when the
+// group's close completed.
+func (g *Group) Abandoned() int {
+	n := g.running.Abandoned()
+	for _, c := range g.clients {
+		now, _ := c.running.LanesLeft()
+		n += now
+	}
+	return n
+}
+
+// DroppedObservations returns how many calls of the Logger and of the
+// Metrics hooks the connections of the group dropped (see
+// [Client.DroppedObservations]).
+func (g *Group) DroppedObservations() uint64 {
+	var n uint64
+	for _, c := range g.clients {
+		n += c.DroppedObservations()
+	}
+	return n
+}
+
+// DroppedSecurityLogEntries returns how many security entries for the
+// Logger the connections of the group dropped (see
+// [Client.DroppedSecurityLogEntries]).
+func (g *Group) DroppedSecurityLogEntries() uint64 {
+	var n uint64
+	for _, c := range g.clients {
+		n += c.DroppedSecurityLogEntries()
+	}
+	return n
+}
+
+// FlushObservations is [Client.FlushObservations] for every connection of
+// the group: it returns nil once every call of the Logger and of the
+// Metrics hooks that they queued before the call, and every call of
+// sec.Config.OnEvent of their shared endpoint, has been made or dropped
+// and counted, or ctx.Err() when ctx ends first.
+func (g *Group) FlushObservations(ctx context.Context) error {
+	ls := g.running.LaneList()
+	for _, c := range g.clients {
+		ls = append(ls, c.running.LaneList()...)
+	}
+	return lane.WaitAll(ctx, ls...)
+}
 
 // AbandonedTotal returns how many of the group's callbacks were running
-// when a Close or Shutdown first stopped waiting for them.
-func (g *Group) AbandonedTotal() uint64 { return g.running.AbandonedTotal() }
+// when a Close or Shutdown first stopped waiting for them, and how many
+// calls of the connections' Logger and Metrics hooks were running when
+// their close completed.
+func (g *Group) AbandonedTotal() uint64 {
+	n := g.running.AbandonedTotal()
+	for _, c := range g.clients {
+		_, total := c.running.LanesLeft()
+		n += total
+	}
+	return n
+}
 
 // stop stops the group without waiting, for the first close: the
 // supervisor and the dials end, a STARTDT or STOPDT the group waits for is

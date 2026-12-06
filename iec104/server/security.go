@@ -13,6 +13,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/internal/secbind"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -40,6 +41,12 @@ type associations struct {
 	// bound is how long a connection waits for the factory: the link
 	// parameter t2, so that the link can still acknowledge in time.
 	bound time.Duration
+	// account, when set, is given every association that is kept, so that
+	// the server accounts the lane of its security events.
+	account func(*sec.Endpoint)
+	// unbound queues the security events of the group's connections that
+	// are not bound to an association.
+	unbound *unboundEvents
 
 	mu      sync.Mutex
 	byAIM   map[uint16]*sec.Endpoint // authenticated
@@ -195,7 +202,7 @@ func (a *associations) make(aim uint16, m *making, log *logx.Logger) {
 		}
 		a.settle(aim, m, ep, err, log)
 	}()
-	if cerr := callback.Call(log, "security endpoint factory", func() { ep, err = a.newEndpoint(a.group, aim) }); cerr != nil {
+	if cerr := callback.Call(log.Security(), "security endpoint factory", func() { ep, err = a.newEndpoint(a.group, aim) }); cerr != nil {
 		ep, err = nil, fmt.Errorf("%w: %w", errFactory, cerr)
 	} else if err == nil && (ep == nil || ep.Role() != sec.Controlled) {
 		ep, err = nil, fmt.Errorf("%w: security of redundancy group %q, AIM %d: the endpoint needs the controlled role",
@@ -238,7 +245,7 @@ func (a *associations) settle(aim uint16, m *making, ep *sec.Endpoint, err error
 	a.mu.Unlock()
 	close(m.done)
 	if discarded {
-		log.Warn("security endpoint factory returned after every connection stopped waiting: discarded",
+		log.Security().Warn("security endpoint factory returned after every connection stopped waiting: discarded",
 			"aim", aim, "abandoned", wasAbandoned)
 	}
 }
@@ -256,12 +263,13 @@ func (a *associations) release(aim uint16, ep *sec.Endpoint) {
 }
 
 // commit keeps the pending association aim: a message has authenticated a
-// connection for it. The connection stops waiting.
+// connection for it. The connection stops waiting. The server accounts the
+// lane of the association's security events from now on.
 func (a *associations) commit(aim uint16, ep *sec.Endpoint) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	p, ok := a.pending[aim]
 	if !ok || p.ep != ep {
+		a.mu.Unlock()
 		return
 	}
 	if p.refs--; p.refs == 0 {
@@ -271,7 +279,73 @@ func (a *associations) commit(aim uint16, ep *sec.Endpoint) {
 		a.byAIM = map[uint16]*sec.Endpoint{}
 	}
 	a.byAIM[aim] = ep
+	a.mu.Unlock()
+	if a.account != nil {
+		a.account(ep)
+	}
 }
+
+// unboundEvents is the queue of the security events of a group's
+// connections that are not bound to an association yet (route): what an
+// association that no message has authenticated reports, and what the
+// key management of a connection reports before it carries a kept
+// association. One goroutine tells them to sec.Config.OnEvent of their
+// Endpoint, in order. The queue holds sec.EventQueueLength events, and
+// the connections of one source (sourceOf; those without one are one
+// source) hold at most unboundShare of them; an event past either is
+// dropped and counted. The events of a kept association, of the
+// connection that carries it, are on the lane of its Endpoint: these never
+// take their room or their goroutine.
+type unboundEvents struct {
+	lane lane.Lane
+
+	mu    sync.Mutex
+	by    map[netip.Prefix]int // queued or running, by source
+	share atomic.Uint64        // dropped for the share of the source
+}
+
+// unboundShare is the part of the unbound events queue that the
+// connections of one source may hold: an eighth, below the whole.
+const unboundShare = max(1, sec.EventQueueLength/8)
+
+func newUnboundEvents() *unboundEvents {
+	u := &unboundEvents{by: map[netip.Prefix]int{}}
+	u.lane.Max = sec.EventQueueLength
+	return u
+}
+
+// put returns what queues the events of a connection of source src (the
+// zero Prefix when it has none) for secbind.ReceiveAs.
+func (u *unboundEvents) put(src netip.Prefix) func(func()) bool {
+	return func(f func()) bool {
+		u.mu.Lock()
+		if u.by[src] >= unboundShare {
+			u.mu.Unlock()
+			u.share.Add(1)
+			return false
+		}
+		u.by[src]++
+		u.mu.Unlock()
+		if u.lane.Put(func() { defer u.done(src); f() }) {
+			return true
+		}
+		u.done(src)
+		return false
+	}
+}
+
+// done gives back the room of an event of src.
+func (u *unboundEvents) done(src netip.Prefix) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.by[src]--; u.by[src] <= 0 {
+		delete(u.by, src)
+	}
+}
+
+// dropped returns how many events the queue dropped: past the share of
+// their source, past its length, or whose OnEvent ended its goroutine.
+func (u *unboundEvents) dropped() uint64 { return u.share.Load() + u.lane.Dropped() }
 
 // count returns how many associations are kept and pending.
 func (a *associations) count() (kept, pending int) {
@@ -308,11 +382,6 @@ type route struct {
 	log *logx.Logger
 	// abort ends the session; nil in tests that have none.
 	abort func()
-	// call is the session's Session.call, through which the calls of an
-	// association run that may tell the application's sec.Config.OnEvent
-	// of a security event; nil in tests that call the association
-	// directly.
-	call func(name string, f func()) bool
 	// closing returns a channel closed when the session's link begins
 	// closing; nil in tests that have none.
 	closing func() <-chan struct{}
@@ -322,6 +391,9 @@ type route struct {
 	// source is the source of the session's connection (sourceOf), for
 	// the share of factory calls; invalid when it has none.
 	source netip.Prefix
+	// events queues the security events of the session until it is bound
+	// (set.unbound, for source); made on first use.
+	events func(func()) bool
 
 	ep      atomic.Pointer[sec.Endpoint]
 	owner   any // the link, while data transfer is started and ep is nil
@@ -336,31 +408,9 @@ type route struct {
 // endpoint returns the association of the session, nil until it is bound.
 func (r *route) endpoint() *sec.Endpoint { return r.ep.Load() }
 
-// onEvent names the application's sec.Config.OnEvent in the log entry of
-// one that does not return normally.
-const onEvent = "sec.Config.OnEvent"
-
-// errOnEvent is what a call of the association reports whose
-// sec.Config.OnEvent did not return normally, which ends the session.
-var errOnEvent = fmt.Errorf("%w: %s did not return normally", iec104.ErrClosed, onEvent)
-
-// event runs f, a call of an association that may tell the application's
-// sec.Config.OnEvent of a security event, on the goroutine that drives the
-// association, through the session's call: an OnEvent that does not return
-// normally is logged with its stack and ends the session, and the server
-// goes on serving the others. It reports whether f returned normally.
-func (r *route) event(f func()) bool {
-	if r.call == nil {
-		f()
-		return true
-	}
-	return r.call(onEvent, f)
-}
-
 func (r *route) Attach(owner any, now time.Time) (out [][]byte) {
 	if ep := r.endpoint(); ep != nil {
-		r.event(func() { out = ep.Attach(owner, now) })
-		return out
+		return ep.Attach(owner, now)
 	}
 	r.owner, r.started = owner, true
 	return nil
@@ -368,7 +418,7 @@ func (r *route) Attach(owner any, now time.Time) (out [][]byte) {
 
 func (r *route) Detach(owner any) {
 	if ep := r.endpoint(); ep != nil {
-		r.event(func() { ep.Detach(owner) })
+		ep.Detach(owner)
 		return
 	}
 	r.drop(owner)
@@ -381,7 +431,7 @@ func (r *route) drop(owner any) {
 	if cand == nil {
 		return
 	}
-	r.event(func() { cand.Detach(owner) }) // drops what the session's key management began
+	cand.Detach(owner) // drops what the session's key management began
 	if r.candPending {
 		r.set.release(r.candAIM, cand)
 	}
@@ -399,10 +449,7 @@ func (r *route) Owns(owner any) bool {
 
 func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, err error) {
 	if ep := r.endpoint(); ep != nil {
-		if !r.event(func() { data, out, err = ep.Receive(now, raw) }) {
-			return nil, nil, errOnEvent
-		}
-		return data, out, err
+		return ep.Receive(now, raw)
 	}
 	if aim, ok := sec.AssociationOf(raw, r.set.params); ok && (r.cand == nil || aim != r.candAIM) {
 		// The first message, or one that names another controlling station.
@@ -416,7 +463,7 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 			if errors.Is(err, errFactory) && r.abort != nil {
 				r.abort()
 			}
-			r.log.Warn("no association for the controlling station", "aim", aim, "error", err)
+			r.log.Security().Warn("no association for the controlling station", "aim", aim, "error", err)
 			return nil, nil, err
 		}
 		r.cand, r.candAIM, r.candPending = ep, aim, pending
@@ -427,11 +474,10 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 		}
 		return nil, nil, errUnbound
 	}
-	var bound bool
-	cand := r.cand
-	if !r.event(func() { data, out, bound, err = secbind.ReceiveAs(cand, r.owner, now, raw) }) {
-		return nil, nil, errOnEvent
+	if r.events == nil && r.set.unbound != nil {
+		r.events = r.set.unbound.put(r.source)
 	}
+	data, out, bound, err := secbind.ReceiveAs(r.cand, r.owner, now, raw, r.events)
 	if bound {
 		ep := r.cand
 		if r.candPending {
@@ -440,7 +486,7 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 		r.cand, r.candPending = nil, false
 		r.ep.Store(ep)
 		r.owner = nil
-		r.log.Debug("session bound to the association of the controlling station", "aim", r.candAIM)
+		r.log.Security().Debug("session bound to the association of the controlling station", "aim", r.candAIM)
 		if r.bound != nil {
 			r.bound()
 		}
@@ -450,19 +496,16 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 
 func (r *route) Protect(now time.Time, data []byte) (out [][]byte, err error) {
 	if ep := r.endpoint(); ep != nil {
-		if !r.event(func() { out, err = ep.Protect(now, data) }) {
-			return nil, errOnEvent
-		}
-		return out, err
+		return ep.Protect(now, data)
 	}
 	return nil, sec.ErrNotReady
 }
 
-func (r *route) Tick(now time.Time) (out [][]byte) {
+func (r *route) Tick(now time.Time) [][]byte {
 	if ep := r.endpoint(); ep != nil {
-		r.event(func() { out = ep.Tick(now) })
+		return ep.Tick(now)
 	}
-	return out
+	return nil
 }
 
 func (r *route) Deadline() time.Time {

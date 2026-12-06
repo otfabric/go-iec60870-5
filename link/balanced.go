@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // BalancedHandler is the user of a balanced station: it receives the
@@ -111,6 +112,23 @@ func (b *Balanced) NoReplyDropped() uint64 { return b.dropped.Load() }
 // Err returns the error that stopped the station, if any (see
 // [Primary.Err]).
 func (b *Balanced) Err() error { return b.p.err() }
+
+// DroppedLogEntries returns how many entries for Config.Logger the
+// station dropped: the Logger runs on a goroutine of its own, never on
+// the reader or the writer, and its queue holds 1024 entries.
+func (b *Balanced) DroppedLogEntries() uint64 { return b.p.log.Dropped() }
+
+// FlushLogEntries returns nil once every entry for Config.Logger that the
+// station queued before the call has been written or dropped and counted
+// (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works
+// after the station stopped. While it waits it holds no lock of the
+// station and stops nothing: the reader and the writer go on. A Logger
+// call that does not return is waited for only until ctx ends. Called from
+// the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
+// goroutine of this module calls it.
+func (b *Balanced) FlushLogEntries(ctx context.Context) error {
+	return lane.WaitAll(ctx, b.p.log.Lanes()...)
+}
 
 func (b *Balanced) receive(f ft12.Frame) {
 	if f.Kind == ft12.KindSingle || !Control(f.Control).PRM() {

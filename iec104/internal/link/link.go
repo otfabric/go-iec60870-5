@@ -1079,13 +1079,13 @@ func (l *Link) unprotect(now time.Time, raw []byte) []byte {
 		return raw
 	}
 	if !s.Owns(l) {
-		l.cfg.Log.Debug("dropping ASDU: the association is carried by another connection")
+		l.cfg.Log.Security().Debug("dropping ASDU: the association is carried by another connection")
 		return nil
 	}
 	data, out, err := s.Receive(now, raw)
 	l.enqueue(out)
 	if err != nil {
-		l.cfg.Log.Debug("security discarded an ASDU", "error", err)
+		l.cfg.Log.Security().Debug("security discarded an ASDU", "error", err)
 	}
 	return data
 }

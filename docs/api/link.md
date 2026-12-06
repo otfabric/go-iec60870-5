@@ -167,6 +167,14 @@ func (b *Balanced) Done() <-chan struct{}
 
 Done is closed when the station stops (see [Primary.Done](#func-primary-done)).
 
+#### func (Balanced) DroppedLogEntries
+
+```go
+func (b *Balanced) DroppedLogEntries() uint64
+```
+
+DroppedLogEntries returns how many entries for Config.Logger the station dropped: the Logger runs on a goroutine of its own, never on the reader or the writer, and its queue holds 1024 entries.
+
 #### func (Balanced) Err
 
 ```go
@@ -174,6 +182,14 @@ func (b *Balanced) Err() error
 ```
 
 Err returns the error that stopped the station, if any (see [Primary.Err](#func-primary-err)).
+
+#### func (Balanced) FlushLogEntries
+
+```go
+func (b *Balanced) FlushLogEntries(ctx context.Context) error
+```
+
+FlushLogEntries returns nil once every entry for Config.Logger that the station queued before the call has been written or dropped and counted (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works after the station stopped. While it waits it holds no lock of the station and stops nothing: the reader and the writer go on. A Logger call that does not return is waited for only until ctx ends. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Balanced) Init
 
@@ -364,6 +380,8 @@ type Config struct {
 	// logged as an error with its stack, and stops the station: Done is
 	// closed and Err reports it, wrapping [ErrClosed]. A Read or Write of
 	// the transport that panics is handled the same way. Nil is silent.
+	// The Logger is called on a goroutine of its own, never on the reader
+	// or the writer; see [iec60870.Logger] and DroppedLogEntries.
 	Logger iec60870.Logger
 }
 ```
@@ -538,6 +556,14 @@ func (pr *Primary) Done() <-chan struct{}
 
 Done is closed when the station stops: after Close or a transport failure, or when a callback did not return normally (see Err).
 
+#### func (Primary) DroppedLogEntries
+
+```go
+func (pr *Primary) DroppedLogEntries() uint64
+```
+
+DroppedLogEntries returns how many entries for Config.Logger the station dropped: the Logger runs on a goroutine of its own, never on the reader or the writer, and its queue holds 1024 entries.
+
 #### func (Primary) Err
 
 ```go
@@ -545,6 +571,14 @@ func (pr *Primary) Err() error
 ```
 
 Err returns the error that stopped the station, if any: a transport error, or a callback that did not return normally (wrapping ErrClosed).
+
+#### func (Primary) FlushLogEntries
+
+```go
+func (pr *Primary) FlushLogEntries(ctx context.Context) error
+```
+
+FlushLogEntries returns nil once every entry for Config.Logger that the station queued before the call has been written or dropped and counted (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works after the station stopped. While it waits it holds no lock of the station and stops nothing: the reader and the writer go on. A Logger call that does not return is waited for only until ctx ends. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Primary) Init
 
@@ -656,6 +690,14 @@ func (s *Secondary) Done() <-chan struct{}
 
 Done is closed when the station stops (see [Primary.Done](#func-primary-done)).
 
+#### func (Secondary) DroppedLogEntries
+
+```go
+func (s *Secondary) DroppedLogEntries() uint64
+```
+
+DroppedLogEntries returns how many entries for Config.Logger the station dropped: the Logger runs on a goroutine of its own, never on the reader or the writer, and its queue holds 1024 entries.
+
 #### func (Secondary) Err
 
 ```go
@@ -663,6 +705,14 @@ func (s *Secondary) Err() error
 ```
 
 Err returns the error that stopped the station, if any (see [Primary.Err](#func-primary-err)).
+
+#### func (Secondary) FlushLogEntries
+
+```go
+func (s *Secondary) FlushLogEntries(ctx context.Context) error
+```
+
+FlushLogEntries returns nil once every entry for Config.Logger that the station queued before the call has been written or dropped and counted (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works after the station stopped. While it waits it holds no lock of the station and stops nothing: the reader and the writer go on. A Logger call that does not return is waited for only until ctx ends. Called from the Logger, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it.
 
 #### func (Secondary) NoReplyDropped
 

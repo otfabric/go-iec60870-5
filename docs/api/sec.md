@@ -65,6 +65,12 @@ const DefaultSaveTimeout = time.Second
 DefaultSaveTimeout is the default of [Settings.SaveTimeout](#func-settings-savetimeout).
 
 ```go
+const EventQueueLength = 256
+```
+
+EventQueueLength is the number of security events an Endpoint holds for Config.OnEvent; past it an event is dropped and counted ([Endpoint.DroppedSecurityEvents](#func-endpoint-droppedsecurityevents)). A security event follows a key management procedure, a refused request or a discarded message of one association, so an OnEvent that keeps up leaves the queue nearly empty; the bound keeps the memory of one that stopped or fell behind small. The queue holds security events only: no log entry or Metrics call takes its room or runs before them.
+
+```go
 const StatMax = 1<<31 - 1
 ```
 
@@ -440,18 +446,34 @@ type Config struct {
 	Reports map[Stat]StatisticReport
 
 	// OnEvent is called for every security event (a statistic with an
-	// event mnemonic was incremented). It is called without locks held,
-	// on the goroutine that drove the Endpoint, after the call's work is
-	// done, and must not block. It is an observation: one that panics is
-	// logged to Logger with its stack and changes nothing, the call's
-	// result and the other events included. One that ends its goroutine
-	// (runtime.Goexit) ends that goroutine: on an iec104 client or server
-	// it closes that client or ends that session with
-	// iec104.ErrCallbackExited (see their WithSecurity). The event says
-	// nothing of which association it is about: the Endpoint is one
-	// association, so an OnEvent made for each Endpoint (for an iec104
-	// server, in the factory of server.WithSecurity, which is given the
-	// group and the AIM) keys it.
+	// event mnemonic was incremented), in order, on the Endpoint's own
+	// goroutine for security events, after the call that made the event
+	// has released the Endpoint's lock: never on the goroutine that drives
+	// the Endpoint (on an iec104 client or server, the link's), so a slow
+	// OnEvent holds no connection. It may run concurrently with the
+	// application's other callbacks (the Logger, Metrics, handlers) and
+	// with calls of the Endpoint, and must be safe for that. At most
+	// EventQueueLength events wait for it; past that an event is dropped
+	// and counted ([Endpoint.DroppedSecurityEvents]). It is an observation:
+	// one that panics is logged to Logger with its stack and changes
+	// nothing; one that ends its goroutine (runtime.Goexit) loses that
+	// event, counted, and the events behind it are told. Use
+	// [Endpoint.FlushSecurityEvents] (or FlushObservations of the iec104
+	// client or server) to wait, bounded by a context, for the events
+	// queued so far. The event says nothing of which association it is
+	// about: the Endpoint is one association, so an OnEvent made for each
+	// Endpoint (for an iec104 server, in the factory of
+	// server.WithSecurity, which is given the group and the AIM) keys it.
+	//
+	// An iec104 server tells the events of its connections that do not
+	// carry an association yet (what their key management reports before
+	// a message authenticates them) on a queue of its own instead, with
+	// its own goroutine and bound (server.WithSecurity): those are in
+	// order on that queue, the Endpoint's own in order on the Endpoint's,
+	// not across the two, and OnEvent of one Endpoint may run on both
+	// goroutines at once. [Endpoint.FlushSecurityEvents] and
+	// [Endpoint.DroppedSecurityEvents] cover the Endpoint's own queue;
+	// the server's FlushObservations and DroppedSecurityEvents cover its.
 	OnEvent func(Event)
 
 	// Logger receives the log entry of an OnEvent that panicked; nil is
@@ -579,10 +601,16 @@ String names the direction.
 type Endpoint struct {
 
 	// for an OnEvent that panics
+	// events runs Config.OnEvent, in order, on a goroutine of its own.
 
 	// ASC sequence number of the next segment sent
 
 	// the latest time the caller passed
+
+	// told to OnEvent when the lock is released
+	// sink, when set, queues the events collected meanwhile in place of
+	// events: those of a connection that does not carry the association
+	// (receiveAs), on the queue its station keeps for such connections.
 
 	// statistic reports (controlled station)
 	// the value last reported
@@ -638,7 +666,7 @@ type Endpoint struct {
 
 Endpoint is one station's end of an association: the Station Association, Session Key Change and Secure Data state machines of either role.
 
-It does no I/O of its own and keeps no protocol time of its own: the caller passes the time. The application code it calls, Config.Store's Save and a configured Config.Rand, runs on goroutines of the Endpoint, never under its lock, and the call that needs it waits at most Settings.SaveTimeout or Settings.RandTimeout of wall-clock time (see [KeyStore](#type-keystore) and [Config](#type-config).Rand). The caller reports the connection with [Endpoint.Up](#func-endpoint-up) and [Endpoint.Down](#func-endpoint-down), passes every received ASDU to [Endpoint.Receive](#func-endpoint-receive), every application ASDU to send to [Endpoint.Protect](#func-endpoint-protect), and calls [Endpoint.Tick](#func-endpoint-tick) at [Endpoint.Deadline](#func-endpoint-deadline). Each returns the wire ASDUs to send, in order, on the connection that carries the association.
+It does no I/O of its own and keeps no protocol time of its own: the caller passes the time. The application code it calls runs on goroutines of the Endpoint, never under its lock: Config.OnEvent on one of its own that no call waits for (see [Config](#type-config).OnEvent), and Config.Store's Save and a configured Config.Rand on goroutines that the call that needs them waits for at most Settings.SaveTimeout or Settings.RandTimeout of wall-clock time (see [KeyStore](#type-keystore) and [Config](#type-config).Rand). The caller reports the connection with [Endpoint.Up](#func-endpoint-up) and [Endpoint.Down](#func-endpoint-down), passes every received ASDU to [Endpoint.Receive](#func-endpoint-receive), every application ASDU to send to [Endpoint.Protect](#func-endpoint-protect), and calls [Endpoint.Tick](#func-endpoint-tick) at [Endpoint.Deadline](#func-endpoint-deadline). Each returns the wire ASDUs to send, in order, on the connection that carries the association.
 
 The connections of a redundancy group share one association: the one with data transfer started carries it. [Endpoint.Attach](#func-endpoint-attach) and [Endpoint.Detach](#func-endpoint-detach) do the bookkeeping for callers that run several.
 
@@ -692,6 +720,14 @@ func (e *Endpoint) Down()
 
 Down reports that the connection was lost or data transfer stopped. A running procedure fails. The keys stay: the next connection uses them.
 
+#### func (Endpoint) DroppedSecurityEvents
+
+```go
+func (e *Endpoint) DroppedSecurityEvents() uint64
+```
+
+DroppedSecurityEvents returns how many security events the Endpoint did not tell Config.OnEvent: those dropped because EventQueueLength were queued, and those whose OnEvent ended its goroutine (runtime.Goexit). A cumulative total. The events an iec104 server queues on its own queue for connections that do not carry the association are counted by the server (see [Config](#type-config).OnEvent).
+
 #### func (Endpoint) Err
 
 ```go
@@ -699,6 +735,14 @@ func (e *Endpoint) Err() error
 ```
 
 Err returns why the last key management procedure failed, or nil.
+
+#### func (Endpoint) FlushSecurityEvents
+
+```go
+func (e *Endpoint) FlushSecurityEvents(ctx context.Context) error
+```
+
+FlushSecurityEvents returns nil once every security event the Endpoint queued before the call has been told to Config.OnEvent or dropped and counted (DroppedSecurityEvents), or ctx.Err() when ctx ends first. While it waits it holds no lock of the Endpoint and stops nothing. An OnEvent that does not return is waited for only until ctx ends, so call it with a context that bounds the wait. Called from OnEvent, or from a Logger or Metrics method of a station, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it; FlushObservations of an iec104 client or server waits for the events of its endpoints too, and for those a server queues on its own (see [Config](#type-config).OnEvent).
 
 #### func (Endpoint) Owns
 

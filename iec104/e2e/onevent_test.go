@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec104/internal/station"
 	"github.com/otfabric/go-iec60870-5/iec104/internal/testutil"
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 	"github.com/otfabric/go-iec60870-5/sec"
 )
@@ -59,6 +60,7 @@ func (r *eventRig) Write(p []byte) (int, error) {
 // normally, with its stack.
 func (r *eventRig) logged(t *testing.T) {
 	t.Helper()
+	lane.Settle()
 	r.mu.Lock()
 	text := r.logs.String()
 	r.mu.Unlock()

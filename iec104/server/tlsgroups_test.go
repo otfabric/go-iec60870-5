@@ -11,6 +11,7 @@ import (
 	iec60870 "github.com/otfabric/go-iec60870-5"
 
 	"github.com/otfabric/go-iec60870-5/iec104/server"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // New says once, as a warning, that redundancy groups switch only to
@@ -50,6 +51,8 @@ func TestNewWarnsOfGroupsWithoutVerifiedClientCertificates(t *testing.T) {
 				t.Fatalf("New: %v", err)
 			}
 			_ = srv.Close()
+			server.FlushObservations(srv)
+			lane.Settle()
 			out := logs.String()
 			n := strings.Count(out, msg)
 			if tc.want == "" {
@@ -100,6 +103,8 @@ func TestEnqueueWarnsOnceWithoutVerifiedClientCertificates(t *testing.T) {
 					t.Fatalf("Enqueue: %v", err)
 				}
 			}
+			server.FlushObservations(srv)
+			lane.Settle()
 			out := logs.String()
 			if n := strings.Count(out, msg); n != tc.want {
 				t.Fatalf("%d warnings, want %d:\n%s", n, tc.want, out)

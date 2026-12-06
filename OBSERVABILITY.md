@@ -133,9 +133,41 @@ entries carry `remote`; entries of a server session carry `session`,
 `remote` and `group`.
 
 Messages are constants: match on `msg` and the fields, not on formatted
-text. Log calls are made synchronously on the protocol path; keep
-implementations non-blocking. Per-frame debug entries are not built at all
-when a `NewSlogLogger` handler is not enabled for debug.
+text. The logger is never called on the protocol path: each client,
+server and link station queues its entries, up to 1024, and one goroutine
+per logger writes them in order. An entry that finds the queue full is
+dropped and counted (`DroppedObservations()` of a client, server or group,
+`DroppedLogEntries()` of a link station). A logger that blocks delays only
+the entries after it, and `Close` does not wait for it; entries queued
+before `Close` returned may be written after it, and
+`FlushObservations(ctx)` (`FlushLogEntries(ctx)` of a link station)
+waits for them within a context.
+
+Security entries have a queue and a goroutine of their own, of 256
+entries, counted apart (`DroppedSecurityLogEntries()` of a client, server
+or group): the IEC 104 server's refusals by the authorizer
+(`request refused by the authorizer`, `request refused: the authorizer
+did not return normally`) and by the roles (`request not permitted by the
+roles of the controlling station`), its connection rejections
+(`connections rejected`, `connection rejected`), the TLS certificate
+policy's `TLS certificate refused`, `TLS certificate expiring` and
+`TLS certificate expired` (client and server), `security discarded an
+ASDU`, `dropping ASDU: the association is carried by another connection`,
+the association entries of the server (`no association for the
+controlling station`, `session bound to the association of the
+controlling station`, `security endpoint factory returned after every
+connection stopped waiting: discarded`), its redundancy entries about
+verified certificates and associations, the client's `request refused:
+type not allowed`, the refusals of the IEC 101, 102 and 103 servers'
+authorizers, and the report of a security callback that did not return
+normally (the IEC 104 server's security endpoint factory; on
+`sec.Config.Logger`, `OnEvent`, `KeyStore.Save` and `Rand`). A flood of ordinary entries, such as per-frame debug entries
+that a peer's traffic drives, never takes their room, and a logger call
+for an ordinary entry that blocks does not hold them. So the logger may be
+called on two goroutines at once, in order per kind. Why 256: see
+ARCHITECTURE.md. `DebugEnabled` is asked
+when the station is made and after each entry. Per-frame debug entries are
+not built at all when the logger is not enabled for debug.
 
 Other adapters: `iec60870.NewStdLogger(logger)` for the standard `log` package
 and `iec60870.NopLogger()`.
@@ -219,12 +251,17 @@ func (m *metrics) OnRequestDone(_ net.Addr, t asdu.TypeID, _ asdu.CommonAddr, d 
 }
 ```
 
-The callbacks run synchronously on the protocol path, from several goroutines
-on a server. They must be safe for concurrent use and must not block. One
-that panics is logged as `callback did not return normally` with its stack
-and changes nothing else: the client or the session goes on. One that ends
-its goroutine (`runtime.Goexit`) ends that connection with
-`iec104.ErrCallbackExited`.
+The callbacks never run on the protocol path. A client or a server queues
+each call, up to 1024, and one goroutine of its own makes them in order, so
+they are called one at a time. A call that finds the queue full is dropped
+and counted (`DroppedObservations()`). One that blocks delays only the calls
+after it; `Close` does not wait for it, and `Close` called from it waits for
+the station as from any other goroutine. The frame given to `OnFrameSent`
+and `OnFrameReceived` is a copy the callback may keep. One that panics is
+logged as `callback did not return normally` with its stack and changes
+nothing else. One that ends its goroutine (`runtime.Goexit`) is logged and
+counted as dropped, and the calls after it go on; the connection is not
+affected.
 
 `RequestMetrics` and `HandlerMetrics` are found by a type assertion on the
 value given to `WithMetrics`. A wrapper around another `Metrics` value
@@ -284,8 +321,27 @@ of IEC 62351-5 (`sec`), whose events are below. An `OnEvent` that panics
 is logged and changes nothing.
 
 Security events of IEC 62351-5 (`sec.Config.OnEvent`) are reported by the
-association, on the goroutine that drives it (the session's or the
-client's connection's), after the call that caused them is done: a
+association in order, on the Endpoint's own goroutine for security events,
+after the call that caused them has returned: never on the goroutine that
+drives it (the session's or the client's connection's), and apart from the
+Logger's and the Metrics' goroutines, so no log entry or Metrics call takes
+their room or runs before them. At most 256 (`sec.EventQueueLength`) wait;
+past that an event is dropped and counted in
+`Endpoint.DroppedSecurityEvents`, as is the event of an `OnEvent` that ends
+its goroutine. An IEC 104 server tells the events of its connections that
+do not carry an association yet (what their key management reports until
+a message authenticates them) on one queue per redundancy group instead,
+with its own goroutine: 256 events, at most 32 of them from the
+connections of one source (an IPv4 address or an IPv6 /64 prefix; those
+without one are one source), the rest dropped and counted in
+`Server.DroppedSecurityEvents`. Each queue keeps its order: an event
+reported before a message authenticated a connection may be told after
+later ones of its association. `FlushObservations` of an IEC 104 client or
+server waits for the events of its endpoints and its groups' queues,
+`Endpoint.FlushSecurityEvents` for one Endpoint's own; a call still running
+when the close completes is counted in `Abandoned` and `AbandonedTotal`.
+`OnEvent` may run at the same time as the other callbacks, and for one
+Endpoint on both its queue and its group's, and must be safe for that. Each event is a
 `sec.Event` with its `Stat`, the mnemonic and severity of IEC 62351-5
 (`STAS_PROC_SUCC`, `STAS_PROC_FAIL`, `SKEY_PROC_SUCC`, `SKEY_PROC_FAIL`, the
 key invalidations, `KEY_AUTN_ERR`, `DATA_AUTN_ERR`, `NODE_NOT_AUTR`,

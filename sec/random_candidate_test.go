@@ -48,7 +48,7 @@ func TestCandidateSessionRequestsLeaveTheAssociationsRandomData(t *testing.T) {
 		for range 8 {
 			res := make(chan error, 1)
 			go func() {
-				_, out, bound, err := p.b.e.receiveAs(new(int), p.now, sq[0])
+				_, out, bound, err := p.b.e.receiveAs(new(int), p.now, sq[0], nil)
 				if err == nil && (bound || len(out) != 1) {
 					err = errors.New("no Session Response")
 				}
@@ -92,7 +92,7 @@ func TestMessageForAnEndpointWithoutAConnectionReadsNoRandomSource(t *testing.T)
 		}
 		reads := r.count()
 		start := time.Now()
-		if _, _, bound, _ := fresh.receiveAs(new(int), p.now, sq[0]); bound {
+		if _, _, bound, _ := fresh.receiveAs(new(int), p.now, sq[0], nil); bound {
 			t.Fatal("bound without an association")
 		}
 		synctest.Wait()

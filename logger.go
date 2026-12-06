@@ -13,8 +13,25 @@ import (
 // Logger is the logging interface accepted by the client and the server.
 // Implement it to integrate any logging library.
 //
-// Logging is silent by default. Methods are invoked synchronously on the
-// protocol path and must not block.
+// Logging is silent by default. A station never calls the logger on a
+// goroutine of the protocol, nor on one that other work waits for: it
+// queues each entry on a goroutine of its own (one per logger given to a
+// client, server or link station), which calls the logger in order. The
+// queue holds 1024 entries; an entry that finds it full is dropped and
+// counted (DroppedObservations of the station, DroppedLogEntries of a
+// link station). A logger that blocks delays only later entries.
+// Security entries (refusals of a request or a connection, TLS
+// certificate refusals and the like) have a queue of 256 and a goroutine
+// of their own, counted apart (DroppedSecurityLogEntries), so that
+// ordinary entries neither take their room nor hold them: the logger is
+// called on two goroutines at once, in order per kind, and must be safe
+// for concurrent use, as a slog.Handler is. Its
+// DebugEnabled is asked when the station is made and again after each
+// entry, on that goroutine; a FieldLogger's With is called there too, at
+// the first entry that needs it. Close of a station does not wait for the
+// queue: to have every entry written, for example before closing the
+// logger's sink, call FlushObservations of the station (FlushLogEntries of
+// a link station) with a context that bounds the wait.
 //
 // A call that does not return normally, of this interface or of
 // [FieldLogger], [ContextLogger] or DebugEnabled, loses its entry; the

@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/testutil/leakcheck"
 )
 
@@ -110,7 +111,7 @@ func (f *fencedStore) SaveNewer(s State) error {
 	})
 }
 
-// events collects the events of an Endpoint, from any goroutine.
+// events collects the events of an Endpoint, on its goroutine.
 type events struct {
 	mu  sync.Mutex
 	evs []Event
@@ -118,7 +119,10 @@ type events struct {
 
 func (v *events) add(e Event) { v.mu.Lock(); v.evs = append(v.evs, e); v.mu.Unlock() }
 
+// has reports whether an event with mnemonic was told, once every
+// Endpoint has told what it queued.
 func (v *events) has(mnemonic string) bool {
+	lane.Settle()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for _, e := range v.evs {
@@ -440,6 +444,8 @@ func TestSaveTimeoutSetting(t *testing.T) {
 // goroutine (runtime.Goexit) on the event of a session key change whose
 // save the same call started leaves that save settled: once Save has
 // returned, the keys are not fenced and the next key change is taken.
+// OnEvent runs on the Endpoint's goroutine for events, so the call itself
+// returns; the test drops its answer.
 func TestC10EventHandlerThatEndsItsGoroutine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &gatedStore{}
@@ -463,8 +469,8 @@ func TestC10EventHandlerThatEndsItsGoroutine(t *testing.T) {
 		if g.count() == saves {
 			t.Fatal("no save ran")
 		}
-		// The answer was lost with the goroutine: the controlling station
-		// times out and the pair recovers.
+		// The answer was dropped: the controlling station times out and
+		// the pair recovers.
 		if !p.until(p.ready, time.Hour) {
 			t.Fatal("the pair is not ready again")
 		}
@@ -483,7 +489,8 @@ func TestC10EventHandlerThatEndsItsGoroutine(t *testing.T) {
 
 // TestC10EventHandlerThatEndsItsGoroutineWhileTheSaveHangs: an OnEvent
 // that ends its goroutine while the save the same call started does not
-// return leaves that save waited for at most SaveTimeout and reported:
+// return leaves that save waited for at most SaveTimeout by the call and
+// reported:
 // Status shows it unconfirmed (StoreUncertain, SavesAbandoned), and once
 // Save returns the association is reconciled and the next key change is
 // taken.
@@ -511,7 +518,7 @@ func TestC10EventHandlerThatEndsItsGoroutineWhileTheSaveHangs(t *testing.T) {
 		<-returned
 		armed.Store(false)
 		if waited := time.Since(start); waited != timeout {
-			t.Fatalf("the goroutine ended after %v, want SaveTimeout %v", waited, timeout)
+			t.Fatalf("the call returned after %v, want SaveTimeout %v", waited, timeout)
 		}
 		if st := p.b.e.Status(); !st.StoreUncertain || st.SavesAbandoned != 1 || !ev.has("KEY_STORE_UNCERTAIN") {
 			t.Fatalf("after the bound: %+v, uncertain event %v", st, ev.has("KEY_STORE_UNCERTAIN"))

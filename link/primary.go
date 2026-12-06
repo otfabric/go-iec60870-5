@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/otfabric/go-iec60870-5/ft12"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 )
 
 // Class is the class of user data a primary requests.
@@ -95,6 +96,23 @@ func (pr *Primary) Done() <-chan struct{} { return pr.p.readDone }
 // error, or a callback that did not return normally (wrapping
 // [ErrClosed]).
 func (pr *Primary) Err() error { return pr.p.err() }
+
+// DroppedLogEntries returns how many entries for Config.Logger the
+// station dropped: the Logger runs on a goroutine of its own, never on
+// the reader or the writer, and its queue holds 1024 entries.
+func (pr *Primary) DroppedLogEntries() uint64 { return pr.p.log.Dropped() }
+
+// FlushLogEntries returns nil once every entry for Config.Logger that the
+// station queued before the call has been written or dropped and counted
+// (DroppedLogEntries), or ctx.Err() when ctx ends first. It also works
+// after the station stopped. While it waits it holds no lock of the
+// station and stops nothing: the reader and the writer go on. A Logger
+// call that does not return is waited for only until ctx ends. Called from
+// the Logger, it returns [iec60870.ErrFlushFromObserver] at once. No
+// goroutine of this module calls it.
+func (pr *Primary) FlushLogEntries(ctx context.Context) error {
+	return lane.WaitAll(ctx, pr.p.log.Lanes()...)
+}
 
 // nextFCB toggles and returns the FCB for a new message to addr.
 func (pr *Primary) nextFCB(addr uint16) bool {
