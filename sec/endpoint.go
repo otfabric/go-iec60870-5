@@ -126,6 +126,10 @@ type Endpoint struct {
 	clock         time.Time // the latest time the caller passed
 	stats         Statistics
 	pendingEvents []Event // told to OnEvent when the lock is released
+	// sink, when set, queues the events collected meanwhile in place of
+	// events: those of a connection that does not carry the association
+	// (receiveAs), on the queue its station keeps for such connections.
+	sink func(func()) bool
 
 	// statistic reports (controlled station)
 	reported  Statistics // the value last reported
@@ -291,15 +295,20 @@ func (e *Endpoint) unlock() {
 	e.startFill()
 	ev := e.pendingEvents
 	e.pendingEvents = nil
+	put := e.events.Put
+	if e.sink != nil {
+		put, e.sink = e.sink, nil
+	}
 	e.mu.Unlock()
 	if job != nil {
 		defer e.await(job)
 	}
 	if f := e.cfg.OnEvent; f != nil {
 		for _, x := range ev {
-			// An observation, on the Endpoint's goroutine for events,
-			// never on the caller's; a panic changes nothing (OBS-R02).
-			e.events.Put(func() { _ = callback.Call(e.log.Security(), "sec.Config.OnEvent", func() { f(x) }) })
+			// An observation, on the Endpoint's goroutine for events (or
+			// the station's, see sink), never on the caller's; a panic
+			// changes nothing (OBS-R02).
+			put(func() { _ = callback.Call(e.log.Security(), "sec.Config.OnEvent", func() { f(x) }) })
 		}
 	}
 }
@@ -317,7 +326,9 @@ const EventQueueLength = 256
 // DroppedSecurityEvents returns how many security events the Endpoint did
 // not tell Config.OnEvent: those dropped because EventQueueLength were
 // queued, and those whose OnEvent ended its goroutine (runtime.Goexit).
-// A cumulative total.
+// A cumulative total. The events an iec104 server queues on its own
+// queue for connections that do not carry the association are counted by
+// the server (see [Config].OnEvent).
 func (e *Endpoint) DroppedSecurityEvents() uint64 { return e.events.Dropped() }
 
 // FlushSecurityEvents returns nil once every security event the Endpoint
@@ -328,7 +339,8 @@ func (e *Endpoint) DroppedSecurityEvents() uint64 { return e.events.Dropped() }
 // a context that bounds the wait. Called from OnEvent, or from a Logger or
 // Metrics method of a station, it returns [iec60870.ErrFlushFromObserver]
 // at once. No goroutine of this module calls it; FlushObservations of an
-// iec104 client or server waits for the events of its endpoints too.
+// iec104 client or server waits for the events of its endpoints too, and
+// for those a server queues on its own (see [Config].OnEvent).
 func (e *Endpoint) FlushSecurityEvents(ctx context.Context) error { return e.events.Wait(ctx) }
 
 func (e *Endpoint) inc(s Stat, err error) {

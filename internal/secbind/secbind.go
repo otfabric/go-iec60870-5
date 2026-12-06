@@ -18,8 +18,11 @@ import (
 // its own, without changing the association, until a message authenticates
 // the connection. Then the connection carries the association from that
 // message on, and bound is true. data and out are what
-// sec.Endpoint.Receive returns; out goes to owner's connection.
-var ReceiveAs func(ep any, owner any, now time.Time, raw []byte) (data []byte, out [][]byte, bound bool, err error)
+// sec.Endpoint.Receive returns; out goes to owner's connection. events,
+// when not nil, queues the calls of Config.OnEvent for the security events
+// of a call that does not bind owner, in place of the Endpoint's own queue,
+// and reports whether it did; one it refuses is dropped and counted by it.
+var ReceiveAs func(ep any, owner any, now time.Time, raw []byte, events func(func()) bool) (data []byte, out [][]byte, bound bool, err error)
 
 // Events returns the lane on which the *sec.Endpoint ep tells its
 // Config.OnEvent of security events, nil for anything else: a station that

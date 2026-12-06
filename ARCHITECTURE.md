@@ -201,7 +201,19 @@ goroutines at once, each in order. The security events of IEC 62351-5
 (`sec.EventQueueLength`) for the same reasons, counted apart
 (`Endpoint.DroppedSecurityEvents`): no call of the Endpoint, and so no IEC
 104 link, waits for `OnEvent`, and no log entry or Metrics call shares its
-lane.
+lane. An IEC 104 server accounts the lane of an association once the
+association is kept (`associations.commit`), so the lanes it holds are its
+own, its groups' and those of its kept associations: an association that
+is not kept leaves nothing with it. The events of a server's connections
+that do not carry an association yet (what their key management reports
+until a message authenticates them) go to one lane per redundancy group
+instead (`unboundEvents`, `secbind.ReceiveAs`): bound 256, at most an
+eighth of it for the connections of one source (an IPv4 address or an
+IPv6 /64 prefix; those without one are one source), counted in
+`Server.DroppedSecurityEvents`. However many connections there are, the
+`OnEvent` calls running at once and the events waiting are bounded by the
+kept associations and the groups, and those events never take the room or
+the goroutine of a kept association's.
 
 Each station counts the application's callbacks in progress (those of its
 Config and the link's OnFrame and OnDiscard; not the logger, and not the
@@ -257,7 +269,7 @@ it, and the station's close completes after it.
 | OnRequest, Authorizer (servers) | the handler goroutine, before the Handler | one at a time | the Authorizer's context has no deadline and ends with the close; a decision that allows after it refuses | as the Handler | as the Handler |
 | link `OnFrame`, `OnDiscard`, `OnStopped` | the link's reader or writer; `OnStopped` on the last of them | reader and writer may overlap | none | none | waits for a call in progress |
 | Logger | the logger's two lanes, ordinary and security, each a goroutine of its own | one entry at a time and in order per lane; an ordinary and a security entry may be written at once | none | 1024 ordinary and 256 security entries; more are dropped and counted (`DroppedObservations`, `DroppedLogEntries`; `DroppedSecurityLogEntries`) | not waited for; a call still running when the close completes is counted (`Abandoned`, `AbandonedTotal`); a call that does not return normally loses its entry |
-| `sec.Config.OnEvent` | the Endpoint's lane for security events, a goroutine of its own, apart from the Logger's and the Metrics' | one event at a time, in order per Endpoint; may overlap every other callback | none | 256 events (`sec.EventQueueLength`); more are dropped and counted (`Endpoint.DroppedSecurityEvents`) | not waited for; on an IEC 104 client or server a call still running when the close completes is counted (`Abandoned`, `AbandonedTotal`); one that ends its goroutine loses its event, counted |
+| `sec.Config.OnEvent` | the Endpoint's lane for security events, a goroutine of its own, apart from the Logger's and the Metrics'; on an IEC 104 server, the events of connections that do not carry an association yet are on the lane of their redundancy group | one event at a time per lane, in order per lane; an Endpoint's own and its group's may overlap; may overlap every other callback | none | 256 events per lane (`sec.EventQueueLength`), on a group's lane at most 32 from one source; more are dropped and counted (`Endpoint.DroppedSecurityEvents`, `Server.DroppedSecurityEvents`) | not waited for; on an IEC 104 client or server a call still running when the close completes is counted (`Abandoned`, `AbandonedTotal`); one that ends its goroutine loses its event, counted |
 
 `iec101/server` holds class 1 and class 2 queues (unbalanced) or a send
 queue (balanced). Control-direction ASDUs are queued to a handler goroutine;

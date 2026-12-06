@@ -217,7 +217,7 @@ func TestRemoteAfterAuthentication(t *testing.T) {
 // receiveAll passes frames received on connection owner to e.
 func receiveAll(e *Endpoint, owner any, now time.Time, frames [][]byte) (out [][]byte, bound bool, err error) {
 	for _, f := range frames {
-		_, o, b, ferr := e.receiveAs(owner, now, f)
+		_, o, b, ferr := e.receiveAs(owner, now, f, nil)
 		out = append(out, o...)
 		bound = bound || b
 		if err == nil {

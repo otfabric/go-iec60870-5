@@ -13,6 +13,7 @@ import (
 	"github.com/otfabric/go-iec60870-5/asdu"
 	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 	"github.com/otfabric/go-iec60870-5/internal/callback"
+	"github.com/otfabric/go-iec60870-5/internal/lane"
 	"github.com/otfabric/go-iec60870-5/internal/logx"
 	"github.com/otfabric/go-iec60870-5/internal/secbind"
 	"github.com/otfabric/go-iec60870-5/sec"
@@ -40,9 +41,12 @@ type associations struct {
 	// bound is how long a connection waits for the factory: the link
 	// parameter t2, so that the link can still acknowledge in time.
 	bound time.Duration
-	// account, when set, is given every endpoint the factory made, so
-	// that the server accounts the lane of its security events.
+	// account, when set, is given every association that is kept, so that
+	// the server accounts the lane of its security events.
 	account func(*sec.Endpoint)
+	// unbound queues the security events of the group's connections that
+	// are not bound to an association.
+	unbound *unboundEvents
 
 	mu      sync.Mutex
 	byAIM   map[uint16]*sec.Endpoint // authenticated
@@ -204,9 +208,6 @@ func (a *associations) make(aim uint16, m *making, log *logx.Logger) {
 		ep, err = nil, fmt.Errorf("%w: security of redundancy group %q, AIM %d: the endpoint needs the controlled role",
 			iec104.ErrInvalidOption, a.group, aim)
 	}
-	if err == nil && a.account != nil {
-		a.account(ep)
-	}
 	normal = true
 }
 
@@ -262,12 +263,13 @@ func (a *associations) release(aim uint16, ep *sec.Endpoint) {
 }
 
 // commit keeps the pending association aim: a message has authenticated a
-// connection for it. The connection stops waiting.
+// connection for it. The connection stops waiting. The server accounts the
+// lane of the association's security events from now on.
 func (a *associations) commit(aim uint16, ep *sec.Endpoint) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	p, ok := a.pending[aim]
 	if !ok || p.ep != ep {
+		a.mu.Unlock()
 		return
 	}
 	if p.refs--; p.refs == 0 {
@@ -277,7 +279,73 @@ func (a *associations) commit(aim uint16, ep *sec.Endpoint) {
 		a.byAIM = map[uint16]*sec.Endpoint{}
 	}
 	a.byAIM[aim] = ep
+	a.mu.Unlock()
+	if a.account != nil {
+		a.account(ep)
+	}
 }
+
+// unboundEvents is the queue of the security events of a group's
+// connections that are not bound to an association yet (route): what an
+// association that no message has authenticated reports, and what the
+// key management of a connection reports before it carries a kept
+// association. One goroutine tells them to sec.Config.OnEvent of their
+// Endpoint, in order. The queue holds sec.EventQueueLength events, and
+// the connections of one source (sourceOf; those without one are one
+// source) hold at most unboundShare of them; an event past either is
+// dropped and counted. The events of a kept association, of the
+// connection that carries it, are on the lane of its Endpoint: these never
+// take their room or their goroutine.
+type unboundEvents struct {
+	lane lane.Lane
+
+	mu    sync.Mutex
+	by    map[netip.Prefix]int // queued or running, by source
+	share atomic.Uint64        // dropped for the share of the source
+}
+
+// unboundShare is the part of the unbound events queue that the
+// connections of one source may hold: an eighth, below the whole.
+const unboundShare = max(1, sec.EventQueueLength/8)
+
+func newUnboundEvents() *unboundEvents {
+	u := &unboundEvents{by: map[netip.Prefix]int{}}
+	u.lane.Max = sec.EventQueueLength
+	return u
+}
+
+// put returns what queues the events of a connection of source src (the
+// zero Prefix when it has none) for secbind.ReceiveAs.
+func (u *unboundEvents) put(src netip.Prefix) func(func()) bool {
+	return func(f func()) bool {
+		u.mu.Lock()
+		if u.by[src] >= unboundShare {
+			u.mu.Unlock()
+			u.share.Add(1)
+			return false
+		}
+		u.by[src]++
+		u.mu.Unlock()
+		if u.lane.Put(func() { defer u.done(src); f() }) {
+			return true
+		}
+		u.done(src)
+		return false
+	}
+}
+
+// done gives back the room of an event of src.
+func (u *unboundEvents) done(src netip.Prefix) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.by[src]--; u.by[src] <= 0 {
+		delete(u.by, src)
+	}
+}
+
+// dropped returns how many events the queue dropped: past the share of
+// their source, past its length, or whose OnEvent ended its goroutine.
+func (u *unboundEvents) dropped() uint64 { return u.share.Load() + u.lane.Dropped() }
 
 // count returns how many associations are kept and pending.
 func (a *associations) count() (kept, pending int) {
@@ -323,6 +391,9 @@ type route struct {
 	// source is the source of the session's connection (sourceOf), for
 	// the share of factory calls; invalid when it has none.
 	source netip.Prefix
+	// events queues the security events of the session until it is bound
+	// (set.unbound, for source); made on first use.
+	events func(func()) bool
 
 	ep      atomic.Pointer[sec.Endpoint]
 	owner   any // the link, while data transfer is started and ep is nil
@@ -403,7 +474,10 @@ func (r *route) Receive(now time.Time, raw []byte) (data []byte, out [][]byte, e
 		}
 		return nil, nil, errUnbound
 	}
-	data, out, bound, err := secbind.ReceiveAs(r.cand, r.owner, now, raw)
+	if r.events == nil && r.set.unbound != nil {
+		r.events = r.set.unbound.put(r.source)
+	}
+	data, out, bound, err := secbind.ReceiveAs(r.cand, r.owner, now, raw, r.events)
 	if bound {
 		ep := r.cand
 		if r.candPending {

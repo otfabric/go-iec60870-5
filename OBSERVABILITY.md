@@ -328,11 +328,20 @@ Logger's and the Metrics' goroutines, so no log entry or Metrics call takes
 their room or runs before them. At most 256 (`sec.EventQueueLength`) wait;
 past that an event is dropped and counted in
 `Endpoint.DroppedSecurityEvents`, as is the event of an `OnEvent` that ends
-its goroutine. `FlushObservations` of an IEC 104 client or server waits for
-the events of its endpoints, `Endpoint.FlushSecurityEvents` for one
-Endpoint's; a call still running when the close completes is counted in
-`Abandoned` and `AbandonedTotal`. `OnEvent` may run at the same time as the
-other callbacks and must be safe for that. Each event is a
+its goroutine. An IEC 104 server tells the events of its connections that
+do not carry an association yet (what their key management reports until
+a message authenticates them) on one queue per redundancy group instead,
+with its own goroutine: 256 events, at most 32 of them from the
+connections of one source (an IPv4 address or an IPv6 /64 prefix; those
+without one are one source), the rest dropped and counted in
+`Server.DroppedSecurityEvents`. Each queue keeps its order: an event
+reported before a message authenticated a connection may be told after
+later ones of its association. `FlushObservations` of an IEC 104 client or
+server waits for the events of its endpoints and its groups' queues,
+`Endpoint.FlushSecurityEvents` for one Endpoint's own; a call still running
+when the close completes is counted in `Abandoned` and `AbandonedTotal`.
+`OnEvent` may run at the same time as the other callbacks, and for one
+Endpoint on both its queue and its group's, and must be safe for that. Each event is a
 `sec.Event` with its `Stat`, the mnemonic and severity of IEC 62351-5
 (`STAS_PROC_SUCC`, `STAS_PROC_FAIL`, `SKEY_PROC_SUCC`, `SKEY_PROC_FAIL`, the
 key invalidations, `KEY_AUTN_ERR`, `DATA_AUTN_ERR`, `NODE_NOT_AUTR`,

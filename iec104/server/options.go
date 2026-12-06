@@ -296,18 +296,35 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 // a negative confirmation with cause [asdu.CauseNotAuthorized] before it
 // reaches the Handler. Security can be combined with [WithTLS].
 //
-// An association tells its sec.Config.OnEvent of security events in order
-// on a goroutine of its own, never on a goroutine of a session: an OnEvent
-// that blocks holds no session and no other association, and at most
-// sec.EventQueueLength events wait for it (see
-// [sec.Endpoint.DroppedSecurityEvents]). OnEvent is an observation: one that
-// panics is logged to sec.Config.Logger and changes nothing, and one that
-// ends its goroutine (runtime.Goexit) loses that event, counted. The
-// server accounts the calls of OnEvent with those of the Logger and the
-// Metrics: [Server.FlushObservations] waits for them, and one still
-// running when the close completes is counted in Abandoned and
-// AbandonedTotal. The factory is given the group and the AIM, so an
-// OnEvent made in it can key the events of its association.
+// No goroutine of a session calls sec.Config.OnEvent. A kept association
+// (one a message has authenticated) tells the security events of the
+// connection that carries it in order on a goroutine of its own, and at
+// most sec.EventQueueLength of them wait for it (see
+// [sec.Endpoint.DroppedSecurityEvents]). The events of the connections
+// of a group that do not carry an association yet (what their key
+// management reports until a message authenticates them, for an
+// association that is kept or one that is not) are told on one queue of
+// the group, with one goroutine: it holds sec.EventQueueLength events, at
+// most an eighth of them from the connections of one source (an IPv4
+// address or an IPv6 /64 prefix; the connections without one are one
+// source), and what it drops is counted in [Server.DroppedSecurityEvents].
+// So an OnEvent that blocks holds no session; one held on a kept
+// association's event holds no other association's events, and one held on
+// the group's queue holds the events of connections that do not carry an
+// association yet, never those of a kept association. Each queue keeps its
+// order, not both together: events reported before a message
+// authenticated a connection may be told after later ones of its
+// association, and OnEvent of one Endpoint may run on both goroutines at
+// once. The lane of an association's events is the server's once the
+// association is kept; an association that is not kept leaves nothing with
+// the server. OnEvent is an observation: one that panics is logged to
+// sec.Config.Logger and changes nothing, and one that ends its goroutine
+// (runtime.Goexit) loses that event, counted. The server accounts the
+// calls of OnEvent with those of the Logger and the Metrics:
+// [Server.FlushObservations] waits for them, and one still running when
+// the close completes is counted in Abandoned and AbandonedTotal. The
+// factory is given the group and the AIM, so an OnEvent made in it can key
+// the events of its association.
 //
 // newEndpoint is called on a goroutine of its own, never under a lock of
 // the server and never on a connection's goroutines, one call at a time

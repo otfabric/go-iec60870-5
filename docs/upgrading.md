@@ -66,7 +66,10 @@ Every client, server, group and link station.
   read what `OnEvent` recorded, wait for it first, with a context that
   bounds the wait: `FlushObservations` of the client or server covers the
   events of its endpoints, `Endpoint.FlushSecurityEvents` those of one
-  Endpoint.
+  Endpoint. An IEC 104 server tells the events of connections that do not
+  carry an association yet on a queue of their redundancy group, with
+  its own goroutine and bound; `Server.DroppedSecurityEvents()` counts
+  what it drops, and `FlushObservations` waits for it.
 
   ```go
   ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -13,7 +13,8 @@ context. gorelease against v0.23.0 reports only additions
 (`DroppedObservations`, `DroppedSecurityLogEntries`, `DroppedLogEntries`,
 `FlushObservations`, `FlushLogEntries`, `ErrFlushFromObserver`,
 `sec.EventQueueLength`, `sec.Endpoint.DroppedSecurityEvents`,
-`sec.Endpoint.FlushSecurityEvents`); three behaviours change as listed
+`sec.Endpoint.FlushSecurityEvents`, the IEC 104
+`Server.DroppedSecurityEvents`); three behaviours change as listed
 under Breaking.
 
 ### Breaking
@@ -78,7 +79,22 @@ under Breaking.
   queue's room or runs before the events. The queue holds 256 events
   (`sec.EventQueueLength`); one that finds it full is dropped and counted
   in the new `Endpoint.DroppedSecurityEvents`, and so is the event of an
-  `OnEvent` that ends its goroutine (`runtime.Goexit`). Before,
+  `OnEvent` that ends its goroutine (`runtime.Goexit`). An IEC 104
+  server tells the events of its connections that do not carry an
+  association yet (what their key management reports until a message
+  authenticates them) on one queue per redundancy group instead, with one
+  goroutine: it holds 256 events, at most 32 of them from the connections
+  of one source (an IPv4 address or an IPv6 /64 prefix; those without one
+  are one source), and the new `Server.DroppedSecurityEvents` counts what
+  it drops. Those events never take the room or the goroutine of a kept
+  association's, and however many connections there are, the `OnEvent`
+  calls running at once and the events waiting are bounded by the kept
+  associations and the groups. Each queue keeps its order, not both
+  together: an event reported before a message authenticated a connection
+  may be told after later ones of its association, and `OnEvent` of one
+  Endpoint may run on both goroutines at once. The server accounts the
+  lane of an association once it is kept; an association that is not kept
+  leaves nothing with the server. Before,
   `OnEvent` ran on the goroutine that called the Endpoint, before the
   call returned: on an IEC 104 client or server, the link's own
   goroutine. While it blocked, that link received, acknowledged, timed
@@ -92,12 +108,14 @@ under Breaking.
   (it may not be told yet); one whose `OnEvent` relied on running on the
   Endpoint's caller; one whose `OnEvent` is not safe for concurrent use.
   `OnEvent` may now run at the same time as the application's other
-  callbacks (the Logger, the Metrics, the handlers) and as calls of the
-  Endpoint, and must be safe for that. Migration: make `OnEvent` safe for
+  callbacks (the Logger, the Metrics, the handlers), as calls of the
+  Endpoint and, on an IEC 104 server, as itself for one Endpoint, and
+  must be safe for that. Migration: make `OnEvent` safe for
   concurrent use; to have every event made so far, call
   `FlushObservations` of the IEC 104 client or server, or
   `Endpoint.FlushSecurityEvents`, with a context that bounds the wait;
-  read `DroppedSecurityEvents` to see what was lost. A client or server
+  read `DroppedSecurityEvents` of the Endpoint and of the IEC 104 server
+  to see what was lost. A client or server
   accounts the calls of `OnEvent` of its endpoints with those of the
   Logger and the Metrics: no close waits for them, and one still running
   when the close completes is counted in `AbandonedTotal`, and in
@@ -162,6 +180,28 @@ under Breaking.
   key change waits `SaveTimeout`, a further key change is discarded with
   `ErrKeyStoreUncertain` until the save returns, and the events are
   counted), `TestC8OnEventThatBlocksLeavesTheStateReadable`.
+- `Server.DroppedSecurityEvents` (IEC 104): the security events of
+  connections that do not carry an association yet that the queue of
+  their redundancy group dropped, past its 256 events or past the 32 of
+  their source, or lost to an `OnEvent` that ended its goroutine.
+  `FlushObservations` waits for that queue. Tests:
+  `iec104/server.TestLanesOfAssociationsThatAreNotKept` (2000 connections
+  that name an AIM and end before a message authenticates them: the
+  server's lanes are unchanged, every endpoint the factory made is
+  collected and the heap is back within 1 MiB; one kept association adds
+  one lane), `TestEventsOfUnboundSessionsAreBounded` (`OnEvent` held, 1001
+  such connections of two sources and 1000 more that name a kept
+  association: one call runs at a time, the goroutines grow by at most
+  2, the events past the queue are dropped and counted, the kept
+  association's events are told meanwhile and it drops none, and
+  everything is told or counted after the release),
+  `TestEventsOfUnboundSessionsBySource` (one source's events past 32 are
+  dropped while another source's are told; those without an address are
+  one source). Each fails when those events are on the lanes of their
+  associations and the server accounts every endpoint its factory makes
+  (2003 lanes, 2000 endpoints still reachable, 1000 calls at once, 1001
+  goroutines, 680 events dropped by the kept association, 400 events of
+  one source told).
 
 ### Fixed
 

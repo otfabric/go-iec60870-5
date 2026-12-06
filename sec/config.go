@@ -106,6 +106,16 @@ type Config struct {
 	// about: the Endpoint is one association, so an OnEvent made for each
 	// Endpoint (for an iec104 server, in the factory of
 	// server.WithSecurity, which is given the group and the AIM) keys it.
+	//
+	// An iec104 server tells the events of its connections that do not
+	// carry an association yet (what their key management reports before
+	// a message authenticates them) on a queue of its own instead, with
+	// its own goroutine and bound (server.WithSecurity): those are in
+	// order on that queue, the Endpoint's own in order on the Endpoint's,
+	// not across the two, and OnEvent of one Endpoint may run on both
+	// goroutines at once. [Endpoint.FlushSecurityEvents] and
+	// [Endpoint.DroppedSecurityEvents] cover the Endpoint's own queue;
+	// the server's FlushObservations and DroppedSecurityEvents cover its.
 	OnEvent func(Event)
 
 	// Logger receives the log entry of an OnEvent that panicked; nil is

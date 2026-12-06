@@ -464,6 +464,16 @@ type Config struct {
 	// about: the Endpoint is one association, so an OnEvent made for each
 	// Endpoint (for an iec104 server, in the factory of
 	// server.WithSecurity, which is given the group and the AIM) keys it.
+	//
+	// An iec104 server tells the events of its connections that do not
+	// carry an association yet (what their key management reports before
+	// a message authenticates them) on a queue of its own instead, with
+	// its own goroutine and bound (server.WithSecurity): those are in
+	// order on that queue, the Endpoint's own in order on the Endpoint's,
+	// not across the two, and OnEvent of one Endpoint may run on both
+	// goroutines at once. [Endpoint.FlushSecurityEvents] and
+	// [Endpoint.DroppedSecurityEvents] cover the Endpoint's own queue;
+	// the server's FlushObservations and DroppedSecurityEvents cover its.
 	OnEvent func(Event)
 
 	// Logger receives the log entry of an OnEvent that panicked; nil is
@@ -598,6 +608,9 @@ type Endpoint struct {
 	// the latest time the caller passed
 
 	// told to OnEvent when the lock is released
+	// sink, when set, queues the events collected meanwhile in place of
+	// events: those of a connection that does not carry the association
+	// (receiveAs), on the queue its station keeps for such connections.
 
 	// statistic reports (controlled station)
 	// the value last reported
@@ -713,7 +726,7 @@ Down reports that the connection was lost or data transfer stopped. A running pr
 func (e *Endpoint) DroppedSecurityEvents() uint64
 ```
 
-DroppedSecurityEvents returns how many security events the Endpoint did not tell Config.OnEvent: those dropped because EventQueueLength were queued, and those whose OnEvent ended its goroutine (runtime.Goexit). A cumulative total.
+DroppedSecurityEvents returns how many security events the Endpoint did not tell Config.OnEvent: those dropped because EventQueueLength were queued, and those whose OnEvent ended its goroutine (runtime.Goexit). A cumulative total. The events an iec104 server queues on its own queue for connections that do not carry the association are counted by the server (see [Config](#type-config).OnEvent).
 
 #### func (Endpoint) Err
 
@@ -729,7 +742,7 @@ Err returns why the last key management procedure failed, or nil.
 func (e *Endpoint) FlushSecurityEvents(ctx context.Context) error
 ```
 
-FlushSecurityEvents returns nil once every security event the Endpoint queued before the call has been told to Config.OnEvent or dropped and counted (DroppedSecurityEvents), or ctx.Err() when ctx ends first. While it waits it holds no lock of the Endpoint and stops nothing. An OnEvent that does not return is waited for only until ctx ends, so call it with a context that bounds the wait. Called from OnEvent, or from a Logger or Metrics method of a station, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it; FlushObservations of an iec104 client or server waits for the events of its endpoints too.
+FlushSecurityEvents returns nil once every security event the Endpoint queued before the call has been told to Config.OnEvent or dropped and counted (DroppedSecurityEvents), or ctx.Err() when ctx ends first. While it waits it holds no lock of the Endpoint and stops nothing. An OnEvent that does not return is waited for only until ctx ends, so call it with a context that bounds the wait. Called from OnEvent, or from a Logger or Metrics method of a station, it returns [iec60870.ErrFlushFromObserver](https://pkg.go.dev/github.com/otfabric/go-iec60870-5#ErrFlushFromObserver) at once. No goroutine of this module calls it; FlushObservations of an iec104 client or server waits for the events of its endpoints too, and for those a server queues on its own (see [Config](#type-config).OnEvent).
 
 #### func (Endpoint) Owns
 

@@ -171,7 +171,8 @@ func New(h Handler, opts ...Option) (*Server, error) {
 	if o.security != nil {
 		for _, g := range groups {
 			g.assoc = &associations{group: g.name, params: o.asduParams, newEndpoint: o.security, bound: o.params.T2,
-				account: func(ep *sec.Endpoint) { srv.running.AddLanes(secbind.Events(ep)) }}
+				account: func(ep *sec.Endpoint) { srv.running.AddLanes(secbind.Events(ep)) }, unbound: newUnboundEvents()}
+			srv.running.AddLanes(&g.assoc.unbound.lane)
 		}
 	}
 	srv.groups = groups
@@ -805,11 +806,33 @@ func (s *Server) DroppedObservations() uint64 { return s.obs.Dropped() + s.log.D
 // from DroppedObservations.
 func (s *Server) DroppedSecurityLogEntries() uint64 { return s.log.DroppedSecurity() }
 
+// DroppedSecurityEvents returns how many security events of connections
+// not bound to an association the server did not tell sec.Config.OnEvent
+// ([WithSecurity]). Until a message authenticates a connection for its
+// association, its events are on a queue of its redundancy group with one
+// goroutine, which holds sec.EventQueueLength events, at most an eighth
+// of them from the connections of one source (an IPv4 address or an IPv6
+// /64 prefix): an event past either is dropped and counted here, and so is
+// one whose OnEvent ends its goroutine. The events of a kept association,
+// of the connection that carries it, are on the queue of its Endpoint and
+// counted by sec.Endpoint.DroppedSecurityEvents. A cumulative total, apart
+// from DroppedObservations and DroppedSecurityLogEntries.
+func (s *Server) DroppedSecurityEvents() uint64 {
+	var n uint64
+	for _, g := range s.groups {
+		if g.assoc != nil && g.assoc.unbound != nil {
+			n += g.assoc.unbound.dropped()
+		}
+	}
+	return n
+}
+
 // FlushObservations returns nil once every call of the Logger and of the
 // Metrics hooks that the server queued before the call, and every call of
-// sec.Config.OnEvent of the endpoints of its associations
-// ([WithSecurity]), has been made or dropped and counted
-// (DroppedObservations, sec.Endpoint.DroppedSecurityEvents), or ctx.Err()
+// sec.Config.OnEvent of its kept associations and of its connections that
+// do not carry one yet ([WithSecurity]), has been made or dropped and
+// counted (DroppedObservations, DroppedSecurityEvents,
+// sec.Endpoint.DroppedSecurityEvents), or ctx.Err()
 // when ctx ends first. It also works after Close, which does not wait for the calls
 // still queued. While it waits it holds no lock of the server and takes
 // no worker: the link goes on sending, acknowledging and timing. A call

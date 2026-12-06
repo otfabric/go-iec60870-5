@@ -31,9 +31,12 @@ type Running struct {
 
 	// lanes are the station's observation lanes, which no close waits
 	// for; left are the calls running on them when the close completed.
-	// lanes is guarded by lmu: AddLanes adds to it while the station runs.
+	// lanes and has are guarded by lmu: AddLanes adds to them while the
+	// station runs; has holds the lanes of lanes, so that adding one is
+	// O(1).
 	lmu       sync.Mutex
 	lanes     []*lane.Lane
+	has       map[*lane.Lane]struct{}
 	left      atomic.Pointer[[]laneCall]
 	laneTotal atomic.Uint64
 }
@@ -227,16 +230,22 @@ func (r *Running) Lanes(tail interface{ After(func()) }, ls ...*lane.Lane) {
 }
 
 // AddLanes adds lanes to those of [Running.Lanes] while the station runs:
-// the lanes of the security events of an association the station takes
-// up. A lane it has already is not added again; nil lanes are skipped.
+// the lanes of the security events of an association the station keeps.
+// A lane it has already is not added again, in O(1); nil lanes are
+// skipped.
 // One added after the close completed is not accounted.
 func (r *Running) AddLanes(ls ...*lane.Lane) {
 	r.lmu.Lock()
 	defer r.lmu.Unlock()
 	for _, l := range ls {
-		if l != nil && !slices.Contains(r.lanes, l) {
-			r.lanes = append(r.lanes, l)
+		if _, ok := r.has[l]; l == nil || ok {
+			continue
 		}
+		if r.has == nil {
+			r.has = map[*lane.Lane]struct{}{}
+		}
+		r.has[l] = struct{}{}
+		r.lanes = append(r.lanes, l)
 	}
 }
 
