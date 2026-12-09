@@ -116,7 +116,9 @@ err = c.Command(ctx, ca, asdu.SingleCommand{IOA: 500, Value: true, Select: true}
 Client methods: `WaitUp`, `State`, `Close`, `Shutdown`, `Done`, `Err`, `NoReplyDropped`, `Send`,
 `Interrogate`, `CounterInterrogate`, `Read`, `Command`, `Deactivate`,
 `Parameter` (P_ME_NA/NB/NC_1, P_AC_NA_1), `ClockSync`, `TestCommand` (C_TS_NA_1), `ResetProcess`, `MeasureDelay`,
-`SetDelay` (C_CD_NA_1). `WaitUp` returns after `Config.OnState` for the
+`SetDelay` (C_CD_NA_1). With a two-octet cause of transmission the requests
+carry `Config.Originator` (an ASDU given to `Send` keeps an originator of its
+own). `WaitUp` returns after `Config.OnState` for the
 change to `StateUp` has returned; a request returns at its context
 deadline even while the link layer is still repeating it. A request from
 `Config.Handler` or `OnState` returns `iec101.ErrInHandler` at once (in

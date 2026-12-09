@@ -79,6 +79,12 @@ type Config struct {
 	// so far, instead of growing until its deadline. Zero means
 	// [DefaultMaxResult]; negative means no bound, as before v0.6.0.
 	MaxResult int
+	// Originator is the originator address of the requests the client
+	// builds and of the ASDUs given to Send without one, when the cause
+	// of transmission has two octets (Params.ASDU.CauseSize 2,
+	// IEC 60870-5-101:2003 7.2.3). Zero, the default, is the default
+	// originator. With a one-octet cause it is not on the wire.
+	Originator uint8
 	// AbandonTimeout bounds how long a request that ended without its
 	// answer (at its deadline, say) stays registered for that answer, so
 	// that a later request does not take it; meanwhile a new request the
@@ -706,6 +712,11 @@ func (c *Client) send(ctx context.Context, a *asdu.ASDU) error {
 		if err := iec101.Validate(a, c.cfg.ASDU); err != nil {
 			return telecontrol.NotSent(err)
 		}
+	}
+	if a.Originator == 0 && c.cfg.Originator != 0 {
+		withOA := *a // the caller's ASDU stays as it was given
+		withOA.Originator = c.cfg.Originator
+		a = &withOA
 	}
 	raw, err := a.Encode(c.cfg.ASDU)
 	if err != nil {
