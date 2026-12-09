@@ -123,7 +123,10 @@ the data of the requested record address.
 
 `server.New(rw, cfg)` answers the link and serves from a `server.Store`:
 `AddPeriod(record, IntegratedTotals)` adds one integration period (oldest
-first), `AddSinglePoints(record, ...)` adds events. It answers C_RD_NA_2
+first), `AddSinglePoints(record, ...)` adds events, and `TrimTotals` and
+`TrimPoints` drop the oldest of a record address beyond a bound, for an
+application that adds periods as they end and keeps a bounded history
+(`TestTrimTotalsKeepsTheNewestPeriods`). It answers C_RD_NA_2
 and C_TI_NA_2 itself and runs C_CI_* and C_SP_* reads with confirmation,
 data and termination, splitting periods over several frames where needed.
 Other requests go to the `Handler`, which answers with `Send` and `Mirror`.

@@ -1,5 +1,17 @@
 # Release notes
 
+## Unreleased
+
+A bounded history in the IEC 102 server's store: `server.Store.TrimTotals`
+and `server.Store.TrimPoints` drop the oldest integration periods (or
+single-point information) of a record address beyond a given number and
+return how many they dropped. Before, the store kept every period added,
+so an application that adds one at the end of each integration period
+grew it without end. Two methods are added; nothing is removed or
+changed.
+
+---
+
 ## v0.23.0
 
 **Date:** 2026-12-05

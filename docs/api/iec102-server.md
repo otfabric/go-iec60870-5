@@ -457,3 +457,19 @@ func (s *Store) AddSinglePoints(record uint8, pts ...iec102.SinglePoint)
 ```
 
 AddSinglePoints adds single-point information to record address record (normally a list address 50..55).
+
+#### func (Store) TrimPoints
+
+```go
+func (s *Store) TrimPoints(record uint8, max int) int
+```
+
+TrimPoints drops the oldest single-point information of record address record until at most max objects are left, and returns how many it dropped. A max below zero is taken as zero.
+
+#### func (Store) TrimTotals
+
+```go
+func (s *Store) TrimTotals(record uint8, max int) int
+```
+
+TrimTotals drops the oldest integration periods of record address record until at most max are left, and returns how many it dropped. An application that adds a period at the end of each one calls it to keep a bounded history: the store keeps every period added until then. A max below zero is taken as zero.

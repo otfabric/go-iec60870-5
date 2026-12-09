@@ -44,6 +44,47 @@ func (s *Store) AddSinglePoints(record uint8, pts ...iec102.SinglePoint) {
 	s.points[record] = append(s.points[record], pts...)
 }
 
+// TrimTotals drops the oldest integration periods of record address record
+// until at most max are left, and returns how many it dropped. An
+// application that adds a period at the end of each one calls it to keep
+// a bounded history: the store keeps every period added until then. A max
+// below zero is taken as zero.
+func (s *Store) TrimTotals(record uint8, max int) int {
+	max = maxInt(max, 0)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all := s.totals[record]
+	n := len(all) - max
+	if n <= 0 {
+		return 0
+	}
+	s.totals[record] = slices.Clone(all[n:])
+	return n
+}
+
+// TrimPoints drops the oldest single-point information of record address
+// record until at most max objects are left, and returns how many it
+// dropped. A max below zero is taken as zero.
+func (s *Store) TrimPoints(record uint8, max int) int {
+	max = maxInt(max, 0)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all := s.points[record]
+	n := len(all) - max
+	if n <= 0 {
+		return 0
+	}
+	s.points[record] = slices.Clone(all[n:])
+	return n
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 // minuteKey orders TimeA values by their date and time fields, ignoring
 // the flags.
 func minuteKey(t iec102.TimeA) uint32 {
