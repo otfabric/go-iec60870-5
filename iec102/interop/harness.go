@@ -29,9 +29,9 @@ import (
 )
 
 // gisceImage is the reference: the gisce/iec870ree v0.14.1 client of
-// otfabric/iec60870-5-interop v0.5.0 (contract 2.3), pinned by multi-arch
+// otfabric/iec60870-5-interop v0.7.0 (contract 2.3), pinned by multi-arch
 // index digest (the release's manifest.json).
-const gisceImage = "ghcr.io/otfabric/iec60870-5-interop-iec102-gisce@sha256:6859e02a1c41406972f65213c000dbc977a939162d4aa1e20d48ae9cbe7f19ad"
+const gisceImage = "ghcr.io/otfabric/iec60870-5-interop-iec102-gisce@sha256:4bcbf343d4dd1a36b0a1a38b56684cc4c5a4eb14b9c67b577126eabf79b1dc24"
 
 type adapter struct {
 	name, image string

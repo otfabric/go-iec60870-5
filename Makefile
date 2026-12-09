@@ -34,17 +34,17 @@ COVER_PKGS := $(shell go list ./... | grep -v -e '/examples' -e '/internal/testu
 INTEROP_TAGS := interop
 
 # Reference implementations for 'make interop': the IEC 104 images of
-# otfabric/iec60870-5-interop v0.5.0 (contract 2.3; lib60870-C v2.4.1,
+# otfabric/iec60870-5-interop v0.7.0 (contract 2.3; lib60870-C v2.4.1,
 # OpenMUC j60870 1.8.0, wendy512/iec104 v1.0.4 on go-iecp5 v1.2.6,
 # cB-Sigma/iec60870 v0.3.0 with IEC 62351-5, pascaldekloe/part5 v0.3.0),
 # pinned by multi-arch index digest (manifest.json of the release).
 # Keep in step with iec104/interop/harness.go. Override to test other builds, e.g.
 #   make interop IEC104_INTEROP_OPENMUC_IMAGE=ghcr.io/otfabric/iec60870-5-interop-iec104-openmuc:dev
-IEC104_INTEROP_LIB60870_IMAGE ?= ghcr.io/otfabric/iec60870-5-interop-iec104-lib60870@sha256:6b5579313245cda64a31f308b0b83b01041698807539e2ed6b5885ee9d929a34
-IEC104_INTEROP_OPENMUC_IMAGE  ?= ghcr.io/otfabric/iec60870-5-interop-iec104-openmuc@sha256:eebe06e6bdd2a7c23ac66d49c79249f56cae3d88d64ac1e6890d8bc905e83308
-IEC104_INTEROP_WENDY512_IMAGE ?= ghcr.io/otfabric/iec60870-5-interop-iec104-wendy512@sha256:522ccfd92c095e3a90cc67d6f71b4b82b96e8411d28678a59e312259d43b1c55
-IEC104_INTEROP_CBSIGMA_IMAGE  ?= ghcr.io/otfabric/iec60870-5-interop-iec104-cbsigma@sha256:68f025d84b0f16c412aa0e23c036152ae73b1b23d9012aa009d4ca13c65ed53e
-IEC104_INTEROP_PART5_IMAGE    ?= ghcr.io/otfabric/iec60870-5-interop-iec104-part5@sha256:4a623326447c479f439d7ca1276039d4671ca731809b2957f44855b1f6ac884a
+IEC104_INTEROP_LIB60870_IMAGE ?= ghcr.io/otfabric/iec60870-5-interop-iec104-lib60870@sha256:6a63d8e6a4eab49d2e41efc0d1ed61e5a98045f501ebb6dd1cd908aa66871780
+IEC104_INTEROP_OPENMUC_IMAGE  ?= ghcr.io/otfabric/iec60870-5-interop-iec104-openmuc@sha256:821362998f60bbc220a5f15eaa2b011e18620874a9af10ad809319d825b99fa2
+IEC104_INTEROP_WENDY512_IMAGE ?= ghcr.io/otfabric/iec60870-5-interop-iec104-wendy512@sha256:3b43a9d752f293bf19341828c0213b221edac834c237b24aa377da92330e3b17
+IEC104_INTEROP_CBSIGMA_IMAGE  ?= ghcr.io/otfabric/iec60870-5-interop-iec104-cbsigma@sha256:ff7de5742863e004a5395341a72f397fb6d2ad4a8f128606b758d8b641d421b1
+IEC104_INTEROP_PART5_IMAGE    ?= ghcr.io/otfabric/iec60870-5-interop-iec104-part5@sha256:16ce2a617d55cc799c9d628a9b77612ad59d524afbb7a415a06761ed1f9403ca
 
 all: build ## Default target: build the examples
 

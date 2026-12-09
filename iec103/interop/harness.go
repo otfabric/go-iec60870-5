@@ -29,14 +29,14 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec103/server"
 )
 
-// The references: the IEC 103 images of otfabric/iec60870-5-interop v0.5.0
+// The references: the IEC 103 images of otfabric/iec60870-5-interop v0.7.0
 // (contract 2.3: generic services and the transmission of disturbance data),
 // pinned by multi-arch index digest (the release's manifest.json).
 var stacks = []struct{ name, env, image string }{
-	{"vitusdong", "IEC103_INTEROP_VITUSDONG_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-vitusdong@sha256:aa473f10cb8462e0adcc9ceb0c296af91517392ce0971be1a0f26a3fde2b2429"},
-	{"ariec103", "IEC103_INTEROP_ARIEC103_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-ariec103@sha256:9ef0df986e74385da8b171b217665a331aee9ed2446314df23b22abd5ab4d012"},
-	{"open103", "IEC103_INTEROP_OPEN103_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-open103@sha256:56ef05691794d3addac5ff36fc0cea10a1e88d3db332a8391f789729d7cd2b05"},
-	{"goiecp5", "IEC103_INTEROP_GOIECP5_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-goiecp5@sha256:ae042e80fdd077e346a84e8769201916d6ed92bb40aebcb626e0321d009be2fa"},
+	{"vitusdong", "IEC103_INTEROP_VITUSDONG_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-vitusdong@sha256:e6f3aa937b948ed428b1a85b940be9b2217faff9fc98dcabd70a70aeedc5b460"},
+	{"ariec103", "IEC103_INTEROP_ARIEC103_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-ariec103@sha256:2d4e999d39cc8e698a0d9472e8475bb7313446967707ed74c2ba54a3f7e1d75e"},
+	{"open103", "IEC103_INTEROP_OPEN103_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-open103@sha256:4d1a843335103d42abaf83a174cebeda2b9c255f486e79cb8069a4e6cb488d9a"},
+	{"goiecp5", "IEC103_INTEROP_GOIECP5_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec103-goiecp5@sha256:b35f87e37865aae05f41080d3a7c88b1d019012b40f5d4f595f5c4e6678d129a"},
 	// OT Fabric's own stack, as published by iec60870-5-interop (ADR-0012):
 	// not a reference. It runs only when IEC103_INTEROP_OTFABRIC_IMAGE names
 	// an image, and shows compatibility between releases of this module, not

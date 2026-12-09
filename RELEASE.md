@@ -1,5 +1,49 @@
 # Release notes
 
+## v0.23.1
+
+**Date:** 2026-12-09
+**Previous release:** v0.23.0
+
+The interop suites of all four standards move to the reference images of
+otfabric/iec60870-5-interop v0.7.0 (was v0.5.0). No change to the library's
+code or API.
+
+### Changed
+
+- Interop pin: iec60870-5-interop v0.7.0 (contract 2.3, unchanged), its 13
+  reference images pinned by multi-arch index digest in
+  `iec101/interop/harness.go`, `iec102/interop/harness.go`,
+  `iec103/interop/harness.go`, `iec104/interop/harness.go` (and
+  `interopRelease`, which the IEC 104 suite compares with the version each
+  image reports), the Makefile and the Interop workflow. Upstream since
+  v0.5.0: digitalpetri/iec60870 `97e2c38` (was `33e52b3`; dependency updates
+  and tests only), masarray/ARIEC103 v1.2.31-5-g41c4280 (was
+  v1.2.31-3-gec08dd7; documentation only), riclolsen/go-iecp5 v0.5.0 (was
+  v0.4.7; security-event reporting, the same frames from its cs103 client),
+  and new base image digests.
+- The copied harness tables (`testdata/cases.tsv`, `known-bugs.tsv`,
+  `known-bugs-consumer.tsv`) are refreshed from v0.7.0. The ARIEC103 and
+  digitalpetri known bugs name the new upstream versions; with the old
+  tables the new images would report them as unknown differences.
+- Docs (README, TESTING, LIMITATIONS, INTEROPERABILITY, docs/FEATURE-STATUS,
+  docs/iec102, docs/iec103, docs/iec104) name the v0.7.0 images.
+  docs/iec103/INTEROPERABILITY.md records that harness v0.7.0 marks
+  vitusdong as not a standard oracle for most procedures (harness issue
+  #25), and that `iec103/server` takes a clock synchronization whatever its
+  function type, which is how vitusdong's client (ASDU 6 with FUN 0 instead
+  of GLB, clause 7.3.2.1) passes (interpretation).
+
+### Verified
+
+Locally on linux/arm64 (Docker on macOS), 2026-12-09, on the pinned v0.7.0
+images: IEC 101 passed (235 s); IEC 102 2 top-level tests, 19 subtests
+passed, 0 failed; IEC 103 4 top-level tests, 75 subtests passed, 38 skipped
+(known bugs or undeclared features), 0 failed, the same as on v0.5.0;
+IEC 104 passed (737 s).
+
+---
+
 ## v0.23.0
 
 **Date:** 2026-12-05
