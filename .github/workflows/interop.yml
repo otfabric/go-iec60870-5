@@ -56,15 +56,15 @@ env:
   # The full set of references runs here: a procedure that none of them declares
   # fails, it does not skip.
   IEC104_REQUIRE_INTEROP: "1"
-  # The IEC 104 images of otfabric/iec60870-5-interop v0.5.0 (contract 2.3):
+  # The IEC 104 images of otfabric/iec60870-5-interop v0.7.0 (contract 2.3):
   # lib60870-C v2.4.1, OpenMUC j60870 1.8.0, wendy512/iec104 v1.0.4 on
   # go-iecp5 v1.2.6, cB-Sigma/iec60870 v0.3.0, pascaldekloe/part5 v0.3.0.
   # Keep in step with the Makefile and iec104/interop/harness.go.
-  IEC104_INTEROP_LIB60870_IMAGE: ${{ inputs.lib60870_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-lib60870@sha256:6b5579313245cda64a31f308b0b83b01041698807539e2ed6b5885ee9d929a34' }}
-  IEC104_INTEROP_OPENMUC_IMAGE: ${{ inputs.openmuc_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-openmuc@sha256:eebe06e6bdd2a7c23ac66d49c79249f56cae3d88d64ac1e6890d8bc905e83308' }}
-  IEC104_INTEROP_WENDY512_IMAGE: ${{ inputs.wendy512_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-wendy512@sha256:522ccfd92c095e3a90cc67d6f71b4b82b96e8411d28678a59e312259d43b1c55' }}
-  IEC104_INTEROP_CBSIGMA_IMAGE: ${{ inputs.cbsigma_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-cbsigma@sha256:68f025d84b0f16c412aa0e23c036152ae73b1b23d9012aa009d4ca13c65ed53e' }}
-  IEC104_INTEROP_PART5_IMAGE: ${{ inputs.part5_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-part5@sha256:4a623326447c479f439d7ca1276039d4671ca731809b2957f44855b1f6ac884a' }}
+  IEC104_INTEROP_LIB60870_IMAGE: ${{ inputs.lib60870_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-lib60870@sha256:6a63d8e6a4eab49d2e41efc0d1ed61e5a98045f501ebb6dd1cd908aa66871780' }}
+  IEC104_INTEROP_OPENMUC_IMAGE: ${{ inputs.openmuc_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-openmuc@sha256:821362998f60bbc220a5f15eaa2b011e18620874a9af10ad809319d825b99fa2' }}
+  IEC104_INTEROP_WENDY512_IMAGE: ${{ inputs.wendy512_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-wendy512@sha256:3b43a9d752f293bf19341828c0213b221edac834c237b24aa377da92330e3b17' }}
+  IEC104_INTEROP_CBSIGMA_IMAGE: ${{ inputs.cbsigma_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-cbsigma@sha256:ff7de5742863e004a5395341a72f397fb6d2ad4a8f128606b758d8b641d421b1' }}
+  IEC104_INTEROP_PART5_IMAGE: ${{ inputs.part5_image || 'ghcr.io/otfabric/iec60870-5-interop-iec104-part5@sha256:16ce2a617d55cc799c9d628a9b77612ad59d524afbb7a415a06761ed1f9403ca' }}
 
 jobs:
   interop:
@@ -121,7 +121,7 @@ jobs:
           if-no-files-found: ignore
 
   # IEC 60870-5-101: the client against the lib60870-C, cB-Sigma and
-  # digitalpetri servers of otfabric/iec60870-5-interop v0.5.0 (contract 2.3),
+  # digitalpetri servers of otfabric/iec60870-5-interop v0.7.0 (contract 2.3),
   # and their clients against the server, unbalanced and balanced, with the
   # default and four other sets of field sizes. Images pinned by digest in
   # iec101/interop/harness.go.
@@ -143,7 +143,7 @@ jobs:
 
   # IEC 60870-5-103: the clients of vitusdong/iec103-dotnet, ARIEC103,
   # Open103 and go-iecp5 against the server, and the client against the
-  # vitusdong server, of otfabric/iec60870-5-interop v0.5.0 (contract 2.3),
+  # vitusdong server, of otfabric/iec60870-5-interop v0.7.0 (contract 2.3),
   # pinned by digest in iec103/interop/harness.go.
   iec103:
     name: IEC 103 against vitusdong + ARIEC103 + Open103 + go-iecp5, both directions
@@ -162,7 +162,7 @@ jobs:
         run: make interop-iec103
 
   # IEC 60870-5-102: the client of gisce/iec870ree (REE profile) of
-  # otfabric/iec60870-5-interop v0.5.0 (contract 2.3) against iec102/server.
+  # otfabric/iec60870-5-interop v0.7.0 (contract 2.3) against iec102/server.
   # The image is pinned by digest in iec102/interop/harness.go.
   iec102:
     name: IEC 102 against gisce/iec870ree (server)

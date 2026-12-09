@@ -1,4 +1,4 @@
-# Copied from otfabric/iec60870-5-interop tests/iec102/known-bugs.tsv at v0.5.0 (contract 2.3).
+# Copied from otfabric/iec60870-5-interop tests/iec102/known-bugs.tsv at v0.7.0 (contract 2.3).
 # Known bugs of upstream versions for IEC 60870-5-102.
 # Same columns and rules as tests/iec104/known-bugs.tsv: adapter, upstream
 # version, a regular expression on the operation and its flags, what is wrong,
