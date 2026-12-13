@@ -37,7 +37,37 @@ func Goroutine() uint64 {
 // normally. Otherwise it logs the failure with the stack of the goroutine
 // at that moment and returns an error that names the callback and the
 // value it ended with; the caller then stops the station.
-func Call(log *logx.Logger, name string, f func()) (err error) {
+func Call(log *logx.Logger, name string, f func()) error {
+	fail := Contain(name, f)
+	if fail == nil {
+		return nil
+	}
+	fail.Log(log)
+	return fail.Err()
+}
+
+// Failure is a callback that did not return normally: its name, the value
+// it ended with and the stack of its goroutine at that moment.
+type Failure struct {
+	Name, Value, Stack string
+}
+
+// Log writes the entry [Call] writes for the failure.
+func (f *Failure) Log(log *logx.Logger) {
+	log.Error("callback did not return normally", "callback", f.Name, "value", f.Value, "stack", f.Stack)
+}
+
+// Err is the error [Call] returns for the failure.
+func (f *Failure) Err() error {
+	return fmt.Errorf("%s did not return normally: %s", f.Name, f.Value)
+}
+
+// Contain is [Call] without the log entry: it returns nil when f returns
+// normally, or the failure, for the caller to log elsewhere. A goroutine
+// that delivers security facts uses it so that it never calls the Logger
+// itself (OBS-R03 of otfabric/engineering policy 1.11): a Logger that
+// blocks cannot hold the facts after it.
+func Contain(name string, f func()) (fail *Failure) {
 	normal := false
 	defer func() {
 		if normal {
@@ -46,8 +76,7 @@ func Call(log *logx.Logger, name string, f func()) (err error) {
 		// recover returns nil only while runtime.Goexit ends the goroutine,
 		// which nothing can stop.
 		if r := recover(); r != nil {
-			log.Error("callback did not return normally", "callback", name, "value", fmt.Sprint(r), "stack", string(debug.Stack()))
-			err = fmt.Errorf("%s did not return normally: %v", name, r)
+			fail = &Failure{Name: name, Value: fmt.Sprint(r), Stack: string(debug.Stack())}
 		}
 	}()
 	f()

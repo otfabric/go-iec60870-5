@@ -228,3 +228,55 @@ func TestStrings(t *testing.T) {
 		}
 	}
 }
+
+// blockingLogger blocks every Warn entry until gate is closed.
+type blockingLogger struct {
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (blockingLogger) Debugf(string, ...any) {}
+func (blockingLogger) Infof(string, ...any)  {}
+func (l blockingLogger) Warnf(string, ...any) {
+	l.entered <- struct{}{}
+	<-l.gate
+}
+func (blockingLogger) Errorf(string, ...any) {}
+
+// TestFactBeforeItsLogEntry: OnEvent gets a fact before the Logger gets
+// its entry, so a Logger that blocks does not hold the fact (OBS-R03):
+// the expiry warning, and the refusal, are reported while the Logger
+// blocks in their entries.
+func TestFactBeforeItsLogEntry(t *testing.T) {
+	for name, tc := range map[string]struct {
+		policy func(*facts) *iec104.TLSCertPolicy
+		kind   iec104.TLSCertEventKind
+	}{
+		"expiring": {func(f *facts) *iec104.TLSCertPolicy {
+			return &iec104.TLSCertPolicy{Warning: 2 * time.Hour, OnEvent: f.add}
+		}, iec104.TLSCertExpiring},
+		"refused": {func(f *facts) *iec104.TLSCertPolicy {
+			return &iec104.TLSCertPolicy{Interval: time.Millisecond, OnEvent: f.add,
+				Revalidate: func(context.Context, iec104.TLSCheck) error { return errors.New("revoked") }}
+		}, iec104.TLSCertRefused},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFacts()
+			log := blockingLogger{entered: make(chan struct{}, 4), gate: make(chan struct{})}
+			w := &Watch{Policy: tc.policy(f), Log: logx.New(log, "test")}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				w.Run(ctx, state(time.Now().Add(time.Hour)), func(error) {})
+			}()
+			if ev := f.next(t); ev.Kind != tc.kind {
+				t.Fatalf("fact %v, want %v", ev.Kind, tc.kind)
+			}
+			<-log.entered // the entry of that fact, after it
+			close(log.gate)
+			cancel()
+			<-done
+		})
+	}
+}

@@ -1,5 +1,72 @@
 # Release notes
 
+## v0.24.0
+
+**Date:** 2026-12-13
+**Previous release:** v0.23.1
+
+A minor release that moves the policy pin from otfabric/engineering policy
+1.7 to 1.11 and adopts its review rule OBS-R03 (security-event capacity):
+the IEC 104 server reports the connections it closes at the admission
+bound on a lane that never calls the `Logger`, and the TLS certificate
+policy reports a fact before it logs it. No exported identifier changes;
+behaviours change as listed under Breaking. See
+[docs/upgrading.md](docs/upgrading.md).
+
+### Breaking
+
+Behaviour only. See [docs/upgrading.md](docs/upgrading.md).
+
+- **IEC 104 server: the reports of the admission bound and their log
+  entries come from two goroutines.** `Observer.Connection` gets the
+  `ConnectionRejected` events of `RejectAdmissionLimit`,
+  `RejectAddressLimit` and `RejectSessionLimit` from one goroutine, which
+  never calls the `Logger`; the `connections rejected` entries come from
+  another, with counts of their own, so an entry and the event of the same
+  connections may cover different batches. Before, one goroutine wrote
+  the entry of a batch and then reported it, so a `Logger` that blocked
+  held every later report (OBS-R03). An `Observer.Connection` that panics
+  or ends its goroutine there is logged by the log lane, with a `count`
+  field, once for as many such calls as there were since its last entry;
+  the reports it had taken and not delivered when it ended its goroutine
+  are reported by the next goroutine. Who notices: an application that
+  relied on the entry being written before its event. Consumers:
+  iec60870ctl logs neither (unaffected).
+- **TLS certificate policy: `OnEvent` gets a fact before the `Logger` gets
+  its entry** (`TLSCertExpiring`, `TLSCertExpired`, `TLSCertRefused`), so
+  a `Logger` that blocks does not hold the fact it logs. Who notices: an
+  application that relied on the order of the two.
+
+### Changed
+
+- otfabric/engineering policy 1.11 (was 1.7): `.otfabric/policy.yaml`, the
+  Docs workflow (`otfabric-policy` v1.11.2) and AGENTS.md. The findings
+  IEC104-1 to IEC104-16 of the policy 1.8 review were closed in v0.13.0 to
+  v0.19.0, and TESTING.md has the callback matrix C1 to C12 for every type
+  (policy 1.8 and 1.9); the checker reports every static rule passing.
+  OBS-R03 is assessed in OBSERVABILITY.md, "Security-event capacity":
+  every other fact is made synchronously on the goroutine of the operation
+  it belongs to, without a queue, and the `sec.Endpoint` delivers only
+  security events.
+- `internal/callback`: `Contain` (and `Running.Contain`) runs a callback
+  like `Call` without writing the failure's entry, for a goroutine that
+  must not call the `Logger`; `Call` is built on it, with the same entry
+  and error.
+
+### Tests
+
+- `iec104/server`: `TestOBSR03BlockedLoggerDoesNotHoldRejectionReports`
+  (fails at v0.23.1), `TestOBSR03BlockedObserverDoesNotHoldRejectionLog`,
+  `TestOBSR03ReportFailureLoggedOffTheReportLane`,
+  `TestOBSR03ObserverGoexitKeepsReports`,
+  `TestOBSR03RejectionFloodBounded` (2000 refusals while both consumers
+  block: no goroutine per refusal, every refusal accounted for) and
+  `TestOBSR03CloseWhileBothLanesBlock`; `iec104/internal/tlscert`:
+  `TestFactBeforeItsLogEntry` (fails at v0.23.1). TESTING.md, "Security-event
+  capacity (OBS-R03)".
+
+---
+
 ## v0.23.1
 
 **Date:** 2026-12-09

@@ -808,11 +808,17 @@ type Server struct {
 	// valid when it has none; pendingBy counts them by source, for
 	// WithMaxPendingPerAddress.
 
-	// refusedPending, refusedAddress and refusedSessions count the
-	// connections closed at the admission bound (WithMaxPendingConnections,
-	// WithMaxPendingPerAddress, WithMaxSessions) since the last report;
-	// reporting is set while the goroutine that reports them runs (one at
-	// most).
+	// The connections closed at the admission bound
+	// (WithMaxPendingConnections, WithMaxPendingPerAddress,
+	// WithMaxSessions) are reported on two lanes, each a goroutine at most
+	// (refusals.go): toReport counts them for Observer.Connection since its
+	// last call, and toLog for the Logger since its last entry. reporting
+	// and logging are set while the goroutine of the lane runs.
+	// reportFailed and reportExited count the calls of
+	// Observer.Connection on the report lane that did not return normally
+	// or ended the goroutine, and lastFailure is the latest such failure:
+	// the log lane logs them, so that the report lane never calls the
+	// Logger (OBS-R03).
 
 	// own holds the goroutines of the server that call application code
 	// outside a session's link: the admission goroutines (accept filter,

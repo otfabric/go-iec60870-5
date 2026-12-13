@@ -3,6 +3,29 @@
 What an application changes, if anything, when it moves to a release with
 a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
+## v0.24.0
+
+The IEC 104 server and the TLS certificate policy (OBS-R03).
+
+- **The `connections rejected` entries and the `ConnectionRejected`
+  events of the admission bound come from two goroutines.** Do not
+  correlate an entry with an event by order: each says how many
+  connections it covers (the entry's `count`, the event's `Err`), and
+  over time both add up to the same. A failure of `Observer.Connection`
+  there is logged later, by the other goroutine, with `count`:
+
+  ```go
+  server.WithObserver(server.Observer{Connection: func(ev server.ConnectionEvent) {
+      if ev.Kind == server.ConnectionRejected {
+          audit.Rejected(ev.Reason, ev.Err) // ev.Err says how many
+      }
+  }})
+  ```
+
+- **`TLSCertPolicy.OnEvent` is called before the `Logger` gets the
+  entry of the same fact.** Nothing to change unless the application
+  relied on the opposite order.
+
 ## v0.22.0
 
 The IEC 101 client.
