@@ -353,40 +353,37 @@ func (c *Client) State() iec101.State {
 // came up (closed by the peer, say): the client does not reopen a
 // transport, so the link cannot come up on it.
 func (c *Client) WaitUp(ctx context.Context) error {
-	for {
-		c.mu.Lock()
-		st, ch, told := c.state, c.upCh, c.upTold
-		c.mu.Unlock()
-		switch {
-		case st == iec101.StateUp && told:
-			return nil
-		case st == iec101.StateClosed:
-			return iec101.ErrClosed
-		}
-		select {
-		case <-ch:
-			// ch is closed only once OnState was told of this up period: the
-			// link came up, even if it went down again since.
-			return nil
-		case <-ctx.Done():
-			return fmt.Errorf("iec101: waiting for link: %w", ctx.Err())
-		case <-c.ctx.Done():
-			return iec101.ErrClosed
-		case <-c.Done():
-			// select picks at random among ready cases: a link that came up
-			// just before the transport failed did come up.
-			select {
-			case <-ch:
-				return nil
-			default:
-			}
-			// The transport failed: the link cannot come up again on it.
-			if err := c.Err(); err != nil && c.ctx.Err() == nil {
-				return fmt.Errorf("iec101: waiting for link: %w", err)
-			}
-			return iec101.ErrClosed
-		}
+	c.mu.Lock()
+	st, ch, told := c.state, c.upCh, c.upTold
+	c.mu.Unlock()
+	switch {
+	case st == iec101.StateUp && told:
+		return nil
+	case st == iec101.StateClosed:
+		return iec101.ErrClosed
 	}
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		return fmt.Errorf("iec101: waiting for link: %w", ctx.Err())
+	case <-c.ctx.Done():
+		return iec101.ErrClosed
+	case <-c.Done():
+	}
+	// ch is closed only once OnState was told of this up period: the link
+	// came up, even if it went down again since. Checked also when the
+	// transport failed: select picks at random among ready cases, and a
+	// link that came up just before the transport failed did come up.
+	select {
+	case <-ch:
+		return nil
+	default:
+	}
+	// The transport failed: the link cannot come up again on it.
+	if err := c.Err(); err != nil && c.ctx.Err() == nil {
+		return fmt.Errorf("iec101: waiting for link: %w", err)
+	}
+	return iec101.ErrClosed
 }
 
 // Close stops the station and waits for its goroutines. Outstanding
