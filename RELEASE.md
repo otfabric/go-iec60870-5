@@ -1,5 +1,31 @@
 # Release notes
 
+## v0.25.0
+
+**Date:** 2026-12-14
+**Previous release:** v0.24.2
+
+A minor release: the IEC 102 server can answer C_TI_NA_2 with the SU and IV
+bits its clock keeps. One exported identifier is added; nothing changes for
+a server that does not set it.
+
+### Added
+
+- `iec102/server`: `Config.SystemTime func() iec102.TimeB`. When set, the
+  server answers C_TI_NA_2 with that time b as it is, SU and IV included,
+  in place of `TimeBOf(Clock(), Params.Location)`. `Clock` returns a
+  `time.Time`, from which SU is derived by the location's rules: a station
+  whose clock keeps the SU bit last set by C_CS_TA_2 (time b, BK 9.1.12),
+  such as the station of the iec60870-5-interop fixture ("SU and IV as last
+  set"), could not report it, and a station in UTC always reported SU 0.
+  A `SystemTime` that does not return normally closes the server, as a
+  `Clock` does.
+- Tests: `TestSystemTimeKeepsFlags` (e2e: SU and IV reach `ReadTime`) and
+  a `SystemTime` case of `TestCallbackGoexitStopsServer`. docs/api and
+  docs/iec102/README.md describe it.
+
+---
+
 ## v0.24.2
 
 **Date:** 2026-12-14

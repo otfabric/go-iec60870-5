@@ -124,7 +124,9 @@ the data of the requested record address.
 `server.New(rw, cfg)` answers the link and serves from a `server.Store`:
 `AddPeriod(record, IntegratedTotals)` adds one integration period (oldest
 first), `AddSinglePoints(record, ...)` adds events. It answers C_RD_NA_2
-and C_TI_NA_2 itself and runs C_CI_* and C_SP_* reads with confirmation,
+and C_TI_NA_2 itself (the time from `Clock`, SU derived from
+`Params.Location`, or from `SystemTime` as it is, SU and IV included, for a
+clock that keeps the flags last set by C_CS_TA_2) and runs C_CI_* and C_SP_* reads with confirmation,
 data and termination, splitting periods over several frames where needed.
 Other requests go to the `Handler`, which answers with `Send` and `Mirror`.
 All answers are class 2 data. By default an answer the server builds
