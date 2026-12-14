@@ -247,7 +247,7 @@ func privateASDU(t *testing.T) []byte {
 }
 
 // A callback on the goroutine that serves the requests (the Authorizer,
-// the Handler, the Clock, and OnState for StateUp) that ends it with
+// the Handler, the Clock or SystemTime, and OnState for StateUp) that ends it with
 // runtime.Goexit stops the server with ErrCallbackExited. Before, OnState
 // ran on the link's reader and ended the link with link.ErrCallbackExited.
 func TestCallbackGoexitStopsServer(t *testing.T) {
@@ -259,6 +259,7 @@ func TestCallbackGoexitStopsServer(t *testing.T) {
 		{"Authorizer", Config{Authorizer: func(context.Context, Request) error { runtime.Goexit(); return nil }}, privateASDU(t)},
 		{"Handler", Config{Handler: HandlerFunc(func(*Server, *iec102.ASDU) { runtime.Goexit() })}, privateASDU(t)},
 		{"Clock", Config{Clock: func() time.Time { runtime.Goexit(); return time.Time{} }}, encode(t, readReq(iec102.CauseRequest, iec102.C_TI_NA_2))},
+		{"SystemTime", Config{SystemTime: func() iec102.TimeB { runtime.Goexit(); return iec102.TimeB{} }}, encode(t, readReq(iec102.CauseRequest, iec102.C_TI_NA_2))},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

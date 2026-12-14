@@ -7,7 +7,7 @@
 // [Store] of records:
 //
 //   - C_RD_NA_2 with P_MP_NA_2 (cause 5), from [Config.ProductSpec];
-//   - C_TI_NA_2 with M_TI_TA_2 (cause 5), from [Config.Clock];
+//   - C_TI_NA_2 with M_TI_TA_2 (cause 5), from [Config.Clock] or [Config.SystemTime];
 //   - C_CI_NA_2 .. C_CI_NU_2 with the activation confirmation (cause 7),
 //     the selected integration periods as M_IT_TA_2 .. M_IT_TM_2 (cause 5)
 //     and the activation termination (cause 10);
@@ -98,6 +98,13 @@ type Config struct {
 	// A Clock that does not return normally closes the server, as for the
 	// Handler.
 	Clock func() time.Time
+	// SystemTime, when set, returns the time b of the answer to C_TI_NA_2
+	// as it is, SU and IV included, in place of Clock: for a station whose
+	// clock keeps the flags last set by C_CS_TA_2 (time b, BK 9.1.12), which
+	// Clock cannot carry, since SU is derived from Params.Location. Nil
+	// means TimeBOf(Clock(), Params.Location). A SystemTime that does not
+	// return normally closes the server, as for the Handler.
+	SystemTime func() iec102.TimeB
 
 	// Handler handles the other control-direction ASDUs. Nil refuses them
 	// with cause 14.
@@ -619,7 +626,7 @@ func (u *linkUser) Reset(user bool) {
 }
 
 func (s *Server) work() {
-	// A Handler, Clock or Authorizer that ends this goroutine
+	// A Handler, Clock, SystemTime or Authorizer that ends this goroutine
 	// (runtime.Goexit) would leave the station without anyone to serve its
 	// requests: it is stopped instead.
 	normal := false
@@ -655,10 +662,13 @@ func (s *Server) workLoop() {
 			if !s.decide(seq, data, a) {
 				continue
 			}
-			// serve calls the application's Handler or Clock.
+			// serve calls the application's Handler, Clock or SystemTime.
 			name := "Handler"
 			if r, ok := a.Body.(iec102.Read); ok && r.T == iec102.C_TI_NA_2 {
 				name = "Clock"
+				if s.cfg.SystemTime != nil {
+					name = "SystemTime"
+				}
 			}
 			var serr error
 			if cerr := s.running.Call(s.log, name, func() { serr = s.serve(a) }); cerr != nil {
@@ -675,6 +685,14 @@ func (s *Server) workLoop() {
 	}
 }
 
+// systemTime is the time b the server answers C_TI_NA_2 with.
+func (s *Server) systemTime() iec102.TimeB {
+	if s.cfg.SystemTime != nil {
+		return s.cfg.SystemTime()
+	}
+	return iec102.TimeBOf(s.cfg.Clock(), s.cfg.Params.Location)
+}
+
 func (s *Server) serve(a *iec102.ASDU) error {
 	w := s.newAnswer()
 	if a.CommonAddr != s.cfg.CommonAddr {
@@ -686,7 +704,7 @@ func (s *Server) serve(a *iec102.ASDU) error {
 		case iec102.C_RD_NA_2:
 			return w.send(iec102.New(iec102.CauseRequest, a.CommonAddr, a.Record, s.cfg.ProductSpec))
 		case iec102.C_TI_NA_2:
-			t := iec102.TimeBOf(s.cfg.Clock(), s.cfg.Params.Location)
+			t := s.systemTime()
 			return w.send(iec102.New(iec102.CauseRequest, a.CommonAddr, a.Record, iec102.SystemTime{Time: t}))
 		case iec102.C_SP_NA_2, iec102.C_SP_NB_2:
 			return s.serveSinglePoints(w, a, b)

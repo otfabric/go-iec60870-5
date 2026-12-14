@@ -9,7 +9,7 @@ import "github.com/otfabric/go-iec60870-5/iec102/server"
 Package server is the controlled station of IEC 60870-5-102, the integrated total station (a meter or data concentrator): the secondary station of unbalanced transmission. It answers the link procedures of the controlling station and serves the standard read commands from a [Store](#type-store) of records:
 
   - C\_RD\_NA\_2 with P\_MP\_NA\_2 (cause 5), from [Config.ProductSpec](#func-config-productspec);
-  - C\_TI\_NA\_2 with M\_TI\_TA\_2 (cause 5), from [Config.Clock](#func-config-clock);
+  - C\_TI\_NA\_2 with M\_TI\_TA\_2 (cause 5), from [Config.Clock](#func-config-clock) or [Config.SystemTime](#func-config-systemtime);
   - C\_CI\_NA\_2 .. C\_CI\_NU\_2 with the activation confirmation (cause 7), the selected integration periods as M\_IT\_TA\_2 .. M\_IT\_TM\_2 (cause 5) and the activation termination (cause 10);
   - C\_SP\_NA\_2 and C\_SP\_NB\_2 the same way with M\_SP\_TA\_2.
 
@@ -61,6 +61,13 @@ type Config struct {
 	// A Clock that does not return normally closes the server, as for the
 	// Handler.
 	Clock func() time.Time
+	// SystemTime, when set, returns the time b of the answer to C_TI_NA_2
+	// as it is, SU and IV included, in place of Clock: for a station whose
+	// clock keeps the flags last set by C_CS_TA_2 (time b, BK 9.1.12), which
+	// Clock cannot carry, since SU is derived from Params.Location. Nil
+	// means TimeBOf(Clock(), Params.Location). A SystemTime that does not
+	// return normally closes the server, as for the Handler.
+	SystemTime func() iec102.TimeB
 
 	// Handler handles the other control-direction ASDUs. Nil refuses them
 	// with cause 14.

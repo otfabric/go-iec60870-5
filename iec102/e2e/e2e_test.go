@@ -335,3 +335,21 @@ func TestConfigErrors(t *testing.T) {
 		}
 	}
 }
+
+// Config.SystemTime answers C_TI_NA_2 with its time b as it is: the SU and
+// IV that a station's clock keeps (as last set by C_CS_TA_2) reach the
+// client, which Clock cannot carry in UTC (SU follows Params.Location).
+func TestSystemTimeKeepsFlags(t *testing.T) {
+	want := iec102.TimeB{Millisecond: 345, Second: 12, TimeA: iec102.TimeA{
+		Minute: 30, Hour: 12, Day: 1, Weekday: 3, Month: 7, Year: 26, SummerTime: true, Invalid: true}}
+	r := newRig(t, func(_ *client.Config, s *server.Config) {
+		s.SystemTime = func() iec102.TimeB { return want }
+	})
+	got, err := r.c.ReadTime(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("ReadTime = %v, want %v", got, want)
+	}
+}
