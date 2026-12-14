@@ -183,8 +183,8 @@ func TestAdmitAfterClose(t *testing.T) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.admitting) != 0 || len(s.pendingBy) != 0 || s.refusedPending+s.refusedAddress+s.refusedSessions != 0 || s.reporting {
-		t.Errorf("after Close: admitting %d, by source %d, refused %d/%d/%d, reporting %v",
-			len(s.admitting), len(s.pendingBy), s.refusedPending, s.refusedAddress, s.refusedSessions, s.reporting)
+	if len(s.admitting) != 0 || len(s.pendingBy) != 0 || s.toReport.any() || s.toLog.any() || s.reporting || s.logging {
+		t.Errorf("after Close: admitting %d, by source %d, to report %+v, to log %+v, reporting %v, logging %v",
+			len(s.admitting), len(s.pendingBy), s.toReport, s.toLog, s.reporting, s.logging)
 	}
 }

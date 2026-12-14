@@ -9,6 +9,8 @@ are in [Serial companion standards](#serial-companion-standards).
 
 - [Logging](#logging)
 - [Metrics](#metrics)
+- [Security-relevant facts](#security-relevant-facts)
+- [Security-event capacity](#security-event-capacity)
 - [Connection state](#connection-state)
 - [Serial companion standards](#serial-companion-standards)
 
@@ -255,7 +257,7 @@ exchange it concerns and the close of its connection can be joined:
 | Fact | Key | Stage it names | Goroutine |
 |---|---|---|---|
 | `ConnectionEvent{Kind: ConnectionRejected}` with a `RejectReason` (`RejectNotAccepted`, `RejectNoGroup`, `RejectTLSHandshake`, `RejectCallback`, `RejectServerClosed`, `RejectTLSCertificate`) and `Err` | `Remote`, `Group` when chosen; `SessionID` 0 | the connection is closed, no session existed | the one that accepted that connection |
-| `ConnectionEvent{Kind: ConnectionRejected}` with `RejectAdmissionLimit` (`WithMaxPendingConnections`), `RejectAddressLimit` (`WithMaxPendingPerAddress`) or `RejectSessionLimit` (`WithMaxSessions`); `Err` says how many | none: `Remote` nil, `SessionID` 0; one event per batch | the connections were closed as they were accepted, before the accept filter | one goroutine of the server that reports the batches |
+| `ConnectionEvent{Kind: ConnectionRejected}` with `RejectAdmissionLimit` (`WithMaxPendingConnections`), `RejectAddressLimit` (`WithMaxPendingPerAddress`) or `RejectSessionLimit` (`WithMaxSessions`); `Err` says how many | none: `Remote` nil, `SessionID` 0; one event per batch | the connections were closed as they were accepted, before the accept filter | the server's report lane ([Security-event capacity](#security-event-capacity)) |
 | `ConnectionEvent{Kind: ConnectionOpened}` | `SessionID` | a session serves the connection, before its first state notification | the session's |
 | `ConnectionEvent{Kind: ConnectionClosed}` with `Err` | `SessionID` | the session ended and its connection is closed; `Err` nil when the server or the application closed it | the session's |
 | `RequestEvent` with an `Outcome`: `OutcomeUndecodable`, `OutcomeNotPermitted` (IEC 62351-5 roles), `OutcomeUnknownCommonAddr`, `OutcomePassed` (no authorizer), `OutcomeAllowed`, `OutcomeRefused`, `OutcomeFailed`, `OutcomeEnded` | `SessionID`, `Seq` (the ASDU's number on the session, from 1) | decided, before the `Handler` runs. Not that the `Handler` executed anything, nor that an answer was written | the session's, before the `Handler` |
@@ -335,6 +337,49 @@ as before the observer and the authorizer existed. The decision of the
 serial servers allocates nothing without an `Authorizer` and `OnRequest`
 (`TestDecisionAllocationsUnset` in `iec101/server`, `iec102/server` and
 `iec103/server`).
+
+## Security-event capacity
+
+Review rule OBS-R03 of otfabric/engineering policy 1.11: where a queue or
+another delivery mechanism of the library carries security-relevant facts
+together with ordinary observations (metrics, frames, log records),
+ordinary traffic cannot take the capacity those facts need, nor hold
+their delivery.
+
+Every fact above is made synchronously on the goroutine of the
+connection, session, link or request it belongs to, as the tables say,
+without a queue, and is never dropped by one: a callback that blocks
+there holds that operation, as any synchronous callback does, and no
+other. The IEC 60870-5 companion standards mandate no event delivery to
+the application, so every callback here is an optional observer. Two
+mechanisms of the library carry security facts apart from such an
+operation:
+
+| Mechanism | Security facts | Ordinary traffic | Admission | Saturation | Delivery | `Close` and `Shutdown` |
+|---|---|---|---|---|---|---|
+| IEC 104 server: the report lane of the admission bound | `ConnectionRejected` with `RejectAdmissionLimit`, `RejectAddressLimit`, `RejectSessionLimit` to `Observer.Connection` | none: the `connections rejected` entries, and the entries of an `Observer.Connection` that panicked or ended its goroutine, are written by the log lane (next row) | the accept loop adds the connection to a count per reason, without waiting and without calling application code | none: what comes while the observer runs is added to the counts and reported in the next event, which says how many connections it covers (`Err`); memory is three counters, nothing is dropped, and no goroutine is added per connection | one goroutine while there are counts, in the order of the bounds; it never calls the `Logger`. One that `Observer.Connection` ends (`runtime.Goexit`) is replaced, and the reports it had taken are counted again | neither waits for the lane while it is in the observer; once it returns, the lane reports what was counted before the close (nothing is counted after it) and ends |
+| IEC 104 server: the log lane of the admission bound | none | the `connections rejected` entries; `callback did not return normally` and `callback ended its goroutine` for `Observer.Connection` on the report lane, with `count` | as above, counts of its own | as above; a `Logger` that ends the goroutine loses the entries it was writing | another goroutine while there are counts | as above |
+
+The certificate policy of the TLS transport runs on a goroutine of its
+own connection, where `Revalidate` runs too, and reports a fact to
+`OnEvent` before the `Logger` gets its entry: a `Logger` that blocks
+holds that connection's later checks, as a `Revalidate` that blocks
+does, and not the fact it logs. The `sec.Endpoint` delivers only
+security events to `OnEvent`, those of the one call that caused them,
+on the goroutine of that call.
+
+Up to v0.23.x one goroutine wrote the `connections rejected` entry of a
+batch and then called `Observer.Connection` for it, so a `Logger` that
+blocked held every later report, and the certificate policy logged a fact
+before it reported it. No option brings that back. Tests:
+`TestOBSR03BlockedLoggerDoesNotHoldRejectionReports`,
+`TestOBSR03BlockedObserverDoesNotHoldRejectionLog`,
+`TestOBSR03ReportFailureLoggedOffTheReportLane`,
+`TestOBSR03ObserverGoexitKeepsReports`,
+`TestOBSR03RejectionFloodBounded` and
+`TestOBSR03CloseWhileBothLanesBlock` in `iec104/server`, and
+`TestFactBeforeItsLogEntry` in `iec104/internal/tlscert`
+([TESTING.md](TESTING.md#security-event-capacity-obs-r03)).
 
 ## Connection state
 

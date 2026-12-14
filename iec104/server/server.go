@@ -79,13 +79,21 @@ type Server struct {
 	// WithMaxPendingPerAddress.
 	admitting map[net.Conn]netip.Prefix
 	pendingBy map[netip.Prefix]int
-	// refusedPending, refusedAddress and refusedSessions count the
-	// connections closed at the admission bound (WithMaxPendingConnections,
-	// WithMaxPendingPerAddress, WithMaxSessions) since the last report;
-	// reporting is set while the goroutine that reports them runs (one at
-	// most).
-	refusedPending, refusedAddress, refusedSessions int
-	reporting                                       bool
+	// The connections closed at the admission bound
+	// (WithMaxPendingConnections, WithMaxPendingPerAddress,
+	// WithMaxSessions) are reported on two lanes, each a goroutine at most
+	// (refusals.go): toReport counts them for Observer.Connection since its
+	// last call, and toLog for the Logger since its last entry. reporting
+	// and logging are set while the goroutine of the lane runs.
+	// reportFailed and reportExited count the calls of
+	// Observer.Connection on the report lane that did not return normally
+	// or ended the goroutine, and lastFailure is the latest such failure:
+	// the log lane logs them, so that the report lane never calls the
+	// Logger (OBS-R03).
+	toReport, toLog            refusals
+	reporting, logging         bool
+	reportFailed, reportExited int
+	lastFailure                *callback.Failure
 	// own holds the goroutines of the server that call application code
 	// outside a session's link: the admission goroutines (accept filter,
 	// tls.Config callbacks), the reports of refused connections (the
@@ -277,8 +285,8 @@ func (s *Server) Serve(ln net.Listener) error {
 // for it, or closes it at once: after Close, or at the admission bound
 // (WithMaxPendingConnections; WithMaxSessions with the sessions; and the
 // share of its source, WithMaxPendingPerAddress, checked in that order). A
-// connection closed at the bound is reported later, in a batch, by one
-// goroutine, so that the accept loop runs no application code.
+// connection closed at the bound is reported later, in a batch, by the
+// lanes of refusals.go, so that the accept loop runs no application code.
 func (s *Server) admit(conn net.Conn) bool {
 	src, hasSource := sourceOf(conn.RemoteAddr())
 	s.mu.Lock()
@@ -288,22 +296,17 @@ func (s *Server) admit(conn net.Conn) bool {
 	case closed:
 		full = false
 	case len(s.admitting) >= s.opts.maxPending:
-		s.refusedPending++
+		s.refuseLocked(RejectAdmissionLimit)
 	case s.opts.maxSessions > 0 && len(s.sessions)+len(s.admitting) >= s.opts.maxSessions:
-		s.refusedSessions++
+		s.refuseLocked(RejectSessionLimit)
 	case hasSource && s.pendingBy[src] >= s.opts.maxPerAddr:
-		s.refusedAddress++
+		s.refuseLocked(RejectAddressLimit)
 	default:
 		full = false
 		s.admitting[conn] = src
 		if hasSource {
 			s.pendingBy[src]++
 		}
-	}
-	if full && !s.reporting {
-		s.reporting = true
-		s.tail.Hold() // Serve holds the tail: it succeeds
-		go s.reportRefused()
 	}
 	s.mu.Unlock()
 	if closed || full {
@@ -335,72 +338,6 @@ var errAdmissionLimit = errors.New("admission limit reached")
 // errAddressLimit is why connections are closed at the share of their
 // source, [WithMaxPendingPerAddress].
 var errAddressLimit = errors.New("address admission limit reached")
-
-// reportRefused logs and observes the connections closed at the admission
-// bound, one event per reason for as many as there were since the last
-// report, until there are no more.
-func (s *Server) reportRefused() {
-	h := s.tail.Holding() // taken by admit; let go of around the observer
-	normal := false
-	defer func() {
-		if !normal {
-			s.refusalReporterExited()
-		}
-	}()
-	defer h.Release()
-	defer s.enter()()
-	for {
-		s.mu.Lock()
-		pending, address, sessions := s.refusedPending, s.refusedAddress, s.refusedSessions
-		s.refusedPending, s.refusedAddress, s.refusedSessions = 0, 0, 0
-		if pending == 0 && address == 0 && sessions == 0 {
-			s.reporting = false
-			s.mu.Unlock()
-			normal = true
-			return
-		}
-		admitting, open := len(s.admitting), len(s.sessions)
-		s.mu.Unlock()
-		if pending > 0 {
-			err := fmt.Errorf("%w: %d connections closed (%d pending; limit %d)",
-				errAdmissionLimit, pending, admitting, s.opts.maxPending)
-			s.log.Warn("connections rejected", "reason", "admission limit reached", "count", pending,
-				"limit", s.opts.maxPending)
-			h.Outside(func() {
-				s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAdmissionLimit, Err: err})
-			})
-		}
-		if address > 0 {
-			err := fmt.Errorf("%w: %d connections closed (limit %d per address)",
-				errAddressLimit, address, s.opts.maxPerAddr)
-			s.log.Warn("connections rejected", "reason", "address admission limit reached", "count", address,
-				"limit", s.opts.maxPerAddr)
-			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectAddressLimit, Err: err}) })
-		}
-		if sessions > 0 {
-			err := fmt.Errorf("%w: %d connections closed (%d sessions, %d pending; limit %d)",
-				errSessionLimit, sessions, open, admitting, s.opts.maxSessions)
-			s.log.Warn("connections rejected", "reason", "session limit reached", "count", sessions,
-				"limit", s.opts.maxSessions)
-			h.Outside(func() { s.observeConn(ConnectionEvent{Kind: ConnectionRejected, Reason: RejectSessionLimit, Err: err}) })
-		}
-	}
-}
-
-// refusalReporterExited runs when the Observer or the Logger ended the
-// goroutine of reportRefused (runtime.Goexit): the refusals counted since
-// are reported on a new goroutine, and later ones start one as before.
-func (s *Server) refusalReporterExited() {
-	s.log.Error("callback ended its goroutine", "callback", "Observer.Connection")
-	s.mu.Lock()
-	s.reporting = false
-	more := s.refusedPending > 0 || s.refusedAddress > 0 || s.refusedSessions > 0
-	if more && s.tail.Hold() {
-		s.reporting = true
-		go s.reportRefused()
-	}
-	s.mu.Unlock()
-}
 
 // admitted releases the admission count of conn: its session exists, or
 // it was rejected, or the goroutine that admitted it ended.

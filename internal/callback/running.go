@@ -44,6 +44,16 @@ func (r *Running) Call(log *logx.Logger, name string, f func()) error {
 	return Call(log, name, f)
 }
 
+// Contain is [Contain], counted while f runs; a nil r counts nothing.
+func (r *Running) Contain(name string, f func()) *Failure {
+	if r == nil {
+		return Contain(name, f)
+	}
+	r.n.Add(1)
+	defer r.n.Add(-1)
+	return Contain(name, f)
+}
+
 // Run runs f, counted while it runs, without the containment of [Call]:
 // for a caller that recovers on its own.
 func (r *Running) Run(f func()) {

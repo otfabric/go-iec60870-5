@@ -221,23 +221,27 @@ func (w *Watch) ended(ctx context.Context, reason iec104.TLSCheckReason, ev iec1
 // refuse reports the refusal err of a check and returns it.
 func (w *Watch) refuse(reason iec104.TLSCheckReason, ev iec104.TLSCertEvent, err error) error {
 	ev.Kind, ev.Err = iec104.TLSCertRefused, err
-	w.Log.Warn("TLS certificate refused", "check", reason.String(), "error", err)
 	w.emit(ev)
+	w.Log.Warn("TLS certificate refused", "check", reason.String(), "error", err)
 	return err
 }
 
-// emit hands a fact to OnEvent. One that panics is logged and changes
-// nothing.
+// emit hands a fact to OnEvent, then logs it. One that panics is logged
+// and changes nothing. The fact comes before the entry, so that a Logger
+// that blocks does not hold the fact it would log (OBS-R03); the watch
+// runs on a goroutine of its own connection, where Revalidate runs too,
+// and a callback that blocks there holds that connection's later checks
+// only (OBSERVABILITY.md, "Security-event capacity").
 func (w *Watch) emit(ev iec104.TLSCertEvent) {
+	if f := w.Policy.OnEvent; f != nil {
+		_ = w.Running.Call(w.Log, "TLSCertPolicy.OnEvent", func() { f(ev) })
+	}
 	switch ev.Kind {
 	case iec104.TLSCertExpiring:
 		w.Log.Warn("TLS certificate expiring", "not_after", ev.NotAfter.Format(time.RFC3339))
 	case iec104.TLSCertExpired:
 		w.Log.Warn("TLS certificate expired", "not_after", ev.NotAfter.Format(time.RFC3339))
 	case iec104.TLSCertRevalidated, iec104.TLSCertRefused:
-		// A revalidation is not logged; a refusal is logged by check.
-	}
-	if f := w.Policy.OnEvent; f != nil {
-		_ = w.Running.Call(w.Log, "TLSCertPolicy.OnEvent", func() { f(ev) })
+		// A revalidation is not logged; a refusal is logged by refuse.
 	}
 }
