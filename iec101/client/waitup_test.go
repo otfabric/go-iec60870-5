@@ -83,6 +83,80 @@ func TestWaitUpCloseWhileWaiting(t *testing.T) {
 	})
 }
 
+// upThenDown makes the changes setState makes when the link comes up, OnState(StateUp)
+// returns, and the link goes down again, all before a waiting WaitUp runs again: the
+// window WaitUp can wake into. Doing it under one hold of the lock makes the race
+// deterministic.
+func upThenDown(c *Client) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	up := c.upCh
+	c.state, c.upTold = iec101.StateUp, true
+	close(up)
+	c.state, c.upTold = iec101.StateDown, false
+	c.upCh = make(chan struct{})
+}
+
+// The link came up, OnState was told, and the link went down and the transport failed
+// before WaitUp looked again: WaitUp returns nil, as OnState(StateUp) was told while it
+// waited. It used to wait for the next up period and return the transport error.
+func TestWaitUpReportsUpPeriodBeforeTransportFailed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		go func() { _, _ = discard(b) }()
+		c, err := New(a, Config{Params: iec101.DefaultParams(), LinkAddr: 3, RetryInterval: 10 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.WaitUp(ctx) }()
+		synctest.Wait() // WaitUp waits for this up period
+		upThenDown(c)
+		_ = b.Close()
+		<-c.Done()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("WaitUp: %v, want nil: the link came up while it waited", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitUp did not return")
+		}
+	})
+}
+
+// WaitUp called after an up period ended, then the transport fails: WaitUp returns the
+// transport error, as no up period began while it waited.
+func TestWaitUpAfterUpPeriodEndedReturnsTransportError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		go func() { _, _ = discard(b) }()
+		c, err := New(a, Config{Params: iec101.DefaultParams(), LinkAddr: 3, RetryInterval: 10 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		upThenDown(c)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.WaitUp(ctx) }()
+		synctest.Wait()
+		_ = b.Close()
+		select {
+		case err := <-done:
+			if err == nil || errors.Is(err, iec101.ErrClosed) {
+				t.Errorf("WaitUp: %v, want the transport error", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitUp did not return")
+		}
+	})
+}
+
 // discard reads and drops what the client sends: a silent station.
 func discard(c net.Conn) (int64, error) {
 	buf := make([]byte, 256)

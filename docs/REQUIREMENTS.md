@@ -55,7 +55,7 @@ shared layers and IEC 101 were then checked against that text
 | 101-9 | A counter freeze or reset command (FRZ 1..3) is confirmed without readings or termination | 101 cl. 7.4.8, figures 95, 96 | `TestServices`, `telecontrol.TestRequests` |
 | 101-10 | Parameter loading (P_ME_NA/NB/NC_1) and activation (P_AC_NA_1): activation, then the activation confirmation, positive or negative; another type or nil is refused before anything is sent; never repeated | 101 cl. 7.3.5, 7.4.9, 7.4.10 | `TestServices`, `telecontrol.TestRequests`, `TestChaos` |
 | 101-6 | Answers are recognised by type, CA, IOA and cause; a termination before the confirmation belongs to an earlier request | 104 practice, carried over | `telecontrol.TestRequests`, `TestMatching` |
-| 101-7 | Requests fail promptly while the link is down; the link is re-initialized automatically; `WaitUp` returns after `OnState(StateUp)`; a request ends at its deadline even while the link repeats it | engineering | `TestLinkRecovery`, `TestWaitUpTimeout`, `TestWaitUpAfterOnState`, `TestRequestDeadlineWhileTheLinkRepeats` |
+| 101-7 | Requests fail promptly while the link is down; the link is re-initialized automatically; `WaitUp` returns after `OnState(StateUp)`; a request ends at its deadline even while the link repeats it | engineering | `TestLinkRecovery`, `TestWaitUpTimeout`, `TestWaitUpAfterOnState`, `TestWaitUpReportsUpPeriodBeforeTransportFailed`, `TestRequestDeadlineWhileTheLinkRepeats` |
 | 101-8 | Undecodable user data is acknowledged at link level and dropped | engineering | `TestServerUnbalancedEdges`, `TestClientBalancedSupervision` |
 
 ## IEC 60870-5-103 (`iec103`)

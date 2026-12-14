@@ -455,7 +455,8 @@ State without logs:
   return normally included), and
   `Config.OnState`, called for every change of the link state. The
   `WaitUp` of the IEC 101 and IEC 103 clients returns after `OnState` for
-  the change to `StateUp` has returned.
+  the change to `StateUp` has returned, with nil also when the link went
+  down again, or the transport failed, before `WaitUp` saw it.
 - `link.Config.OnFrame` (every frame sent and received) and
   `link.Config.OnDiscard` (octets the FT 1.2 decoder skipped, with the
   reason: noise, a bad checksum, a frame cut off by `FrameGap`), passed in

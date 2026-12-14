@@ -117,7 +117,8 @@ Client methods: `WaitUp`, `State`, `Close`, `Shutdown`, `Done`, `Err`, `NoReplyD
 `Interrogate`, `CounterInterrogate`, `Read`, `Command`, `Deactivate`,
 `Parameter` (P_ME_NA/NB/NC_1, P_AC_NA_1), `ClockSync`, `TestCommand` (C_TS_NA_1), `ResetProcess`, `MeasureDelay`,
 `SetDelay` (C_CD_NA_1). `WaitUp` returns after `Config.OnState` for the
-change to `StateUp` has returned; a request returns at its context
+change to `StateUp` has returned (nil also when the link went down again,
+or the transport failed, before `WaitUp` saw it); a request returns at its context
 deadline even while the link layer is still repeating it. A request from
 `Config.Handler` or `OnState` returns `iec101.ErrInHandler` at once (in
 unbalanced transmission `Send` and `SetDelay` from the Handler too); an
