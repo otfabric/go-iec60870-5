@@ -41,7 +41,9 @@
 // drops what of it arrives, so that it is never taken for the next answer.
 // A poll the station answers without data does not end it: a station may
 // still be building the answer. When the answer does not end within
-// Config.RequestTimeout, the request fails with
+// Config.RequestTimeout of polling for it, summed over the requests that
+// poll for it (a request whose own context ends sooner leaves the rest of
+// the bound to the next), the request fails with
 // [iec102.ErrUnfinishedAnswer] without being sent, and the next request no
 // longer waits for it. [Client.StaleDropped] and [Client.StaleTimeouts]
 // count both. A request the station's link layer refuses (NACK, link
@@ -300,7 +302,8 @@ func (c *Client) StaleDropped() uint64 { return c.staleDropped.Load() }
 
 // StaleTimeouts returns how many requests failed with
 // [iec102.ErrUnfinishedAnswer] since the client started: the rest of an
-// earlier answer had not ended within Config.RequestTimeout.
+// earlier answer had not ended within Config.RequestTimeout of polling for
+// it, summed over the requests that polled for it.
 func (c *Client) StaleTimeouts() uint64 { return c.staleTimeouts.Load() }
 
 // State returns the link state.
@@ -597,8 +600,9 @@ func (c *Client) init(ctx context.Context) error {
 // first polls the station until that answer has ended, dropping what of it
 // arrives (ASDUs of other common addresses still reach the Handler); the
 // rest of an abandoned answer is never returned as the answer of this
-// request. When it does not end within Config.RequestTimeout, Request
-// fails with [iec102.ErrUnfinishedAnswer] and sends nothing.
+// request. When it does not end within Config.RequestTimeout of polling
+// for it, summed over the requests that poll for it, Request fails with
+// [iec102.ErrUnfinishedAnswer] and sends nothing.
 func (c *Client) Request(ctx context.Context, a *iec102.ASDU, until Until) (_ []*iec102.ASDU, err error) {
 	raw, err := a.Encode(c.cfg.Params)
 	if err != nil {
@@ -732,6 +736,12 @@ type unfinished struct {
 	a     *iec102.ASDU
 	obj   []byte // a's encoded information object
 	until Until
+	// drained is how long requests have polled for the rest of the
+	// answer, summed over the requests that drained it: the bound,
+	// Config.RequestTimeout, applies to the sum, so that requests whose
+	// contexts end sooner still reach it. Only the request holding the
+	// request slot reads or writes it.
+	drained time.Duration
 }
 
 // ends reports whether r, an ASDU of u's common address, is the last of
@@ -755,13 +765,19 @@ func (c *Client) ends(u *unfinished, r *iec102.ASDU) bool {
 // addresses go to the Handler; those of u's are the rest of that answer
 // and are dropped and counted. A poll answered without data does not end
 // it: the station may still be building the answer. drain gives up with
-// iec102.ErrUnfinishedAnswer after Config.RequestTimeout, whatever ctx
-// allows, and then forgets u: the station may have lost the request, and
-// the client must stay usable. When caller, the context the application
-// gave the request, ends first, u stays recorded for the next request.
+// iec102.ErrUnfinishedAnswer once requests have drained u for
+// Config.RequestTimeout in all, whatever ctx allows, and then forgets u:
+// the station may have lost the request, and the client must stay usable.
+// When caller, the context the application gave the request, ends first,
+// u stays recorded for the next request, which drains it for what is left
+// of the bound. The bound counts the time spent draining, not the time
+// since u ended: the rest of an answer stays at the station until it is
+// polled for.
 func (c *Client) drain(ctx, caller context.Context, u *unfinished, notes *requestNotes) error {
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout-u.drained)
 	defer cancel()
+	start := time.Now()
+	defer func() { u.drained += time.Since(start) }()
 	addr := c.cfg.LinkAddr
 	bound := func(err error) error {
 		if c.ctx.Err() == nil && caller.Err() == nil && errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
