@@ -115,7 +115,8 @@ rec, err := c.Disturbance(ctx, iec103.FunDistance, fan)
   last time-out (`link.ErrUnexpected` wrapping `link.ErrTimeout`). After a
   failed poll the client waits `PollInterval` (100 ms) before the next.
   `WaitUp` returns only after `Config.OnState` for the change to
-  `StateUp` has returned. While the
+  `StateUp` has returned, with nil also when the link went down again, or
+  the transport failed, before `WaitUp` saw it. While the
   equipment sets DFC, control-direction ASDUs stay queued (clause 6.3);
   broadcasts are sent anyway. Broadcasts go through the same loop as
   every other message, between two link exchanges; `Broadcast` and

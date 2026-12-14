@@ -368,9 +368,13 @@ func (c *Client) State() iec103.State {
 func (c *Client) CommonAddr() uint8 { return c.ca }
 
 // WaitUp waits until the link is initialized and OnState has been told
-// (Config.OnState). It returns the transport error when the transport fails
-// first (closed by the peer, say): the client does not reopen a transport,
-// so the link cannot come up on it.
+// (Config.OnState). It returns nil once OnState for the change to StateUp
+// has returned, also when the link went down again, or the transport
+// failed, before WaitUp saw it: the link did come up, and a request made
+// after that fails with [iec103.ErrLinkDown] or the transport error. It
+// returns the transport error when the transport fails before the link
+// came up (closed by the peer, say): the client does not reopen a
+// transport, so the link cannot come up on it.
 func (c *Client) WaitUp(ctx context.Context) error {
 	for {
 		c.mu.Lock()

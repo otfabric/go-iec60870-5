@@ -284,7 +284,7 @@ An error that does not wrap [telecontrol.ErrNotSent](https://pkg.go.dev/github.c
 func (c *Client) WaitUp(ctx context.Context) error
 ```
 
-WaitUp waits until the link is initialized and OnState has been told (Config.OnState). It returns the transport error when the transport fails first (closed by the peer, say): the client does not reopen a transport, so the link cannot come up on it.
+WaitUp waits until the link is initialized and OnState has been told (Config.OnState). It returns nil once OnState for the change to StateUp has returned, also when the link went down again, or the transport failed, before WaitUp saw it: the link did come up, and a request made after that fails with [iec101.ErrLinkDown](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec101#ErrLinkDown) or the transport error. It returns the transport error when the transport fails before the link came up (closed by the peer, say): the client does not reopen a transport, so the link cannot come up on it.
 
 ### type Config
 

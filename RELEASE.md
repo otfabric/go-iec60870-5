@@ -1,5 +1,38 @@
 # Release notes
 
+## v0.24.1
+
+**Date:** 2026-12-14
+**Previous release:** v0.24.0
+
+A patch release: `WaitUp` of the IEC 101 and IEC 103 clients no longer
+returns the transport error for a link that came up while it waited. No
+exported identifier changes; no change on the wire.
+
+### Fixed
+
+- `iec101/client`, `iec103/client`: `WaitUp` returns nil once
+  `Config.OnState` for the change to `StateUp` has returned, also when the
+  link went down again, or the transport failed, before `WaitUp` saw it.
+  Two windows returned the transport error instead:
+  - The up period's channel was closed, but `WaitUp` went round its loop,
+    found the link down again and waited for the next up period, which a
+    failed transport never brings.
+  - The up period's channel and the transport's `Done` were both ready, and
+    `select` picked `Done` (at random among ready cases).
+  A request made after `WaitUp` returns may still fail with `ErrLinkDown` or
+  the transport error, as it could before when the link dropped right after
+  `WaitUp` returned. `WaitUp` still returns the transport error when the
+  transport fails before the link came up, also when it is called after an
+  up period ended.
+- New tests `TestWaitUpReportsUpPeriodBeforeTransportFailed` (fails on
+  v0.24.0 in every run) and
+  `TestWaitUpAfterUpPeriodEndedReturnsTransportError`, in both clients. The
+  `WaitUp` doc comments, API.md, OBSERVABILITY.md, docs/iec103/README.md,
+  docs/REQUIREMENTS.md (101-7) and docs/api say so.
+
+---
+
 ## v0.24.0
 
 **Date:** 2026-12-13
