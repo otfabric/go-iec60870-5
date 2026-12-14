@@ -305,3 +305,50 @@ func TestDrainEndsWithTheCallersContext(t *testing.T) {
 		t.Fatalf("next read: %v, want ErrUnfinishedAnswer after draining up to the bound", err)
 	}
 }
+
+// The abandoned answer never ends, and every request has a deadline
+// shorter than the bound: the bound counts the draining of all of them, so
+// that one of them fails with ErrUnfinishedAnswer once they have drained
+// for RequestTimeout in all, and the request after it gets its own answer.
+// Each request used to drain for its own deadline only and leave the
+// answer recorded: the client never sent a request again (the IEC 102
+// chaos test, seed 11).
+func TestUnfinishedAnswerBoundAcrossShortRequests(t *testing.T) {
+	st := &scripted{t: t}
+	st.script = func(n int, q iec102.Read) [][]byte {
+		if n == 1 {
+			return answer(t, q, [][2]int{{1, 1}, {2, 2}, {3, 3}}, nil, true)
+		}
+		return answer(t, q, [][2]int{{20, 20}}, nil, false)
+	}
+	var cancel context.CancelFunc
+	c := startScripted(t, st, Config{RequestTimeout: 300 * time.Millisecond}, 2, &cancel)
+	ctx1, c1 := context.WithCancel(tctx(t))
+	cancel = c1
+	abandon(t, c, ctx1, readOf(1, 3))
+	var bounded bool
+	for i := 0; i < 20 && !bounded; i++ {
+		short, stop := context.WithTimeout(tctx(t), 100*time.Millisecond)
+		got, err := c.ReadTotals(short, 11, readOf(20, 20))
+		stop()
+		switch {
+		case errors.Is(err, iec102.ErrUnfinishedAnswer):
+			bounded = true
+		case !errors.Is(err, context.DeadlineExceeded) || len(got) != 0:
+			t.Fatalf("read %d while the abandoned answer is drained: %v, %v; want DeadlineExceeded or ErrUnfinishedAnswer", i, values(got), err)
+		}
+	}
+	if !bounded {
+		t.Fatal("no request reached the bound: the abandoned answer holds the client")
+	}
+	if n := c.StaleTimeouts(); n != 1 {
+		t.Errorf("StaleTimeouts = %d, want 1", n)
+	}
+	got, err := c.ReadTotals(tctx(t), 11, readOf(20, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := values(got); len(vs) != 1 || vs[0] != 20 {
+		t.Fatalf("read after the bound returned %v, want [20] only", vs)
+	}
+}

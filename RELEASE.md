@@ -1,5 +1,35 @@
 # Release notes
 
+## v0.24.2
+
+**Date:** 2026-12-14
+**Previous release:** v0.24.1
+
+A patch release: the IEC 102 client no longer stops sending requests when
+an abandoned answer never ends and every request has a deadline shorter
+than `Config.RequestTimeout`. No exported identifier changes; no change on
+the wire.
+
+### Fixed
+
+- `iec102/client`: the bound on draining the rest of an abandoned answer
+  (`Config.RequestTimeout`, then `iec102.ErrUnfinishedAnswer`) counts the
+  time spent polling for it summed over the requests that poll for it.
+  Before, each request counted only its own draining and gave up at its own
+  deadline without reaching the bound, leaving the answer recorded: when
+  every request's deadline was shorter than `RequestTimeout` and the
+  station never ended that answer, the client polled for it until a request
+  with a longer deadline came, and sent no request meanwhile. The IEC 102
+  chaos test found it (seed 11, `make chaos`: no request succeeded in 30 s
+  with request deadlines of 0.3 to 1.8 s and a bound of 2 s). The time
+  between requests does not count: the rest of an answer stays at the
+  station until it is polled for.
+- New test `TestUnfinishedAnswerBoundAcrossShortRequests` (fails on v0.24.1
+  in every run). The client's doc comments, LIMITATIONS.md, ERRORS.md,
+  TESTING.md and docs/api say what the bound counts.
+
+---
+
 ## v0.24.1
 
 **Date:** 2026-12-14

@@ -188,7 +188,9 @@ own list: [docs/iec104/LIMITATIONS.md](docs/iec104/LIMITATIONS.md).
   its refusal, or its confirmation or reply by the rule the ended request
   waited with; a poll the station answers without data does not end it
   (no reset of remote link). When it has not ended within
-  `Config.RequestTimeout`, the request fails with
+  `Config.RequestTimeout` of polling for it, summed over the requests
+  that poll for it (one whose own context ends sooner leaves the rest of
+  the bound to the next), the request fails with
   `iec102.ErrUnfinishedAnswer` without being sent, and the next one no
   longer waits for it: what of that answer arrives later than that can
   be taken by a later request to the same common address.
