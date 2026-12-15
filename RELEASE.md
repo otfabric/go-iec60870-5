@@ -1,5 +1,42 @@
 # Release notes
 
+## v0.25.1
+
+**Date:** 2026-12-15
+**Previous release:** v0.25.0
+
+A patch release: the interop suites move to the reference images of
+otfabric/iec60870-5-interop v0.9.0 (container contract 2.4). No library
+code changes.
+
+### Changed
+
+- Interop pins: the IEC 101, 102, 103 and 104 reference images are pinned
+  to the multi-arch index digests of the v0.9.0 `manifest.json`
+  (`iec10{1,2,3,4}/interop/harness.go`, the Makefile and the Interop
+  workflow). Upstream versions are unchanged except go-iecp5 v0.5.1 (was
+  v0.5.0) in the IEC 103 goiecp5 image.
+- The copied case and known-bug tables follow v0.9.0: IEC 101
+  `cases.tsv` (+33 cases: reads of every monitor type, refused commands,
+  SBO of C_RC and C_SE, C_SE_NC deactivation, broadcast common address on
+  C_CI and C_CS, field-size sets 0223 and 1113), IEC 103 `cases.tsv` (+7:
+  command and RII/SCN limits, interrogation and clock synchronisation to
+  the global common address, gated on the contract 2.4 feature
+  `unbalancedCommonAddress`), and the headers of the known-bug tables.
+
+### Results
+
+Local runs on the pinned v0.9.0 images, Docker linux/arm64, 2026-12-15:
+`make interop` (IEC 104) passed in 470 s; `make interop-iec101` 673
+subtests passed, 5 skipped (digitalpetri balanced, the known bug), 0
+failed, 282 s (a first run had one `link-init-timeout` of the digitalpetri
+balanced client with field sizes 2122 under load from other containers on
+the daemon; that test passed on two reruns and in the full rerun);
+`make interop-iec102` passed in 17 s; `make interop-iec103` passed in
+223 s. `make check` passed.
+
+---
+
 ## v0.25.0
 
 **Date:** 2026-12-14

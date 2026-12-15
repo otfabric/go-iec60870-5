@@ -25,14 +25,14 @@ import (
 	"github.com/otfabric/go-iec60870-5/iec101/server"
 )
 
-// The references: the IEC 101 images of otfabric/iec60870-5-interop v0.7.0
-// (contract 2.3, field sizes): lib60870-C v2.4.1, cB-Sigma/iec60870 v0.3.0
+// The references: the IEC 101 images of otfabric/iec60870-5-interop v0.9.0
+// (contract 2.4, field sizes): lib60870-C v2.4.1, cB-Sigma/iec60870 v0.3.0
 // and digitalpetri/iec60870 97e2c38, pinned by multi-arch index digest (the
 // release's manifest.json).
 var stacks = []struct{ name, env, image string }{
-	{"lib60870", "IEC101_INTEROP_LIB60870_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec101-lib60870@sha256:0a314fe387f09cbf5ab10dd3f29f8fa40ac870c0732097c4f01188c8003c36da"},
-	{"cbsigma", "IEC101_INTEROP_CBSIGMA_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec101-cbsigma@sha256:4290930726209ee5194e7d5a2d2e16d998171601300299be0f7cc8e67b6d3c5e"},
-	{"digitalpetri", "IEC101_INTEROP_DIGITALPETRI_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec101-digitalpetri@sha256:960e881b18b3ab2c59905e6c4ce00c2cce2104094afa95c11f65766dac04a46c"},
+	{"lib60870", "IEC101_INTEROP_LIB60870_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec101-lib60870@sha256:edb14fd012885802b66b6a27fc5acd74c27675486e48f5b94befb49df301ffe7"},
+	{"cbsigma", "IEC101_INTEROP_CBSIGMA_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec101-cbsigma@sha256:897b650a9d08f2c6bf25812033f8a2fc5566061d30dce63034b1be122ed7c6dc"},
+	{"digitalpetri", "IEC101_INTEROP_DIGITALPETRI_IMAGE", "ghcr.io/otfabric/iec60870-5-interop-iec101-digitalpetri@sha256:ebbc254ffc3b515a5dff9d66ef5ced4b060a61614db1b58c86802be8359080a2"},
 	// OT Fabric's own stack, as published by iec60870-5-interop (ADR-0012):
 	// not a reference. It runs only when IEC101_INTEROP_OTFABRIC_IMAGE names
 	// an image, and shows compatibility between releases of this module, not

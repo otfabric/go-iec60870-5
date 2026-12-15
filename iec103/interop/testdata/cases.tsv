@@ -1,4 +1,4 @@
-# Copied from otfabric/iec60870-5-interop tests/iec103/cases.tsv at v0.7.0 (contract 2.3).
+# Copied from otfabric/iec60870-5-interop tests/iec103/cases.tsv at v0.9.0 (contract 2.4).
 # Self-test cases of IEC 60870-5-103 for scripts/interop.sh, against the
 # baseline fixture (fixtures/iec103/baseline), unbalanced, every client with
 # every server. The outcome line leaves out the identification (checked by
@@ -49,3 +49,15 @@ case.generic-write-1-3	rw	0	ok=true error=- conf=40 term=false asdus=	server:gen
 case.generic-write-read-only	ro	1	ok=false error=negative-confirmation conf=41n term=false asdus=	server:genericServices,client:genericServices	generic-write --gin 1.1 --type 3 --size 2 --value 5
 case.disturbance-list	ro	0	ok=true error=- conf= term=false asdus=	server:disturbanceList,client:disturbanceList	disturbance-list
 case.disturbance-transfer	rw	0	ok=true error=- conf= term=false asdus=	server:disturbanceDataServer,client:disturbanceData	disturbance-transfer --fan 7
+#
+# Coverage of v0.9.0: refusals of table 17 (OFF to the ON-only 160/19, DCO 0,
+# 160/68 that is not used in the control direction), the boundaries of RII and
+# SCN, and the global common address 255 on a general interrogation and a
+# clock synchronization (clause 7.2.4, the station's reading of it).
+case.command-160-19-off-on-only	ro	1	ok=false error=negative-confirmation conf=21n term=false asdus=time-tagged-message/21	server:generalCommand,client:generalCommand	command --fun 160 --inf 19 --dco off --rii 5 --collect-ms 500
+case.command-160-17-dco-0	ro	1	ok=false error=negative-confirmation conf=21n term=false asdus=time-tagged-message/21	server:generalCommand,client:generalCommand	command --fun 160 --inf 17 --dco 0 --rii 7 --collect-ms 500
+case.command-160-68-not-control	ro	1	ok=false error=negative-confirmation conf=21n term=false asdus=time-tagged-message/21	server:generalCommand,client:generalCommand	command --fun 160 --inf 68 --dco on --rii 8 --collect-ms 500
+case.command-160-17-rii-255	rw	0	ok=true error=- conf=20 term=false asdus=time-tagged-message/20,time-tagged-message/12	server:generalCommand,client:generalCommand	command --fun 160 --inf 17 --dco on --rii 255 --collect-ms 500
+case.interrogate-scn-255	ro	0	ok=true error=- conf= term=true asdus=time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,general-interrogation-termination/10	-	interrogate --scn 255
+case.interrogate-global-ca	ro	0	ok=true error=- conf= term=true asdus=time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,time-tagged-message/9,general-interrogation-termination/10	client:unbalancedCommonAddress	interrogate --common-address 255 --scn 3
+case.clock-sync-global-ca	ro	0	ok=true error=- conf=8 term=false asdus=time-synchronization/8	client:unbalancedCommonAddress	clock-sync --common-address 255 --time 2026-10-09T15:35:12.345Z
