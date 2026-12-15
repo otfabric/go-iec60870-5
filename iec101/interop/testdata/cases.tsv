@@ -1,4 +1,4 @@
-# Copied from otfabric/iec60870-5-interop tests/iec101/cases.tsv at v0.7.0 (contract 2.3).
+# Copied from otfabric/iec60870-5-interop tests/iec101/cases.tsv at v0.9.0 (contract 2.4).
 # Refresh it with the harness version pinned in harness.go.
 # Self-test cases of IEC 60870-5-101 for scripts/interop.sh, against the
 # baseline fixture (fixtures/iec101/baseline), run once per link mode
@@ -97,3 +97,43 @@ case.fields-2122.interrogate-common-address-65535	ro	0	ok=true error=- conf=7 te
 case.fields-0112.connect	ro	0	ok=true error=- conf= term=false asdus=	-	connect --link-address-size 0 --link-address 0 --cot-size 1 --ca-size 1 --ioa-size 2
 case.fields-0112.interrogate	ro	0	ok=true error=- conf=7 term=true asdus=C_IC_NA_1/7,M_SP_NA_1/20,M_DP_NA_1/20,M_ST_NA_1/20,M_BO_NA_1/20,M_SP_NA_1/20,M_ME_NA_1/20,M_ME_NB_1/20,M_ME_NC_1/20,M_ME_NB_1/20,C_IC_NA_1/10	-	interrogate --link-address-size 0 --link-address 0 --cot-size 1 --ca-size 1 --ioa-size 2
 case.fields-0112.command-c-sc-na-1	rw	0	ok=true error=- conf=7 term=true asdus=C_SC_NA_1/7,M_SP_TB_1/11,C_SC_NA_1/10	-	command --type C_SC_NA_1 --ioa 500 --value false --link-address-size 0 --link-address 0 --cot-size 1 --ca-size 1 --ioa-size 2
+#
+# Coverage of v0.9.0: reads of every monitor type and of a command address,
+# refused commands (type not at the address, illegal C_RC and C_DC states, a
+# foreign common address), SBO of C_RC, C_SE_NA and C_SE_NB, deactivation of
+# C_SE_NC, a qualifier other than 0, the broadcast common address on C_CI and
+# C_CS, a refused QCC, the originator address on a command, link addresses at
+# their limits, and the field-size sets 0223 and 1113.
+case.read-ioa-101	ro	0	ok=true error=- conf= term=false asdus=M_DP_NA_1/5	-	read --ioa 101
+case.read-ioa-102	ro	0	ok=true error=- conf= term=false asdus=M_ST_NA_1/5	-	read --ioa 102
+case.read-ioa-103	ro	0	ok=true error=- conf= term=false asdus=M_BO_NA_1/5	-	read --ioa 103
+case.read-ioa-110	ro	0	ok=true error=- conf= term=false asdus=M_SP_NA_1/5	-	read --ioa 110
+case.read-ioa-200	ro	0	ok=true error=- conf= term=false asdus=M_ME_NA_1/5	-	read --ioa 200
+case.read-ioa-210	ro	0	ok=true error=- conf= term=false asdus=M_ME_NB_1/5	-	read --ioa 210
+case.read-ioa-500	ro	1	ok=false error=negative-confirmation conf=47n term=false asdus=C_RD_NA_1/47	-	read --ioa 500
+case.command-type-c-sc-na-1-ioa-501-value-true	ro	1	ok=false error=negative-confirmation conf=47n term=false asdus=C_SC_NA_1/47	-	command --type C_SC_NA_1 --ioa 501 --value true
+case.command-type-c-se-nc-1-ioa-503-value-1-5	ro	1	ok=false error=negative-confirmation conf=47n term=false asdus=C_SE_NC_1/47	-	command --type C_SE_NC_1 --ioa 503 --value 1.5
+case.command-type-c-rc-na-1-ioa-505-value-0	ro	1	ok=false error=negative-confirmation conf=7n term=false asdus=C_RC_NA_1/7	-	command --type C_RC_NA_1 --ioa 505 --value 0
+case.command-type-c-rc-na-1-ioa-505-value-3	ro	1	ok=false error=negative-confirmation conf=7n term=false asdus=C_RC_NA_1/7	-	command --type C_RC_NA_1 --ioa 505 --value 3
+case.command-type-c-dc-na-1-ioa-501-value-0	ro	1	ok=false error=negative-confirmation conf=7n term=false asdus=C_DC_NA_1/7	-	command --type C_DC_NA_1 --ioa 501 --value 0
+case.command-type-c-sc-na-1-ioa-500-value-true-common-address-7	ro	1	ok=false error=negative-confirmation conf=46n term=false asdus=C_SC_NA_1/46	-	command --type C_SC_NA_1 --ioa 500 --value true --common-address 7
+case.command-type-c-rc-na-1-ioa-505-value-2-mode-sbo	rw	0	ok=true error=- conf=7,7 term=true asdus=C_RC_NA_1/7,C_RC_NA_1/7,M_ST_TB_1/11,C_RC_NA_1/10	-	command --type C_RC_NA_1 --ioa 505 --value 2 --mode sbo
+case.command-type-c-se-na-1-ioa-503-value-100-mode-sbo	rw	0	ok=true error=- conf=7,7 term=true asdus=C_SE_NA_1/7,C_SE_NA_1/7,M_ME_TD_1/11,C_SE_NA_1/10	-	command --type C_SE_NA_1 --ioa 503 --value 100 --mode sbo
+case.command-type-c-se-nb-1-ioa-504-value-7-mode-sbo	rw	0	ok=true error=- conf=7,7 term=true asdus=C_SE_NB_1/7,C_SE_NB_1/7,M_ME_TE_1/11,C_SE_NB_1/10	-	command --type C_SE_NB_1 --ioa 504 --value 7 --mode sbo
+case.command-type-c-se-nc-1-ioa-502-value-49-5-mode-cancel	rw	0	ok=true error=- conf=7,9 term=false asdus=C_SE_NC_1/7,C_SE_NC_1/9	-	command --type C_SE_NC_1 --ioa 502 --value 49.5 --mode cancel
+case.command-type-c-se-nb-1-ioa-504-value-100-qualifier-1	rw	0	ok=true error=- conf=7 term=true asdus=C_SE_NB_1/7,M_ME_TE_1/11,C_SE_NB_1/10	-	command --type C_SE_NB_1 --ioa 504 --value 100 --qualifier 1
+case.counter-interrogate-common-address-255	ro	0	ok=true error=- conf=7 term=true asdus=C_CI_NA_1/7,M_IT_NA_1/37,C_CI_NA_1/10	-	counter-interrogate --common-address 255
+case.counter-interrogate-qcc-1	ro	1	ok=false error=negative-confirmation conf=7n term=false asdus=C_CI_NA_1/7	-	counter-interrogate --qcc 1
+case.clock-sync-common-address-255	ro	0	ok=true error=- conf=7 term=false asdus=C_CS_NA_1/7	-	clock-sync --time 2026-10-09T15:35:12.345Z --common-address 255
+case.fields-2223.command-c-sc-na-1-originator-9	rw	0	ok=true error=- conf=7 term=true asdus=C_SC_NA_1/7,M_SP_TB_1/11,C_SC_NA_1/10	-	command --type C_SC_NA_1 --ioa 500 --value false --originator-address 9 --link-address-size 2 --cot-size 2 --ca-size 2 --ioa-size 3
+case.fields-2223.interrogate-link-address-65534	ro	0	ok=true error=- conf=7 term=true asdus=C_IC_NA_1/7,M_SP_NA_1/20,M_DP_NA_1/20,M_ST_NA_1/20,M_BO_NA_1/20,M_SP_NA_1/20,M_ME_NA_1/20,M_ME_NB_1/20,M_ME_NC_1/20,M_ME_NB_1/20,C_IC_NA_1/10	-	interrogate --link-address-size 2 --cot-size 2 --ca-size 2 --ioa-size 3 --link-address 65534
+case.fields-1122.interrogate-link-address-254	ro	0	ok=true error=- conf=7 term=true asdus=C_IC_NA_1/7,M_SP_NA_1/20,M_DP_NA_1/20,M_ST_NA_1/20,M_BO_NA_1/20,M_SP_NA_1/20,M_ME_NA_1/20,M_ME_NB_1/20,M_ME_NC_1/20,M_ME_NB_1/20,C_IC_NA_1/10	-	interrogate --link-address-size 1 --cot-size 1 --ca-size 1 --ioa-size 2 --link-address 254
+case.fields-1122.interrogate-link-address-0	ro	0	ok=true error=- conf=7 term=true asdus=C_IC_NA_1/7,M_SP_NA_1/20,M_DP_NA_1/20,M_ST_NA_1/20,M_BO_NA_1/20,M_SP_NA_1/20,M_ME_NA_1/20,M_ME_NB_1/20,M_ME_NC_1/20,M_ME_NB_1/20,C_IC_NA_1/10	-	interrogate --link-address-size 1 --cot-size 1 --ca-size 1 --ioa-size 2 --link-address 0
+case.fields-0223.connect	ro	0	ok=true error=- conf= term=false asdus=	-	connect --link-address-size 0 --link-address 0 --cot-size 2 --ca-size 2 --ioa-size 3
+case.fields-0223.interrogate	ro	0	ok=true error=- conf=7 term=true asdus=C_IC_NA_1/7,M_SP_NA_1/20,M_DP_NA_1/20,M_ST_NA_1/20,M_BO_NA_1/20,M_SP_NA_1/20,M_ME_NA_1/20,M_ME_NB_1/20,M_ME_NC_1/20,M_ME_NB_1/20,C_IC_NA_1/10	-	interrogate --link-address-size 0 --link-address 0 --cot-size 2 --ca-size 2 --ioa-size 3
+case.fields-0223.command-c-se-nc-1-sbo	rw	0	ok=true error=- conf=7,7 term=true asdus=C_SE_NC_1/7,C_SE_NC_1/7,M_ME_TF_1/11,C_SE_NC_1/10	-	command --type C_SE_NC_1 --ioa 502 --value 49.5 --mode sbo --link-address-size 0 --link-address 0 --cot-size 2 --ca-size 2 --ioa-size 3
+case.fields-1113.interrogate	ro	0	ok=true error=- conf=7 term=true asdus=C_IC_NA_1/7,M_SP_NA_1/20,M_DP_NA_1/20,M_ST_NA_1/20,M_BO_NA_1/20,M_SP_NA_1/20,M_ME_NA_1/20,M_ME_NB_1/20,M_ME_NC_1/20,M_ME_NB_1/20,C_IC_NA_1/10	-	interrogate --link-address-size 1 --cot-size 1 --ca-size 1 --ioa-size 3
+case.fields-1113.read-ioa-70000	ro	1	ok=false error=negative-confirmation conf=47n term=false asdus=C_RD_NA_1/47	-	read --ioa 70000 --link-address-size 1 --cot-size 1 --ca-size 1 --ioa-size 3
+case.fields-1113.command-c-dc-na-1	rw	0	ok=true error=- conf=7 term=true asdus=C_DC_NA_1/7,M_DP_TB_1/3,C_DC_NA_1/10	-	command --type C_DC_NA_1 --ioa 501 --value 1 --link-address-size 1 --cot-size 1 --ca-size 1 --ioa-size 3
+case.fields-0112.connect-hold-ms-3000	ro	0	ok=true error=- conf= term=false asdus=	-	connect --hold-ms 3000 --link-address-size 0 --link-address 0 --cot-size 1 --ca-size 1 --ioa-size 2
+case.fields-2223.connect-hold-ms-3000	ro	0	ok=true error=- conf= term=false asdus=	-	connect --hold-ms 3000 --link-address-size 2 --cot-size 2 --ca-size 2 --ioa-size 3

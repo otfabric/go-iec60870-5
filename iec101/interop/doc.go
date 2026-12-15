@@ -4,7 +4,7 @@
 
 // Package interop runs the IEC 60870-5-101 stations of this module against
 // the independent implementations published by otfabric/iec60870-5-interop
-// (contract 2.3; images in harness.go): this module's client against each
+// (contract 2.4; images in harness.go): this module's client against each
 // reference server, and each reference client against this module's server,
 // in unbalanced and balanced mode, with the default field sizes and the sets
 // of field sizes of the harness's cases (fields.go) where both ends take them.

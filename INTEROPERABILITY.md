@@ -73,7 +73,7 @@ The Interop workflow runs the same suite (job `iec101`). The same results came
 from the `:dev` images of the harness branch on 2026-11-11, and from the
 images of iec60870-5-interop v0.5.0 (the same upstream revisions, rebuilt)
 on 2026-11-12: 490 passed, 5 skipped, 0 failed, 331 s. On 2026-12-09 the suite
-passed on the images of iec60870-5-interop v0.7.0 (now pinned;
+passed on the images of iec60870-5-interop v0.7.0 (pinned until v0.25.1;
 digitalpetri/iec60870 `97e2c38`, whose changes since `33e52b3` are
 dependency updates and tests only), 235 s:
 
@@ -95,6 +95,13 @@ and digitalpetri's unbalanced client on the 6 cases whose common address is
 not its link address (its master sends an ASDU to the station whose link
 address equals the common address; capability `unbalancedCommonAddress`
 false).
+
+On 2026-12-15 the suite passed on the images of iec60870-5-interop v0.9.0
+(contract 2.4, now pinned; the same upstream revisions), whose IEC 101 cases
+grow from 64 to 97 (reads of every monitor type, refused commands, SBO of
+C_RC and C_SE, deactivation of C_SE_NC, the broadcast common address on
+C_CI and C_CS, the field-size sets 0223 and 1113): 673 subtests passed, 5
+skipped (the same known bug), 0 failed, 282 s.
 
 The skips are the harness's known bug `digitalpetri-balanced-server-no-link-reset`
 (`iec101/interop/testdata/known-bugs.tsv`), reproduced by every run: a
