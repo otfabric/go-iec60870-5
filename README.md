@@ -11,6 +11,8 @@
 A pure Go implementation of the IEC 60870-5 protocol family: no cgo, no
 dependencies outside the standard library.
 
+New to IEC 60870-5? Start with [PROTOCOL.md](PROTOCOL.md).
+
 | Companion standard | Package | Status |
 |---|---|---|
 | IEC 60870-5-104 (TCP/IP) | [`iec104`](iec104), `iec104/client`, `iec104/server` | Carried over from go-iec104 v0.3.0 with its tests and captures; checked clause by clause against edition 1 (2000). Client and server pass independent interop runs against five stacks of iec60870-5-interop (lib60870-C, OpenMUC j60870, wendy512/iec104, cB-Sigma, pascaldekloe/part5). See [docs/iec104](docs/iec104/README.md) and [docs/IEC104_PARITY.md](docs/IEC104_PARITY.md). |
